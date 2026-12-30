@@ -779,12 +779,14 @@ def _validate_active_automatic_writer(
                 return True
             return type(raw) is int and raw == expected
 
-        raw_scopes = value.get("scopes", value.get("scope", ""))
-        scopes = (
-            [item for item in raw_scopes.split(",") if item]
-            if isinstance(raw_scopes, str)
-            else list(raw_scopes or ())
-        )
+        raw_scopes_list = []
+        for scope_key in ("scopes", "scope"):
+            raw_scope = value.get(scope_key, "")
+            if isinstance(raw_scope, str):
+                raw_scopes_list.extend(item for item in raw_scope.split(",") if item)
+            elif raw_scope:
+                raw_scopes_list.extend(raw_scope)
+        scopes = raw_scopes_list
         deadline_raw = str(value.get("deadline") or "")
         if expected_deadline is not None:
             deadline_ok = deadline_raw == expected_deadline
@@ -861,12 +863,14 @@ def _validate_active_automatic_writer(
                 return True
             return type(raw) is int and raw == expected
 
-        raw_scopes = value.get("scopes", value.get("scope", ""))
-        scopes = (
-            [item for item in raw_scopes.split(",") if item]
-            if isinstance(raw_scopes, str)
-            else list(raw_scopes or ())
-        )
+        raw_scopes_list = []
+        for scope_key in ("scopes", "scope"):
+            raw_scope = value.get(scope_key, "")
+            if isinstance(raw_scope, str):
+                raw_scopes_list.extend(item for item in raw_scope.split(",") if item)
+            elif raw_scope:
+                raw_scopes_list.extend(raw_scope)
+        scopes = raw_scopes_list
         deadline_raw = str(value.get("deadline") or "")
         if expected_deadline is not None:
             deadline_ok = deadline_raw == expected_deadline

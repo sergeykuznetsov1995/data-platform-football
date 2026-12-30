@@ -702,6 +702,11 @@ def _validate_heatmap_collector_selection(
         operation = hm_operations[0]
         succeeded = int(operation.get("succeeded") or 0)
         operation_meta = operation.get("metadata") or {}
+        backfill_summary = operation_meta.get("backfill_summary") or {}
+        identity_repaired = int(backfill_summary.get("identity_repaired") or 0)
+        skipped_terminal_success = int(
+            backfill_summary.get("skipped_terminal_success") or 0
+        )
         deferred_meta = int(
             operation_meta.get("deferred_by_deadline") or 0
         ) + int(operation_meta.get("deferred_by_budget") or 0)
@@ -710,14 +715,11 @@ def _validate_heatmap_collector_selection(
             or operation.get("attempted") != len(matches)
             or operation.get("not_available") != unavailable
             or deferred_meta != deferred
-            or succeeded + unavailable + deferred != len(matches)
+            or skipped_terminal_success < 0
+            or succeeded + skipped_terminal_success + unavailable + deferred != len(matches)
         ):
             violations.append("terminal heatmap outcomes mismatch")
         typed_asset_writes = operation_meta.get("typed_asset_writes")
-        identity_repaired = int(
-            (operation_meta.get("backfill_summary") or {}).get("identity_repaired")
-            or 0
-        )
         if (
             type(typed_asset_writes) is not int
             or typed_asset_writes + identity_repaired != succeeded

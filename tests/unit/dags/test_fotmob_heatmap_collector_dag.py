@@ -185,3 +185,33 @@ def test_publication_fence_authorizes_heatmaps_lane(monkeypatch):
 
     with pytest.raises(Exception, match="heatmap collector profile differs"):
         publication._validate_active_automatic_writer({**runner_identity, "match_limit": 10})
+
+    with pytest.raises(Exception, match="heatmap collector profile differs"):
+        publication._validate_active_automatic_writer(
+            {**runner_identity, "scopes": "", "scope": "47=2025/2026"}
+        )
+
+
+def test_ingest_dag_accepts_identity_repair_and_skipped_terminal_success(tmp_path):
+    report = _sample_report(status="success", complete=True, deferred=0)
+    hm_op = report["operations"][0]
+    hm_op["attempted"] = 2
+    hm_op["succeeded"] = 1
+    hm_op["not_available"] = 0
+    hm_op["metadata"]["typed_asset_writes"] = 0
+    hm_op["metadata"]["backfill_summary"] = {
+        "identity_repaired": 1,
+        "skipped_terminal_success": 1,
+    }
+    report["tables"] = ["iceberg.bronze.fotmob_heatmap_player_identities"]
+    outcomes = [
+        {"match_id": 102, "status": "success"},
+        {"match_id": 101, "status": "success"},
+    ]
+    report["selection"]["target_outcomes"] = outcomes
+    report["operations"][1]["metadata"]["target_outcomes"] = outcomes
+    report_path = tmp_path / "hm_repair.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    summary = ingest_dag.validate_data(str(report_path))
+    assert summary["status"] == "success"
+    assert summary["selection"]["heatmap_collector"]["match_count"] == 2

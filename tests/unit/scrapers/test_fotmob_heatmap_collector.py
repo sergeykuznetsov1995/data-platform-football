@@ -506,6 +506,26 @@ def test_pyiceberg_missing_heatmap_matches_never_touches_trino_or_payloads():
                 "_target_batch_id": "season-b1",
                 "_ingested_at": T,
             },
+            {
+                "competition_id": 47,
+                "source_season_key": "2025/2026",
+                "match_id": 204,
+                "utc_time": "2026-03-12T15:00:00Z",
+                "finished": True,
+                "cancelled": False,
+                "_target_batch_id": "season-b1",
+                "_ingested_at": T,
+            },
+            {
+                "competition_id": 47,
+                "source_season_key": "2025/2026",
+                "match_id": 205,
+                "utc_time": "2026-03-08T15:00:00Z",
+                "finished": True,
+                "cancelled": False,
+                "_target_batch_id": "season-b1",
+                "_ingested_at": T,
+            },
         ],
     }
     manifest_by_type = {
@@ -523,7 +543,7 @@ def test_pyiceberg_missing_heatmap_matches_never_touches_trino_or_payloads():
                 "fetched_at": T,
                 "completed_at": T,
             }
-            for mid in (201, 202, 203)
+            for mid in (201, 202, 203, 204, 205)
         ],
         "heatmap_identity": [
             {
@@ -572,6 +592,34 @@ def test_pyiceberg_missing_heatmap_matches_never_touches_trino_or_payloads():
                 "completed_at": T,
                 "attempts": 1,
             },
+            {
+                "entity_id": "204",
+                "target_key": "hk-204",
+                "batch_id": "hb-204",
+                "parser_version": PARSER_VERSION,
+                "status": "not_available",
+                "error_code": "url_missing",
+                "content_hash": "old-ph-204",
+                "raw_uri": "s3://raw/m/204",
+                "capabilities_json": json.dumps({"parent_content_hash": "old-ph-204"}),
+                "fetched_at": T,
+                "completed_at": T,
+                "attempts": 1,
+            },
+            {
+                "entity_id": "205",
+                "target_key": "hk-205",
+                "batch_id": "hb-205",
+                "parser_version": PARSER_VERSION,
+                "status": "retryable_failure",
+                "error_code": "unknown",
+                "content_hash": None,
+                "raw_uri": None,
+                "capabilities_json": "{}",
+                "fetched_at": T - timedelta(hours=2),
+                "completed_at": T - timedelta(hours=2),
+                "attempts": 1,
+            },
         ],
         "league_season": [
             {
@@ -605,7 +653,8 @@ def test_pyiceberg_missing_heatmap_matches_never_touches_trino_or_payloads():
 
     result = repo.missing_heatmap_matches(10)
     assert result == [
-        {"match_id": 201, "competition_id": 47, "source_season_key": "2025/2026"}
+        {"match_id": 204, "competition_id": 47, "source_season_key": "2025/2026"},
+        {"match_id": 201, "competition_id": 47, "source_season_key": "2025/2026"},
     ]
     assert "fotmob_match_payloads" not in scanned_tables
     writer._get_trino_manager.assert_not_called()
@@ -802,3 +851,130 @@ def test_auto_deliver_script_syntax_and_heatmaps_lane_recognition():
     assert 'if [ "$mode" = heatmaps ]; then' in text
     checked = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
     assert checked.returncode == 0, checked.stderr
+
+
+def test_runner_executes_heatmap_collector_budget_exhausted_partial(tmp_path):
+    store = FotMobRawStore.from_uri(tmp_path.as_uri())
+    repo = MemoryFotMobRepository()
+    profile = TargetCommit(
+        run_id="seed",
+        target_type="competition_profile",
+        target_key="prof-key",
+        competition_id=47,
+        source_season_key=None,
+        stage_id=None,
+        entity_id="47",
+        content_hash="prof-hash",
+        raw_uri="s3://bucket/prof",
+        status=ManifestStatus.SUCCESS,
+        fetch_outcome="success",
+        http_status=200,
+        attempts=1,
+        retries=0,
+        cache_hit=False,
+        stale=False,
+        fetched_at=T,
+        completed_at=T,
+    )
+    repo.commit(profile)
+    repo.tables[SCOPE_OBSERVATIONS_TABLE] = [
+        {
+            "competition_id": 47,
+            "decision": "included",
+            "observed_at": T,
+            "_ingested_at": T,
+            "_target_batch_id": profile.batch_id,
+        }
+    ]
+    season = TargetCommit(
+        run_id="seed",
+        target_type="league_season",
+        target_key="season-key-47",
+        competition_id=47,
+        source_season_key="2025/2026",
+        stage_id=None,
+        entity_id="47",
+        content_hash="season-hash",
+        raw_uri="s3://bucket/season",
+        status=ManifestStatus.SUCCESS,
+        fetch_outcome="success",
+        http_status=200,
+        attempts=1,
+        retries=0,
+        cache_hit=False,
+        stale=False,
+        fetched_at=T,
+        completed_at=T,
+    )
+    repo.commit(season)
+    repo.tables["fotmob_matches"] = []
+    for mid, utc_time in [(301, "2026-03-02T15:00:00Z"), (302, "2026-03-01T15:00:00Z")]:
+        target = canonicalize_target("matchDetails", {"matchId": str(mid)})
+        rec = store.store(
+            target, encode(_parent_payload(mid, heatmap_url=SOURCE_URL.format(mid=mid)))
+        )
+        repo.commit(
+            TargetCommit(
+                run_id="seed",
+                target_type="match",
+                target_key=target.target_key,
+                competition_id=47,
+                source_season_key="2025/2026",
+                stage_id=None,
+                entity_id=str(mid),
+                content_hash=rec.content_hash,
+                raw_uri=rec.raw_uri,
+                status=ManifestStatus.SUCCESS,
+                fetch_outcome="success",
+                http_status=200,
+                attempts=1,
+                retries=0,
+                cache_hit=False,
+                stale=False,
+                fetched_at=T,
+                completed_at=T,
+            )
+        )
+        repo.tables["fotmob_matches"].append(
+            {
+                "competition_id": 47,
+                "source_season_key": "2025/2026",
+                "match_id": mid,
+                "utc_time": utc_time,
+                "finished": True,
+                "cancelled": False,
+                "_target_batch_id": season.batch_id,
+                "_ingested_at": T,
+            }
+        )
+    service, _, _, _, session = _service(
+        tmp_path,
+        [FakeResponse(200, encode(payload({"p20": CIRCLE})))],
+        store=store,
+        repository=repo,
+        max_requests=1,
+    )
+    parser = runner._argument_parser()
+    args = parser.parse_args(
+        [
+            "--mode", HEATMAP_COLLECTOR_MODE,
+            "--entities", "heatmaps",
+            "--match-limit", str(HEATMAP_COLLECTOR_MATCH_LIMIT),
+            "--max-requests", str(HEATMAP_COLLECTOR_MAX_REQUESTS),
+            "--max-direct-mib", str(HEATMAP_COLLECTOR_MAX_DIRECT_MIB),
+            "--requests-per-minute", str(HEATMAP_COLLECTOR_REQUESTS_PER_MINUTE),
+            "--max-attempts", "4",
+            "--workers", "4",
+        ]
+    )
+    runner._validate_args(parser, args)
+    rc, result = runner._run_native(args, service=service, raw_store=store)
+    assert rc == 0
+    assert len(session.calls) == 1
+    assert result["status"] == "partial_success"
+    assert result["complete"] is False
+    assert result["selection"]["deferred_reason"] == "budget_exhausted"
+    assert result["selection"]["target_outcomes"] == [
+        {"match_id": 301, "status": "success"},
+        {"match_id": 302, "status": "deferred"},
+    ]

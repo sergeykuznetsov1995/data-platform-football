@@ -1246,6 +1246,12 @@ def _build_native_service(args, run_id: str):
             "transfers_page",
             "competition_completion",
         )
+    elif args.mode == HEATMAP_COLLECTOR_MODE:
+        service_kwargs["preload_target_types"] = (
+            "match",
+            "heatmap",
+            "heatmap_identity",
+        )
     service = FotMobIngestService(
         transport=transport,
         repository=repository,
@@ -1921,17 +1927,17 @@ def _run_native_wave(
             heatmap_operation.metadata.get("deferred_by_deadline") or 0
         ) + int(heatmap_operation.metadata.get("deferred_by_budget") or 0)
         typed_asset_writes = heatmap_operation.metadata.get("typed_asset_writes")
-        identity_repaired = int(
-            (heatmap_operation.metadata.get("backfill_summary") or {}).get(
-                "identity_repaired"
-            )
-            or 0
+        backfill_summary = heatmap_operation.metadata.get("backfill_summary") or {}
+        identity_repaired = int(backfill_summary.get("identity_repaired") or 0)
+        skipped_terminal_success = int(
+            backfill_summary.get("skipped_terminal_success") or 0
         )
         if (
             not valid_outcomes
             or outcome_ids != match_ids
             or heatmap_operation.attempted != len(matches)
             or heatmap_operation.succeeded
+            + skipped_terminal_success
             + heatmap_operation.not_available
             + deferred
             != len(matches)
@@ -1939,6 +1945,7 @@ def _run_native_wave(
             or deferred_meta != deferred
             or type(typed_asset_writes) is not int
             or typed_asset_writes + identity_repaired != heatmap_operation.succeeded
+            or skipped_terminal_success < 0
         ):
             contract_operation.errors.append(
                 "heatmap collector did not produce one terminal outcome per target"

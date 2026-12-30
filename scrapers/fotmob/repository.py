@@ -6608,7 +6608,8 @@ class FotMobRepository:
             if not included_competitions:
                 return []
 
-            # 2. Raw-bearing committed parent match manifests (compact tuples only).
+            # 2. Raw-bearing committed v2 parent match manifests (compact tuples only,
+            # matching latest_entity_success("match", match_id) PARSER_VERSION contract).
             best_match: dict[int, tuple[tuple[int, str, str, str, str], str, str, bool]] = {}
             for r in self._pyiceberg_iter_filtered(
                 MANIFEST_TABLE,
@@ -6627,7 +6628,7 @@ class FotMobRepository:
                 row_filter=_balanced_and(
                     [
                         EqualTo("target_type", "match"),
-                        In("parser_version", [PARSER_VERSION, LEGACY_PARSER_VERSION]),
+                        EqualTo("parser_version", PARSER_VERSION),
                         In("status", list(TERMINAL_OBSERVATION_STATES)),
                     ]
                 ),
@@ -6638,13 +6639,7 @@ class FotMobRepository:
                     continue
                 if mid <= 0:
                     continue
-                pv = str(r.get("parser_version") or "")
                 st = str(r.get("status") or "").strip().lower()
-                eligible = (
-                    pv == PARSER_VERSION and st in TERMINAL_OBSERVATION_STATES
-                ) or (pv == LEGACY_PARSER_VERSION and st in SUCCESS_STATES)
-                if not eligible:
-                    continue
                 rank = _raw_entity_rank(r)
                 prev_m = best_match.get(mid)
                 if prev_m is None or rank >= prev_m[0]:
@@ -6706,7 +6701,20 @@ class FotMobRepository:
             }
             del best_identity
 
-            best_hm_terminal: dict[int, tuple[tuple[int, str, str, str, str], dict[str, Any]]] = {}
+            # Compact tuple instead of retaining raw row dicts across up to ~815k matches:
+            # (rank, st, error_code, hm_batch_id, parent_hash_cap, valid_success, win_ts).
+            best_hm_terminal: dict[
+                int,
+                tuple[
+                    tuple[int, str, str, str, str],
+                    str,
+                    str,
+                    str,
+                    str,
+                    bool,
+                    datetime | None,
+                ],
+            ] = {}
             last_hm_failed: dict[int, datetime] = {}
             for r in self._pyiceberg_iter_filtered(
                 MANIFEST_TABLE,
@@ -6742,7 +6750,37 @@ class FotMobRepository:
                     rank = _raw_entity_rank(r)
                     prev_hm = best_hm_terminal.get(mid)
                     if prev_hm is None or rank >= prev_hm[0]:
-                        best_hm_terminal[mid] = (rank, r)
+                        err_code = str(r.get("error_code") or "").strip().lower()
+                        tk = str(r.get("target_key") or "").strip()
+                        ch = str(r.get("content_hash") or "").strip()
+                        ru = str(r.get("raw_uri") or "").strip()
+                        hm_batch_id = str(r.get("batch_id") or "").strip()
+                        if not hm_batch_id and tk and ch:
+                            hm_batch_id = deterministic_target_batch_id(
+                                tk, ch, PARSER_VERSION
+                            )
+                        caps = (
+                            parse_manifest_capabilities(r)
+                            if (
+                                st == ManifestStatus.NOT_AVAILABLE.value
+                                and err_code == HeatmapOutcome.URL_MISSING.value
+                            )
+                            else {}
+                        )
+                        parent_hash_cap = str(caps.get("parent_content_hash") or "").strip()
+                        valid_success = st in SUCCESS_STATES and bool(tk and ch and ru)
+                        win_ts = _evidence_datetime(
+                            r.get("completed_at") or r.get("fetched_at")
+                        )
+                        best_hm_terminal[mid] = (
+                            rank,
+                            st,
+                            err_code,
+                            hm_batch_id,
+                            parent_hash_cap,
+                            valid_success,
+                            win_ts,
+                        )
                 elif (r.get("attempts") or 0) > 0:
                     ts = _evidence_datetime(r.get("completed_at") or r.get("fetched_at"))
                     if ts is not None:
@@ -6754,44 +6792,37 @@ class FotMobRepository:
             settled_matches: set[int] = set()
             for mid in set(best_hm_terminal) | set(last_hm_failed):
                 parent_hash = committed_match_hash[mid]
-                win_row = best_hm_terminal[mid][1] if mid in best_hm_terminal else None
-                kind = classify_terminal_heatmap_manifest(
-                    win_row, parent_content_hash=parent_hash
-                )
-                if kind in (
-                    HeatmapOutcome.RESOURCE_UNAVAILABLE.value,
-                    HeatmapOutcome.URL_MISSING.value,
-                ):
-                    settled_matches.add(mid)
-                    continue
-                if kind in (
-                    HeatmapOutcome.SUCCESS.value,
-                    HeatmapOutcome.NOT_APPLICABLE.value,
-                ):
-                    assert win_row is not None
-                    hm_batch_id = str(win_row.get("batch_id") or "").strip()
-                    if not hm_batch_id:
-                        hm_batch_id = deterministic_target_batch_id(
-                            str(win_row["target_key"]),
-                            str(win_row["content_hash"]),
-                            PARSER_VERSION,
+                entry = best_hm_terminal.get(mid)
+                win_ts: datetime | None = None
+                if entry is not None:
+                    _, st, err_code, hm_batch_id, parent_hash_cap, valid_success, win_ts = entry
+                    if (
+                        st == ManifestStatus.NOT_AVAILABLE.value
+                        and err_code == HeatmapOutcome.RESOURCE_UNAVAILABLE.value
+                    ):
+                        settled_matches.add(mid)
+                        continue
+                    if (
+                        st == ManifestStatus.NOT_AVAILABLE.value
+                        and err_code == HeatmapOutcome.URL_MISSING.value
+                        and parent_hash_cap == parent_hash
+                    ):
+                        settled_matches.add(mid)
+                        continue
+                    if (
+                        valid_success
+                        and hm_batch_id
+                        and identity_map.get(mid)
+                        == (
+                            hm_batch_id,
+                            parent_hash,
+                            HEATMAP_IDENTITY_RESOLVER_VERSION,
                         )
-                    if identity_map.get(mid) == (
-                        hm_batch_id,
-                        parent_hash,
-                        HEATMAP_IDENTITY_RESOLVER_VERSION,
                     ):
                         settled_matches.add(mid)
                         continue
                 failed_ts = last_hm_failed.get(mid)
                 if failed_ts is not None and failed_ts > cooldown_cutoff:
-                    win_ts = (
-                        _evidence_datetime(
-                            win_row.get("completed_at") or win_row.get("fetched_at")
-                        )
-                        if win_row is not None
-                        else None
-                    )
                     if win_ts is None or failed_ts >= win_ts:
                         settled_matches.add(mid)
             del best_hm_terminal, last_hm_failed, identity_map
@@ -6913,9 +6944,17 @@ class FotMobRepository:
                 WHERE LOWER(decision) = '{ScopeDecision.INCLUDED.value}'
             ), parent_matches AS (
                 SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
-                       MAX_BY(content_hash, completed_at) AS parent_hash
+                       MAX_BY(
+                           content_hash,
+                           COALESCE(
+                               TRY(FROM_ISO8601_TIMESTAMP(json_extract_scalar(capabilities_json, '$.source_observed_at'))),
+                               fetched_at,
+                               completed_at
+                           )
+                       ) AS parent_hash
                 FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
                 WHERE target_type = 'match'
+                  AND parser_version = '{PARSER_VERSION}'
                   AND status IN ('success', 'not_modified')
                   AND content_hash IS NOT NULL AND TRIM(content_hash) <> ''
                   AND raw_uri IS NOT NULL AND TRIM(raw_uri) <> ''
@@ -6923,22 +6962,34 @@ class FotMobRepository:
             ), hm_attempts AS (
                 SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
                        MAX(CASE WHEN status IN ('success', 'not_modified', 'not_available')
-                                THEN completed_at END) AS last_terminal,
+                                THEN COALESCE(completed_at, fetched_at) END) AS last_terminal,
                        MAX(CASE WHEN status NOT IN ('success', 'not_modified', 'not_available')
-                                 AND attempts > 0 THEN completed_at END) AS last_failed
+                                 AND attempts > 0
+                                THEN COALESCE(completed_at, fetched_at) END) AS last_failed
                 FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
                 WHERE target_type = 'heatmap' AND parser_version = '{PARSER_VERSION}'
                 GROUP BY TRY_CAST(entity_id AS BIGINT)
             ), hm_terminal AS (
                 SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
-                       MAX_BY(status, completed_at) AS status,
-                       MAX_BY(error_code, completed_at) AS error_code,
-                       MAX_BY(capabilities_json, completed_at) AS capabilities_json,
-                       MAX(completed_at) AS completed_at
+                       MAX_BY(status, COALESCE(completed_at, fetched_at)) AS status,
+                       MAX_BY(error_code, COALESCE(completed_at, fetched_at)) AS error_code,
+                       MAX_BY(batch_id, COALESCE(completed_at, fetched_at)) AS batch_id,
+                       MAX_BY(capabilities_json, COALESCE(completed_at, fetched_at)) AS capabilities_json,
+                       MAX(COALESCE(completed_at, fetched_at)) AS completed_at
                 FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
                 WHERE target_type = 'heatmap'
                   AND parser_version = '{PARSER_VERSION}'
                   AND status IN ('success', 'not_modified', 'not_available')
+                GROUP BY TRY_CAST(entity_id AS BIGINT)
+            ), hm_identity AS (
+                SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
+                       MAX_BY(json_extract_scalar(capabilities_json, '$.heatmap_batch_id'), COALESCE(completed_at, fetched_at)) AS heatmap_batch_id,
+                       MAX_BY(json_extract_scalar(capabilities_json, '$.parent_content_hash'), COALESCE(completed_at, fetched_at)) AS parent_content_hash,
+                       MAX_BY(json_extract_scalar(capabilities_json, '$.resolver_version'), COALESCE(completed_at, fetched_at)) AS resolver_version
+                FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
+                WHERE target_type = 'heatmap_identity'
+                  AND parser_version = '{PARSER_VERSION}'
+                  AND status IN ('success', 'not_modified')
                 GROUP BY TRY_CAST(entity_id AS BIGINT)
             )
             SELECT DISTINCT
@@ -6955,13 +7006,29 @@ class FotMobRepository:
               ON ha.match_id = CAST(m.match_id AS BIGINT)
             LEFT JOIN hm_terminal ht
               ON ht.match_id = CAST(m.match_id AS BIGINT)
+            LEFT JOIN hm_identity hi
+              ON hi.match_id = CAST(m.match_id AS BIGINT)
             WHERE m.finished = true
               AND COALESCE(m.cancelled, false) = false
-              AND (ht.status IS NULL OR (
-                   ht.status NOT IN ('success', 'not_modified')
-                   AND NOT (ht.status = 'not_available' AND ht.error_code = 'resource_unavailable')
-              ))
-              AND (ha.last_failed IS NULL OR ha.last_failed <= TIMESTAMP '{cooldown_ts}')
+              AND NOT (
+                  (ht.status = 'not_available' AND ht.error_code = 'resource_unavailable')
+                  OR (
+                      ht.status = 'not_available'
+                      AND ht.error_code = 'url_missing'
+                      AND json_extract_scalar(ht.capabilities_json, '$.parent_content_hash') = pm.parent_hash
+                  )
+                  OR (
+                      ht.status IN ('success', 'not_modified')
+                      AND hi.heatmap_batch_id = ht.batch_id
+                      AND hi.parent_content_hash = pm.parent_hash
+                      AND hi.resolver_version = '{HEATMAP_IDENTITY_RESOLVER_VERSION}'
+                  )
+              )
+              AND (
+                  ha.last_failed IS NULL
+                  OR ha.last_failed <= TIMESTAMP '{cooldown_ts}'
+                  OR (ha.last_terminal IS NOT NULL AND ha.last_failed < ha.last_terminal)
+              )
             ORDER BY m.utc_time DESC NULLS LAST, CAST(m.match_id AS BIGINT) DESC
             LIMIT {limit}
             """
@@ -7694,22 +7761,15 @@ class MemoryFotMobRepository:
         if not included_competitions:
             return []
 
-        # 2. Committed parent match manifests with raw provenance.
+        # 2. Committed v2 parent match manifests with raw provenance.
         best_match: dict[int, tuple[tuple[tuple[int, str, str, str, str], int], TargetCommit]] = {}
         for idx, commit in enumerate(self.commits):
             if commit.target_type != "match" or commit.entity_id is None:
                 continue
-            if commit.parser_version not in {PARSER_VERSION, LEGACY_PARSER_VERSION}:
-                continue
-            st = commit.status.value
-            eligible = (
-                commit.parser_version == PARSER_VERSION
-                and st in TERMINAL_OBSERVATION_STATES
-            ) or (
-                commit.parser_version == LEGACY_PARSER_VERSION
-                and st in SUCCESS_STATES
-            )
-            if not eligible:
+            if (
+                commit.parser_version != PARSER_VERSION
+                or commit.status.value not in TERMINAL_OBSERVATION_STATES
+            ):
                 continue
             try:
                 mid = int(commit.entity_id)
