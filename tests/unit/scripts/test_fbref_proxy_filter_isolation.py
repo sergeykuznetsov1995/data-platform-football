@@ -43,7 +43,9 @@ SHARED_FILTER_SHA256 = (
     # SofaScore reservations in-process; dedicated FBref bytes unchanged.
     # #1365 Wave A 3-slot history: raise SofaScore registry limit to 256 MB
     # (compact trigger 240 MB); dedicated FBref bytes unchanged.
-    "51d0be54306e6232dfe32407a71330734745ddc1423398aeb5f5f7a7fa7f5677"
+    # #2948: Transfermarkt isolated tmapi lease lane coexistence, host fencing,
+    # and optional tmapi RPM override; dedicated FBref bytes unchanged.
+    "0598962ec8c7fc1c51575d982b8bf372003efd78674efd3f119c125b8c17a912"
 )
 
 
