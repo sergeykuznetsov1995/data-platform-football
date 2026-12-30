@@ -319,9 +319,10 @@ services:
           # backfill). S3 store dying mid-write corrupts the edition write.
           # 4G leaves headroom over the observed ~1G working set; 6G covers
           # filerldb2 + online volume.vacuum bursts safely.
-          memory: 6G
+          memory: 8G
         reservations:
           memory: 256M
+    memswap_limit: 9G
 
   # The only SeaweedFS process reachable from application containers. It has
   # no data volume or filesystem capabilities and talks to the legacy filer on
@@ -393,6 +394,7 @@ services:
           memory: 3G
         reservations:
           memory: 128M
+    memswap_limit: 3G
 
   # SeaweedFS 4.36 always opens an unauthenticated S3 gRPC listener at
   # HTTP-port+10000. Keep that process private and expose only its authenticated
@@ -447,9 +449,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 128M
+          memory: 512M
         reservations:
           memory: 32M
+    memswap_limit: 512M
 
   # ===========================================================================
   # Lakekeeper - Iceberg REST Catalog (replaces Hive Metastore)
@@ -524,9 +527,10 @@ services:
           # given (512M died in 20 min, 1G in 2.4 h — FotMob #930 canary). The
           # headroom buys hours, not immunity: long backfills must use bounded
           # work units and monitor/restart the service between those units.
-          memory: 3G
+          memory: 1536M
         reservations:
           memory: 128M
+    memswap_limit: 1536M
 
   # ===========================================================================
   # PostgreSQL - Metadata Storage
@@ -572,9 +576,10 @@ services:
         limits:
           # One instance serves Airflow + Lakekeeper + Superset + OpenMetadata;
           # 1G suffered cgroup OOM under concurrent Airflow (24G) + Lakekeeper load.
-          memory: 4G
+          memory: 8G
         reservations:
           memory: 128M
+    memswap_limit: 9G
 
   # ===========================================================================
   # Redis - Celery Broker for Airflow
@@ -609,6 +614,7 @@ services:
           memory: 128M
         reservations:
           memory: 64M
+    memswap_limit: 128M
 
   # ===========================================================================
   # Tor Proxy - Alternative for Cloudflare bypass
@@ -653,6 +659,7 @@ services:
           memory: 256M
         reservations:
           memory: 64M
+    memswap_limit: 256M
 
   # ===========================================================================
   # Airflow
@@ -956,14 +963,11 @@ services:
           # 8G gave console-run scrapers headroom next to the scheduler (#847).
           # 16G: one sofifa edition peaks ~5-6G at write; 2 parallel backfill
           # pools (2026-07-03 speedup) need ~12G + scheduler base.
-          memory: 16G
+          memory: 8G
         reservations:
           memory: 1G
-    # NOTE: host swap is currently 0 — memswap_limit is a no-op (ceiling equals
-    # the 16G memory limit). Kept for the day a swapfile is enabled; do NOT rely
-    # on it as a buffer beyond the limit (#847 review). Must stay >= the memory
-    # limit above — docker rejects memswap < memory at container create.
-    memswap_limit: 16G
+    # Cap extra swap to 1G so the scheduler cannot thrash the host swapfile.
+    memswap_limit: 9G
     networks:
       - frontend
       - backend
@@ -1072,9 +1076,9 @@ services:
           memory: 20G
         reservations:
           memory: 1G
-    # Docker MemorySwap is memory + swap; equal to memory = no swap for the JVM
-    # (a swapped heap turns every GC into a multi-second stall).
-    memswap_limit: 20G
+    # Docker MemorySwap is memory + swap; allow at most 2G bounded swap above
+    # the 20G ceiling (replacing unlimited swap while keeping #2122 headroom).
+    memswap_limit: 22G
 
   # ===========================================================================
   # Superset - BI / Dashboards
@@ -1146,6 +1150,7 @@ services:
           memory: 3G
         reservations:
           memory: 512M
+    memswap_limit: 3G
 
   superset-worker:
     profiles: ["heavy"]
@@ -1191,6 +1196,7 @@ services:
           memory: 500M
         reservations:
           memory: 256M
+    memswap_limit: 500M
 
   superset-beat:
     profiles: ["heavy"]
@@ -1235,6 +1241,7 @@ services:
           memory: 200M
         reservations:
           memory: 64M
+    memswap_limit: 200M
 
   # ===========================================================================
   # OpenSearch - search backend for OpenMetadata (replaces Elasticsearch).
@@ -1288,6 +1295,7 @@ services:
           memory: 2G
         reservations:
           memory: 1G
+    memswap_limit: 2G
 
   # ===========================================================================
   # OpenMetadata - Data Catalog & Lineage
@@ -1443,6 +1451,7 @@ services:
           memory: 2G
         reservations:
           memory: 1G
+    memswap_limit: 2G
 
   openmetadata-ingestion:
     profiles: ["heavy"]
@@ -1486,6 +1495,7 @@ services:
           memory: 800M
         reservations:
           memory: 256M
+    memswap_limit: 800M
 
   # ===========================================================================
   # FlareSolverr - Cloudflare challenge solver (proxy over Chromium)
@@ -1541,9 +1551,10 @@ services:
           # session churn comfortably below the ceiling (#847).
           # 4G: 2 parallel sofifa pools (2026-07-03 speedup) run 2 concurrent
           # browser sessions (~0.9G each) with churn headroom.
-          memory: 4G
+          memory: 1G
         reservations:
           memory: 512M
+    memswap_limit: 1G
     networks:
       - backend
 
@@ -1615,9 +1626,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G
+          memory: 512M
         reservations:
           memory: 256M
+    memswap_limit: 512M
     networks:
       - backend
 
@@ -1721,6 +1733,7 @@ services:
           memory: 256M
         reservations:
           memory: 64M
+    memswap_limit: 256M
     depends_on:
       airflow-log-init:
         condition: service_completed_successfully
@@ -1795,6 +1808,7 @@ services:
           memory: 256M
         reservations:
           memory: 64M
+    memswap_limit: 256M
 
   # ---------------------------------------------------------------------------
   # Keycloak: единый вход (SSO) для аналитиков (docs/design/analyst-access.md).
@@ -1855,6 +1869,7 @@ services:
           memory: 1G
         reservations:
           memory: 256M
+    memswap_limit: 1G
 
   # ---------------------------------------------------------------------------
   # JupyterHub: ноутбуки аналитиков (docs/design/analyst-access.md, фаза 5).
@@ -1902,6 +1917,7 @@ services:
           memory: 512M
         reservations:
           memory: 128M
+    memswap_limit: 512M
 
 # =============================================================================
 # Networks

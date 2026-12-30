@@ -159,6 +159,7 @@ services:
           memory: 512M
         reservations:
           memory: 128M
+    memswap_limit: 512M
 
   airflow-init:
     <<: *id-airflow-common
@@ -184,6 +185,11 @@ services:
       airflow-metadb:
         condition: service_healthy
     restart: "no"
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    memswap_limit: 2G
 
   airflow-scheduler:
     <<: *id-airflow-common
@@ -205,6 +211,7 @@ services:
           memory: 6G
         reservations:
           memory: 1G
+    memswap_limit: 6656M
 
   airflow-webserver:
     <<: *id-airflow-common
@@ -221,6 +228,7 @@ services:
           memory: 1G
         reservations:
           memory: 256M
+    memswap_limit: 1G
 
 volumes:
   identity_airflow_pgdata:

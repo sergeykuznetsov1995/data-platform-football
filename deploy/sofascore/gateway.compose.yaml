@@ -90,6 +90,7 @@ x-sofascore-gw-common: &sofascore-gw-common
         memory: 1G
       reservations:
         memory: 256M
+  memswap_limit: 1G
   networks:
     - sofascore-net
 

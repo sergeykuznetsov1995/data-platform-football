@@ -60,6 +60,7 @@ services:
           memory: 512M
         reservations:
           memory: 128M
+    memswap_limit: 512M
 
   seaweedfs-volume:
     image: chrislusf/seaweedfs:4.36@sha256:800b2115c63236e8bd0e5d572dc25dd493dc2feed08b54a2a269dc0101c9d94a
@@ -116,6 +117,7 @@ services:
           memory: 2G
         reservations:
           memory: 256M
+    memswap_limit: 2G
 
   seaweedfs-filer:
     image: chrislusf/seaweedfs:4.36@sha256:800b2115c63236e8bd0e5d572dc25dd493dc2feed08b54a2a269dc0101c9d94a
@@ -172,6 +174,7 @@ services:
           memory: 1G
         reservations:
           memory: 128M
+    memswap_limit: 1G
 
   seaweedfs:
     stop_grace_period: 60s
@@ -209,6 +212,7 @@ services:
           memory: 1G
         reservations:
           memory: 128M
+    memswap_limit: 1G
 
   # The supervised overlay reuses `seaweedfs` itself as the S3 gateway, so the
   # legacy split gateway must not survive the topology transition.
