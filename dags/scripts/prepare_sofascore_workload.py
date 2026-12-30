@@ -507,7 +507,7 @@ def _pending_targets(runtime, ids: Iterable[str], build_specs) -> tuple[str, ...
     from concurrent.futures import ThreadPoolExecutor
 
     ordered_ids = sorted({str(value) for value in ids}, key=int)
-    to_probe: list[tuple[str, Any]] = []
+    to_probe: list[tuple[str, object]] = []
     for target_id in ordered_ids:
         for spec in build_specs(target_id):
             existing = runtime.manifest_store.get(spec.key)
