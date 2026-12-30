@@ -1,5 +1,5 @@
 {
-  "policy_version": 9,
+  "policy_version": 10,
   "dag_id": "dag_ingest_transfermarkt",
   "approved_by": "sergeykuznetsov1995",
   "approved_at": "2026-11-28T16:16:33Z",
@@ -30,7 +30,6 @@
     "iceberg.bronze.transfermarkt_player_contract_observations",
     "iceberg.bronze.transfermarkt_players",
     "iceberg.bronze.transfermarkt_referee_profiles",
-    "iceberg.bronze.transfermarkt_referee_season_aggregates",
     "iceberg.bronze.transfermarkt_squad_memberships",
     "iceberg.bronze.transfermarkt_attendance",
     "iceberg.bronze.transfermarkt_transfer_events",
@@ -51,7 +50,6 @@
     "iceberg.ops.transfermarkt_proxy_ledger_v2",
     "iceberg.ops.transfermarkt_scope_manifest_v2",
     "iceberg.ops.transfermarkt_first_seen_v1",
-    "iceberg.ops.transfermarkt_referee_receipts_v1",
     "iceberg.bronze.transfermarkt_achievement_observations",
     "iceberg.bronze.transfermarkt_agency_client_observations",
     "iceberg.bronze.transfermarkt_agency_client_page_observations",

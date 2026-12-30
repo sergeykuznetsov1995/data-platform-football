@@ -37,12 +37,17 @@ def test_committed_policy_parses_into_a_standing_policy():
     assert policy.dag_id == STANDING_POLICY_DAG_ID
     assert policy.dag_id == 'dag_ingest_transfermarkt'
     assert len(policy.policy_hash) == 64
-    # Policy v8 added referee and rumour targets; v9 keeps its caps and names.
-    assert policy.policy_version == 9
+    # Policy v8 added referee and rumour targets; v9 keeps its caps and names;
+    # v10 retires legacy referee_season_aggregates and referee_receipts_v1 in
+    # favor of canonical referee_aggregate_observations and core receipts.
+    assert policy.policy_version == 10
     assert 'iceberg.ops.transfermarkt_season_close_v1' in policy.allowed_write_tables
-    assert 'iceberg.ops.transfermarkt_referee_receipts_v1' in policy.allowed_write_tables
+    assert 'iceberg.ops.transfermarkt_core_receipts_v1' in policy.allowed_write_tables
+    assert 'iceberg.ops.transfermarkt_core_pages_v1' in policy.allowed_write_tables
     assert 'iceberg.bronze.transfermarkt_referee_profiles' in policy.allowed_write_tables
-    assert 'iceberg.bronze.transfermarkt_referee_season_aggregates' in policy.allowed_write_tables
+    assert 'iceberg.bronze.transfermarkt_referee_aggregate_observations' in policy.allowed_write_tables
+    assert 'iceberg.bronze.transfermarkt_referee_season_aggregates' not in policy.allowed_write_tables
+    assert 'iceberg.ops.transfermarkt_referee_receipts_v1' not in policy.allowed_write_tables
 
 
 def test_committed_policy_caps_equal_the_child_wrapper_constants():
@@ -127,7 +132,7 @@ def test_backfill_policy_is_native_only_and_matches_the_same_scope_caps():
 
 
 @pytest.mark.parametrize('path,version,approved', [
-    (POLICY_PATH, 9, datetime(2026, 11, 28, 16, 16, 33, tzinfo=timezone.utc)),
+    (POLICY_PATH, 10, datetime(2026, 11, 28, 16, 16, 33, tzinfo=timezone.utc)),
     (BACKFILL_POLICY_PATH, 4, datetime(2026, 10, 28, tzinfo=timezone.utc)),
 ])
 def test_committed_policy_renewal_has_twelve_calendar_months(path, version, approved):

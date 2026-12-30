@@ -1,5 +1,5 @@
 {
-  "policy_version": 1,
+  "policy_version": 2,
   "dag_id": "dag_ingest_transfermarkt_achievements",
   "approved_by": "sergeykuznetsov1995",
   "approved_at": "2026-11-20T00:00:00Z",
@@ -18,6 +18,6 @@
   },
   "allowed_write_tables": [
     "iceberg.bronze.transfermarkt_achievement_observations",
-    "iceberg.ops.transfermarkt_achievement_receipts_v1"
+    "iceberg.ops.transfermarkt_core_receipts_v1"
   ]
 }

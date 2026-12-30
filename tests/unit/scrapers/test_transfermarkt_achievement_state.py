@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scrapers.transfermarkt.achievement_observations import (
+from scrapers.transfermarkt.achievements import (
     AchievementRecipient,
     AchievementUniverse,
 )

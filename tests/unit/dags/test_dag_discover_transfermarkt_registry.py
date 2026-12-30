@@ -15,6 +15,7 @@ import pytest
 
 from dags.utils.transfermarkt_approval import ApprovalJournal, ApprovalPacket
 from dags.utils import transfermarkt_registry_publish as registry_publish
+import utils.transfermarkt_registry_publish as _utils_registry_publish
 
 
 RUN_ID = "manual__2026-07-11T18:00:00+00:00"
@@ -523,8 +524,6 @@ def _write_registry_policy(tmp_path: Path, **overrides) -> tuple[Path, str]:
             "iceberg.bronze.transfermarkt_competition_editions",
             "iceberg.bronze.transfermarkt_competitions",
             "iceberg.ops.transfermarkt_registry_state_v2",
-            "iceberg.silver.transfermarkt_competition_editions_v2",
-            "iceberg.silver.transfermarkt_competitions_v2",
         ],
     }
     value.update(overrides)
@@ -1050,19 +1049,33 @@ class TestStandingRegistryPublication:
         def publish(*args, **kwargs):
             calls.append(kwargs)
             if kwargs.get("apply"):
-                assert kwargs["connection"] is connection
+                assert kwargs["py_writer"] is connection
                 return applied
             return planned
 
+        monkeypatch.setattr(
+            _utils_registry_publish,
+            "read_canonical_registry_state",
+            lambda w: (
+                _utils_registry_publish.RegistryState(
+                    state_key="canonical",
+                    registry_snapshot_id="tm-discovery-" + "0" * 24,
+                    source_hash="0" * 64,
+                    competition_count=2,
+                    edition_count=3,
+                    unknown_active_count=0,
+                    status="promoted",
+                    revision=5,
+                    promoted_at=datetime(2026, 7, 1, 8, 0, tzinfo=timezone.utc),
+                )
+            ),
+        )
         result = self._publish(
             dag_module, armed, connection=connection, publisher=publish
         )
 
         assert [call.get("apply") for call in calls] == [False, False, True]
         assert [call["expected_revision"] for call in calls] == [0, 5, 5]
-        assert connection.executed and "state_key = 'canonical'" in (
-            connection.executed[0]
-        )
         assert connection.closed is True
         assert result["status"] == "success"
         assert result["registry_revision"] == 6
@@ -1106,6 +1119,21 @@ class TestStandingRegistryPublication:
                 )
             return planned
 
+        monkeypatch.setattr(
+            _utils_registry_publish,
+            "read_canonical_registry_state",
+            lambda w: _utils_registry_publish.RegistryState(
+                state_key="canonical",
+                registry_snapshot_id="tm-discovery-" + "0" * 24,
+                source_hash="0" * 64,
+                competition_count=2,
+                edition_count=3,
+                unknown_active_count=0,
+                status="promoted",
+                revision=5,
+                promoted_at=datetime(2026, 7, 1, 8, 0, tzinfo=timezone.utc),
+            ),
+        )
         with pytest.raises(
             registry_publish.RegistryCasError, match="readback mismatch"
         ):
@@ -1238,6 +1266,7 @@ class TestStandingRegistryPublication:
                 applied_calls.append(kwargs)
             return planned
 
+        monkeypatch.setattr(_utils_registry_publish, "read_canonical_registry_state", lambda w: None)
         with pytest.raises(Exception, match="omits publication tables"):
             self._publish(
                 dag_module,
@@ -1276,6 +1305,21 @@ class TestStandingRegistryPublication:
         def publish(*args, **kwargs):
             return applied if kwargs.get("apply") else planned
 
+        monkeypatch.setattr(
+            _utils_registry_publish,
+            "read_canonical_registry_state",
+            lambda w: _utils_registry_publish.RegistryState(
+                state_key="canonical",
+                registry_snapshot_id="tm-discovery-" + "0" * 24,
+                source_hash="0" * 64,
+                competition_count=2,
+                edition_count=3,
+                unknown_active_count=0,
+                status="promoted",
+                revision=5,
+                promoted_at=datetime(2026, 7, 1, 8, 0, tzinfo=timezone.utc),
+            ),
+        )
         with pytest.raises(
             Exception, match="plan changed between validation and apply"
         ):
@@ -1305,6 +1349,21 @@ class TestStandingRegistryPublication:
             calls.append(kwargs)
             return registry_publish.publish_registry(*args, **kwargs)
 
+        monkeypatch.setattr(
+            _utils_registry_publish,
+            "read_canonical_registry_state",
+            lambda w: _utils_registry_publish.RegistryState(
+                state_key="canonical",
+                registry_snapshot_id="tm-discovery-" + "0" * 24,
+                source_hash="0" * 64,
+                competition_count=2,
+                edition_count=3,
+                unknown_active_count=0,
+                status="promoted",
+                revision=7,
+                promoted_at=datetime(2026, 7, 13, 8, 43, 33, tzinfo=timezone.utc),
+            ),
+        )
         with pytest.raises(Exception, match="stale discovery manifest"):
             self._publish(
                 dag_module, armed, connection=connection, publisher=publish
@@ -1370,11 +1429,9 @@ class TestStandingRegistryPublication:
             )
         assert opened is False
 
-    def test_staging_table_must_derive_from_a_silver_target(
+    def test_staging_tables_are_forbidden_in_zero_trino_publication(
         self, dag_module, monkeypatch, tmp_path
     ):
-        # The ops state table is in the policy, but a __publish_ suffix does
-        # not make it a legitimate staging base — only the Silver targets are.
         armed = self._arm(dag_module, monkeypatch, tmp_path)
         planned = registry_publish.publish_registry(
             armed["manifest"],
@@ -1388,14 +1445,8 @@ class TestStandingRegistryPublication:
         tampered = registry_publish.RegistryPublicationResult(
             plan=dataclasses.replace(
                 planned.plan,
-                staging_tables=tuple(
-                    (
-                        entity,
-                        registry_publish.REGISTRY_STATE_TABLE
-                        + "__publish_"
-                        + "a" * 16,
-                    )
-                    for entity, _ in planned.plan.staging_tables
+                staging_tables=(
+                    ("competitions", registry_publish.REGISTRY_STATE_TABLE + "__publish_" + "a" * 16),
                 ),
             ),
             applied=False,
@@ -1407,8 +1458,9 @@ class TestStandingRegistryPublication:
                 applied_calls.append(kwargs)
             return tampered
 
+        monkeypatch.setattr(_utils_registry_publish, "read_canonical_registry_state", lambda w: None)
         with pytest.raises(
-            Exception, match="not derived from an allowed table"
+            Exception, match="forbids staging tables"
         ):
             self._publish(
                 dag_module,

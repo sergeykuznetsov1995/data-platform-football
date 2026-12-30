@@ -394,10 +394,9 @@ def test_completed_historical_scope_uses_live_global_debt(monkeypatch, policy, m
         db.row_factory = sqlite3.Row
         db.create_function('with_timezone', 2, lambda value, zone: value)
         edition_row = edition.as_dict()
-        edition_row['is_current'] = edition_row.pop('current')
         tables = {
-            'transfermarkt_competitions_v2': competition.as_dict(),
-            'transfermarkt_competition_editions_v2': edition_row,
+            'transfermarkt_competitions': competition.as_dict(),
+            'transfermarkt_competition_editions': edition_row,
             'transfermarkt_registry_state_v2': {
                 'state_key': 'canonical', 'status': 'promoted',
                 'unknown_active_count': 0, 'registry_snapshot_id': 'registry-1', 'revision': 1,
@@ -444,8 +443,8 @@ def test_completed_historical_scope_uses_live_global_debt(monkeypatch, policy, m
 def test_current_registry_query_filters_editions_without_weakening_classification():
     current = planner.build_promoted_registry_query(current_only=True)
     default = planner.build_promoted_registry_query()
-    assert 'WHERE e.is_current = TRUE' in current
-    assert 'WHERE e.is_current = TRUE' not in default
+    assert 'WHERE e."current" = TRUE' in current
+    assert 'WHERE e."current" = TRUE' not in default
     assert 'WHERE c.classification_status' not in current
     assert 'c.classification_status' in current
     assert 'c.active AS competition_active' in current

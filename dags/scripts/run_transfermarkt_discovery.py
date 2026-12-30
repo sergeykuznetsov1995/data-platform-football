@@ -128,7 +128,7 @@ _PREVIOUS_COMPETITION_COLUMNS = (
 )
 _PREVIOUS_EDITION_COLUMNS = (
     "competition_id", "edition_id", "edition_label", "canonical_season",
-    "season_format", "start_date", "end_date", "active", "is_current",
+    "season_format", "start_date", "end_date", "active", "current",
     "participant_count", "participant_hash", "source_url", "discovered_at",
     "source_body_hash", "parser_revision", "schema_revision",
 )

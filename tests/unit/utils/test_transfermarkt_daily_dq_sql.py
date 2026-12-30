@@ -19,7 +19,6 @@ from scrapers.transfermarkt.first_seen import KEYS, fact_key
 from utils import transfermarkt_bronze_dq as bronze
 from utils import transfermarkt_current_state as current
 from utils import transfermarkt_daily_dq as daily
-from utils import transfermarkt_registry_publish as publication
 
 NOW = datetime(2026, 10, 12, 10, tzinfo=timezone.utc)
 CLOCK = NOW.replace(tzinfo=None)
@@ -283,21 +282,6 @@ def test_missing_first_seen_schema_executes_and_stays_unknown(warehouse):
     assert not checks
     assert all(item['status'] == 'UNKNOWN' and item['null_new_rows'] is None
                for item in metrics.values())
-
-
-@pytest.mark.parametrize('entity,output_columns', [
-    ('competitions', publication._COMPETITION_COLUMNS),
-    ('competition_editions', publication._EDITION_COLUMNS),
-])
-def test_real_silver_projection_proves_bronze_clock_name(warehouse, entity, output_columns):
-    _insert(warehouse, entity, _row(entity))
-    sql = publication._load_transform_sql(entity)
-    cur = SqlCursor(warehouse)
-    cur.execute(sql)
-    values = dict(zip([item[0] for item in cur.result.description], cur.fetchall()[0]))
-    assert set(values) == set(output_columns)
-    assert '_ingested_at' in SCHEMAS[entity] and '_bronze_ingested_at' not in SCHEMAS[entity]
-    assert values['_bronze_ingested_at'] == CLOCK
 
 
 @pytest.mark.parametrize('empty_count,expected_red', [(1, False), (2, True)])

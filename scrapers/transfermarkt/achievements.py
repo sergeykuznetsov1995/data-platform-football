@@ -4,10 +4,11 @@ docs/operations/transfermarkt-achievements.md.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup, Tag
@@ -466,3 +467,90 @@ def parse_achievements(source, *, recipient_type, recipient_id) -> AchievementRe
     if recipient_type == "coach":
         return _coach_rows(source, owner)
     return _json_rows(source, recipient_type, owner)
+
+
+_RECIPIENT_ENDPOINTS = {
+    "player": "player_achievement",
+    "club": "club_achievement",
+    "coach": "coach_achievement",
+}
+_RECIPIENT_SLUG_RE = re.compile(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*")
+_RECIPIENT_DECIMAL_RE = re.compile(r"[0-9]+")
+
+
+class AchievementObservationError(ValueError):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class AchievementRecipient:
+    recipient_type: str
+    recipient_id: str | int
+    slug: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.recipient_type, str) or self.recipient_type not in _RECIPIENT_ENDPOINTS:
+            raise AchievementObservationError("invalid recipient_type")
+        if isinstance(self.recipient_id, bool) or not isinstance(self.recipient_id, (str, int)):
+            raise AchievementObservationError("invalid recipient_id")
+        digits = str(self.recipient_id)
+        if not _RECIPIENT_DECIMAL_RE.fullmatch(digits) or not digits.lstrip("0"):
+            raise AchievementObservationError("invalid recipient_id")
+        object.__setattr__(self, "recipient_id", digits.lstrip("0"))
+        if self.slug is None and self.recipient_type != "coach":
+            return
+        if not isinstance(self.slug, str) or not _RECIPIENT_SLUG_RE.fullmatch(self.slug):
+            raise AchievementObservationError("invalid slug")
+
+    def inventory_entry(self) -> dict:
+        return {
+            "recipient_type": self.recipient_type,
+            "recipient_id": self.recipient_id,
+            "slug": self.slug,
+        }
+
+
+def achievement_url(
+    *, recipient_type: str, recipient_id: str | int, slug: str | None = None,
+) -> str:
+    recipient = AchievementRecipient(recipient_type, recipient_id, slug)
+    if recipient_type == "coach":
+        return f"https://www.transfermarkt.com/{recipient.slug}/erfolge/trainer/{recipient.recipient_id}"
+    return f"https://tmapi.transfermarkt.technology/{recipient_type}/{recipient.recipient_id}/achievement"
+
+
+@dataclass(frozen=True)
+class AchievementUniverse:
+    universe_version: str
+    recipients: tuple[AchievementRecipient, ...]
+    assessment_manifest_id: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.universe_version, str) or not self.universe_version.strip():
+            raise AchievementObservationError("invalid universe_version")
+        if not isinstance(self.recipients, (tuple, list)) or not self.recipients:
+            raise AchievementObservationError("invalid recipients")
+        seen = set()
+        for recipient in self.recipients:
+            if not isinstance(recipient, AchievementRecipient):
+                raise AchievementObservationError("invalid recipient")
+            identity = (recipient.recipient_type, recipient.recipient_id)
+            if identity in seen:
+                raise AchievementObservationError("duplicate recipient")
+            seen.add(identity)
+        ordered = sorted(self.recipients, key=lambda r: (r.recipient_type, r.recipient_id))
+        object.__setattr__(self, "recipients", tuple(ordered))
+        manifest = {
+            "universe_version": self.universe_version,
+            "recipients": [r.inventory_entry() for r in self.recipients],
+        }
+        canonical = json.dumps(
+            manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
+        object.__setattr__(
+            self,
+            "assessment_manifest_id",
+            hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        )

@@ -18,7 +18,7 @@ from bs4 import ParserRejectedMarkup
 from . import (
     achievements, attendance, club_values, core, referees, representation, rumour_observations, rumours,
 )
-from .referee_capture import _next_directory_page, referee_directory_url
+from .referees import _next_directory_page, referee_directory_url
 
 
 # An empty outcome has no row to carry the lane's revisions, yet its receipt

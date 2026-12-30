@@ -1,12 +1,13 @@
 """Durable SQLite cursor for bounded achievement captures."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import sqlite3
 from pathlib import Path
 from typing import Any
 
-from scrapers.transfermarkt.achievement_observations import (
+from scrapers.transfermarkt.achievements import (
     AchievementRecipient,
     AchievementUniverse,
 )
@@ -102,18 +103,40 @@ class AchievementState:
         ).fetchall()
         return tuple(AchievementRecipient(*row) for row in rows)
 
-    def mark_success(self, manifest_id: str, recipient: AchievementRecipient, extraction, receipt: dict[str, Any], at: datetime) -> None:
+    def mark_success(
+        self,
+        manifest_id: str,
+        recipient: AchievementRecipient,
+        extraction: Any,
+        receipt: dict[str, Any],
+        at: datetime,
+    ) -> None:
         if not receipt.get("verified") or not receipt.get("receipt_readback"):
             raise ValueError("recipient success requires verified physical and receipt readback")
-        if receipt.get("source_capture_id") != extraction.raw_capture_id:
+        capture_id = (
+            getattr(extraction, "raw_capture_id", None)
+            or (extraction.get("source_capture_id") if isinstance(extraction, Mapping) else None)
+            or receipt.get("source_capture_id")
+        )
+        if not capture_id or str(receipt.get("source_capture_id") or "") != str(capture_id):
             raise ValueError("recipient receipt capture differs from extraction")
-        status = extraction.rows[0]["observation_status"]
+        status = (
+            receipt.get("status")
+            or (extraction.get("status") if isinstance(extraction, Mapping) else None)
+            or (
+                extraction.rows[0]["observation_status"]
+                if getattr(extraction, "rows", None)
+                else None
+            )
+        )
+        if status not in ("observed_present", "observed_empty"):
+            raise ValueError(f"unsupported achievement observation status: {status!r}")
         with self.connection:
             self.connection.execute(
                 "UPDATE recipients SET status=?, source_capture_id=?, receipt_id=?, error=NULL, updated_at=? "
                 "WHERE manifest_id=? AND recipient_type=? AND recipient_id=?",
                 (
-                    status, extraction.raw_capture_id, str(receipt["receipt_id"]), _utc(at),
+                    status, str(capture_id), str(receipt["receipt_id"]), _utc(at),
                     manifest_id, recipient.recipient_type, recipient.recipient_id,
                 ),
             )

@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from . import attendance, club_sections, core, native_writer, parsing, rumours, section_catalog, sections
 from .models import FetchOutcome, FetchStatus
 from .raw_store import RawStoreError
-from .referee_capture import _next_directory_page, referee_directory_url, referee_profile_url
+from .referees import _next_directory_page, referee_directory_url, referee_profile_url
 
 
 class CoreRunError(RuntimeError):

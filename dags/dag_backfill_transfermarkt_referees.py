@@ -48,14 +48,10 @@ def _validate_referee_history(**context):
         raise AirflowException('history coverage report belongs to another run')
     if report.get('status') == 'error':
         raise AirflowException('historical referee backfill has unresolved scopes')
-    from dags.utils import transfermarkt_native_v2 as native
     from dags.utils.transfermarkt_referees import run_referee_physical_dq
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 
-    connection = native.connect()
-    try:
-        dq = run_referee_physical_dq(connection, run_id=str(context['run_id']))
-    finally:
-        connection.close()
+    dq = run_referee_physical_dq(PyIcebergBronzeWriter(), run_id=str(context['run_id']))
     if not dq.get('completed') or dq.get('status') != 'GREEN':
         raise AirflowException('historical referee physical DQ is not GREEN')
     report['physical_dq'] = dq

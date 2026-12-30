@@ -123,9 +123,9 @@ LEGACY_SCOPE_TABLES = (
 )
 
 # The promoted registry, read read-only by the freshness gate.
-REGISTRY_COMPETITIONS_TABLE = 'iceberg.silver.transfermarkt_competitions_v2'
+REGISTRY_COMPETITIONS_TABLE = 'iceberg.bronze.transfermarkt_competitions'
 REGISTRY_EDITIONS_TABLE = (
-    'iceberg.silver.transfermarkt_competition_editions_v2'
+    'iceberg.bronze.transfermarkt_competition_editions'
 )
 
 NATIVE_ENTITIES = (
@@ -3725,18 +3725,21 @@ def _registry_current_edition_count(cur, registry_snapshot_id: str) -> int:
 
     return int(_scalar(cur, f"""
 SELECT COUNT(*)
-FROM {REGISTRY_COMPETITIONS_TABLE} c
-JOIN {REGISTRY_EDITIONS_TABLE} e
-  ON e.competition_id = c.competition_id
- AND e.registry_snapshot_id = c.registry_snapshot_id
-WHERE c.registry_snapshot_id = {_sql_literal(registry_snapshot_id)}
-  AND c.active = true
-  AND c.classification_status = 'eligible'
-  AND c.gender = 'men'
-  AND c.age_category = 'senior'
-  AND c.team_type IN ('club', 'national_team')
-  AND e.active = true
-  AND e.is_current = true
+FROM (
+    SELECT DISTINCT c.competition_id, e.edition_id
+    FROM {REGISTRY_COMPETITIONS_TABLE} c
+    JOIN {REGISTRY_EDITIONS_TABLE} e
+      ON e.competition_id = c.competition_id
+     AND e.registry_snapshot_id = c.registry_snapshot_id
+    WHERE c.registry_snapshot_id = {_sql_literal(registry_snapshot_id)}
+      AND c.active = true
+      AND c.classification_status = 'eligible'
+      AND c.gender = 'men'
+      AND c.age_category = 'senior'
+      AND c.team_type IN ('club', 'national_team')
+      AND e.active = true
+      AND e."current" = true
+)
 """) or 0)
 
 

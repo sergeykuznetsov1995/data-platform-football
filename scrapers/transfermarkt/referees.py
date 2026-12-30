@@ -6,7 +6,8 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import json
 import re
-from typing import Any
+from typing import Any, Iterable, Mapping
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -596,6 +597,97 @@ def _completeness_proof(value: Any) -> str:
     if not isinstance(value, str) or not value:
         raise RefereeParseError('completeness_proof_missing')
     return value
+
+
+_SLUG_RE = re.compile(r'[^/]+')
+_COMPETITION_PATH_RE = re.compile(
+    r'/startseite/(?P<route>wettbewerb|pokalwettbewerb)/(?P<id>[A-Za-z0-9]+)(?:[/?#]|$)',
+)
+
+
+class RefereeCaptureError(ValueError):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def referee_directory_url(scope: Mapping[str, Any], *, page: int = 1) -> str:
+    if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+        raise RefereeCaptureError('directory_page_invalid')
+    competition = str(scope.get('competition_id') or '')
+    edition = str(scope.get('edition_id') or '')
+    slug = str(scope.get('slug') or '')
+    route = str(scope.get('route') or '')
+    if not _SLUG_RE.fullmatch(slug) or route not in {'wettbewerb', 'pokalwettbewerb'}:
+        raise RefereeCaptureError('directory_identity_invalid')
+    if not re.fullmatch(r'[A-Za-z0-9]+', competition) or not re.fullmatch(r'[0-9]{4}', edition):
+        raise RefereeCaptureError('directory_identity_invalid')
+    url = (
+        f'https://www.transfermarkt.com/{slug}/schiedsrichter/{route}/'
+        f'{competition}/saison_id/{edition}/plus/1'
+    )
+    return url if page == 1 else f'{url}/page/{page}'
+
+
+def referee_profile_url(referee_id: Any) -> str:
+    if isinstance(referee_id, bool) or not re.fullmatch(r'[0-9]+', str(referee_id)):
+        raise RefereeCaptureError('referee_id_invalid')
+    number = int(referee_id)
+    if number < 1:
+        raise RefereeCaptureError('referee_id_invalid')
+    return f'https://www.transfermarkt.com/-/profil/schiedsrichter/{number}'
+
+
+def referee_scopes(
+    registry_rows: Iterable[Mapping[str, Any]], *, historical: bool = False,
+) -> tuple[dict[str, Any], ...]:
+    from dags.utils.transfermarkt_scope_planner import eligible_registry_scopes
+
+    rows = list(registry_rows)
+    targets = eligible_registry_scopes(rows)
+    by_key = {
+        (str(row.get('competition_id')), str(row.get('edition_id'))): row for row in rows
+    }
+    selected = []
+    for target in targets:
+        if target.current == historical:
+            continue
+        row = by_key.get((target.competition_id, target.edition_id))
+        if row is None:
+            raise RefereeCaptureError('registry_scope_missing')
+        source_url = str(row.get('competition_source_url') or '')
+        match = _COMPETITION_PATH_RE.search(urlsplit(source_url).path)
+        if match is None or match.group('id').upper() != target.competition_id.upper():
+            raise RefereeCaptureError('registry_route_invalid')
+        selected.append({
+            'scope_id': target.scope_id,
+            'competition_id': target.competition_id,
+            'edition_id': target.edition_id,
+            'current': target.current,
+            'slug': str(row.get('slug') or ''),
+            'route': match.group('route'),
+            'registry_snapshot_id': str(row.get('registry_snapshot_id') or ''),
+            'canonical_season': str(row.get('canonical_season') or ''),
+            'competition_source_url': source_url,
+            '_registry_row': row,
+        })
+    return tuple(selected)
+
+
+def _next_directory_page(html: str, scope: Mapping[str, Any], page: int) -> bool:
+    soup = BeautifulSoup(html, 'html.parser')
+    links = soup.select('.naechste-seite a[href], a.naechste-seite[href]')
+    if not links:
+        return False
+    if len(links) != 1:
+        raise RefereeCaptureError('directory_pagination_ambiguous')
+    target = urljoin(referee_directory_url(scope, page=page), links[0]['href'])
+    if '/spielbericht' in urlsplit(target).path:
+        raise RefereeCaptureError('route_forbidden')
+    if target != referee_directory_url(scope, page=page + 1):
+        raise RefereeCaptureError('pagination_link_invalid')
+    return True
+
 
 
 def _result_revisions(parser_revision: str, schema_revision: str):

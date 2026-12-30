@@ -1,5 +1,5 @@
 {
-  "policy_version": 3,
+  "policy_version": 4,
   "dag_id": "dag_discover_transfermarkt_registry",
   "approved_by": "sergeykuznetsov1995",
   "approved_at": "2026-11-07T00:00:00Z",
@@ -19,9 +19,7 @@
   "allowed_write_tables": [
     "iceberg.bronze.transfermarkt_competition_editions",
     "iceberg.bronze.transfermarkt_competitions",
-    "iceberg.ops.transfermarkt_registry_state_v2",
-    "iceberg.silver.transfermarkt_competition_editions_v2",
-    "iceberg.silver.transfermarkt_competitions_v2"
+    "iceberg.ops.transfermarkt_registry_state_v2"
   ],
   "scaling": {
     "request_multiplier": 1.5,

@@ -49,8 +49,8 @@ SCOPE_SELECTION_MODES = frozenset({
 
 REGISTRY_STATE_TABLE = 'iceberg.ops.transfermarkt_registry_state_v2'
 SCOPE_MANIFEST_TABLE = 'iceberg.ops.transfermarkt_scope_manifest_v2'
-COMPETITIONS_TABLE = 'iceberg.silver.transfermarkt_competitions_v2'
-EDITIONS_TABLE = 'iceberg.silver.transfermarkt_competition_editions_v2'
+COMPETITIONS_TABLE = 'iceberg.bronze.transfermarkt_competitions'
+EDITIONS_TABLE = 'iceberg.bronze.transfermarkt_competition_editions'
 
 
 class ScopePlanningError(ValueError):
@@ -1030,6 +1030,30 @@ def build_promoted_registry_query(
           )
     )
     WHERE rn = 1
+), promoted_competitions AS (
+    SELECT *
+    FROM (
+        SELECT b.*, ROW_NUMBER() OVER (
+            PARTITION BY b.competition_id
+            ORDER BY b.discovered_at DESC, b.source_body_hash DESC
+        ) AS _tm_rn
+        FROM {COMPETITIONS_TABLE} b
+        JOIN promoted p ON p.registry_snapshot_id = b.registry_snapshot_id
+        WHERE b.competition_id IS NOT NULL
+    )
+    WHERE _tm_rn = 1
+), promoted_editions AS (
+    SELECT *
+    FROM (
+        SELECT b.*, ROW_NUMBER() OVER (
+            PARTITION BY b.competition_id, b.edition_id
+            ORDER BY b.discovered_at DESC, b.source_body_hash DESC
+        ) AS _tm_rn
+        FROM {EDITIONS_TABLE} b
+        JOIN promoted p ON p.registry_snapshot_id = b.registry_snapshot_id
+        WHERE b.competition_id IS NOT NULL AND b.edition_id IS NOT NULL
+    )
+    WHERE _tm_rn = 1
 )
 SELECT
     c.competition_id,
@@ -1059,7 +1083,7 @@ SELECT
     e.start_date,
     e.end_date,
     e.active AS edition_active,
-    e.is_current,
+    e."current" AS is_current,
     e.participant_count,
     e.participant_hash,
     e.source_url AS edition_source_url,
@@ -1070,8 +1094,8 @@ SELECT
     p.registry_snapshot_id,
     s.last_success_at,
     COALESCE(d.pending, 0) AS career_fetches_pending
-FROM {COMPETITIONS_TABLE} c
-JOIN {EDITIONS_TABLE} e
+FROM promoted_competitions c
+JOIN promoted_editions e
   ON e.competition_id = c.competition_id
 JOIN promoted p
   ON p.registry_snapshot_id = c.registry_snapshot_id
@@ -1083,7 +1107,7 @@ LEFT JOIN (
 LEFT JOIN last_complete_scope s
   ON s.competition_id = c.competition_id
  AND s.edition_id = e.edition_id
-{'WHERE e.is_current = TRUE' if current_only else ''}
+{'WHERE e."current" = TRUE' if current_only else ''}
 ORDER BY c.competition_id, e.edition_id"""
 
 

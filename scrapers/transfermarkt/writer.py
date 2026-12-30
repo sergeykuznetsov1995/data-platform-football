@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 import os
 import re
 import time  # noqa: F401 — donor tests patch the shared time module through here
@@ -1936,6 +1937,53 @@ def guard_frames(
                     )
 
 
+_ROW_TIMESTAMP_COLUMNS = frozenset({"fetched_at", "observed_at", "_ingested_at", "first_seen_at"})
+
+
+def _cell(column: str, value: Any) -> Any:
+    """Store-independent value for one frame cell (matches transfermarkt_current_write._cell)."""
+    import pandas as pd
+
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple, dict, set, bytes)):
+        try:
+            if bool(pd.isna(value)):
+                return None
+        except (TypeError, ValueError):
+            pass
+    if column in _ROW_TIMESTAMP_COLUMNS:
+        parsed = pd.Timestamp(value)
+        if parsed.tzinfo is not None:
+            parsed = parsed.tz_convert("UTC").tz_localize(None)
+        return parsed.isoformat(timespec="microseconds")
+    import numpy as np
+
+    if isinstance(value, (bool, np.bool_)):
+        return "true" if value else "false"
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        return str(int(number)) if number.is_integer() else repr(number)
+    text = str(value)
+    if text in {"nan", "NaT", "<NA>", "None"}:
+        return "__NULL__"
+    return text
+
+
+def _rows(frame: Any) -> list[tuple[Any, ...]]:
+    rows = [
+        tuple(_cell(column, value) for column, value in zip(frame.columns, row))
+        for row in frame.itertuples(index=False, name=None)
+    ]
+    return sorted(rows, key=lambda row: json.dumps(row))
+
+
 def guard_cached_frames(
     scraper: Any,
     outputs: Sequence[Any],
@@ -1958,7 +2006,6 @@ def guard_cached_frames(
         return
 
     py_writer = _resolve_pyiceberg_writer(scraper, pyiceberg_writer)
-    from dags.utils.transfermarkt_current_write import _rows
     from scrapers.transfermarkt.revisions import CAREER_NULLABLE_ADDITIONS
 
     for output, frame, refs in eligible:
@@ -2038,6 +2085,7 @@ __all__ = [
     "plan_to_table_batches",
     "shared_writer_lock_ready",
     "transfermarkt_write_lock_context",
+    "_rows",
     "write_core_bundle_pyiceberg",
     "write_is_journalled",
     "writer_deadline",

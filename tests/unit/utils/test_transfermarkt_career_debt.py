@@ -133,15 +133,15 @@ def test_scope_writer_merges_unchanged_attributes_but_preserves_a_b_a(scraper):
 
 
 def _career_registry(db):
-    db.execute('CREATE TABLE transfermarkt_competitions_v2 (competition_id text, '
+    db.execute('CREATE TABLE transfermarkt_competitions (competition_id text, '
         'registry_snapshot_id text, active boolean, classification_status text, gender text, '
         'age_category text, team_type text, competition_type text)')
-    db.execute('CREATE TABLE transfermarkt_competition_editions_v2 (competition_id text, '
+    db.execute('CREATE TABLE transfermarkt_competition_editions (competition_id text, '
         'edition_id text, registry_snapshot_id text, active boolean)')
     for comp in ('GB1', 'ES1'):
-        db.execute('INSERT INTO transfermarkt_competitions_v2 VALUES '
+        db.execute('INSERT INTO transfermarkt_competitions VALUES '
             "(?, 'registry', true, 'eligible', 'men', 'senior', 'club', 'domestic_league')", (comp,))
-        db.execute('INSERT INTO transfermarkt_competition_editions_v2 VALUES '
+        db.execute('INSERT INTO transfermarkt_competition_editions VALUES '
             "(?, '2026', 'registry', true)", (comp,))
 
 

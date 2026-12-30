@@ -15,13 +15,13 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture(autouse=True)
 def green_physical_dq(monkeypatch):
-    from dags.utils import transfermarkt_native_v2 as native
     from dags.utils import transfermarkt_referees as writer
+    from scrapers.base import pyiceberg_writer as piw
 
-    monkeypatch.setattr(native, 'connect', lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(piw, 'PyIcebergBronzeWriter', lambda: SimpleNamespace())
     monkeypatch.setattr(
         writer, 'run_referee_physical_dq',
-        lambda connection, *, run_id=None: {'completed': True, 'status': 'GREEN', 'run_id': run_id},
+        lambda py_writer, *, run_id=None: {'completed': True, 'status': 'GREEN', 'run_id': run_id},
     )
 
 
@@ -125,7 +125,7 @@ def test_daily_dq_red_is_persisted_and_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(daily, 'STATE_DIR', tmp_path)
     monkeypatch.setattr(
         writer, 'run_referee_physical_dq',
-        lambda connection: {'completed': True, 'status': 'RED', 'errors': ['duplicate_natural_key']},
+        lambda py_writer: {'completed': True, 'status': 'RED', 'errors': ['duplicate_natural_key']},
     )
     with pytest.raises(Exception, match='not GREEN'):
         daily.run_daily_referee_dq(run_id='scheduled__dq-red', logical_date=datetime(2026, 11, 21))

@@ -103,8 +103,8 @@ from utils.transfermarkt_scope_state import (
 # Non-slotted promoted-registry relations (values mirror
 # utils.transfermarkt_scope_planner.COMPETITIONS_TABLE / EDITIONS_TABLE;
 # equality is asserted by unit tests).
-COMPETITIONS_REGISTRY_TABLE = 'iceberg.silver.transfermarkt_competitions_v2'
-EDITIONS_REGISTRY_TABLE = 'iceberg.silver.transfermarkt_competition_editions_v2'
+COMPETITIONS_REGISTRY_TABLE = 'iceberg.bronze.transfermarkt_competitions'
+EDITIONS_REGISTRY_TABLE = 'iceberg.bronze.transfermarkt_competition_editions'
 
 COMPETITIONS_BRONZE_TABLE = 'iceberg.bronze.transfermarkt_competitions'
 EDITIONS_BRONZE_TABLE = 'iceberg.bronze.transfermarkt_competition_editions'
@@ -791,7 +791,7 @@ def build_registry_target_sql(registry_snapshot_id: str) -> str:
     Airflow imports so phase F3 can reuse it standalone.
     """
 
-    return f"""SELECT c.competition_id, e.edition_id
+    return f"""SELECT DISTINCT c.competition_id, e.edition_id
 FROM {COMPETITIONS_REGISTRY_TABLE} c
 JOIN {EDITIONS_REGISTRY_TABLE} e
   ON e.competition_id = c.competition_id
