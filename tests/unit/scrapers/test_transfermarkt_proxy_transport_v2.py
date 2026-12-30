@@ -2007,16 +2007,22 @@ def test_web_session_rotates_lease_at_max_web_requests_but_not_for_tmapi():
                     201,
                     dict(
                         id=f'lease-{self.lease_seq}',
-                        token='tok',
+                        token=f'lease-secret-{self.lease_seq}',
                         proxy_url='http://gateway:8900',
-                        max_bytes=1_000_000,
+                        max_bytes=kwargs['json']['max_bytes'],
                         expires_at=9_999_999_999,
+                        stream_id='current-0',
                     ),
                 )
             if url.endswith('/v1/transfermarkt/request-permits/origin'):
                 self.permit_seq += 1
                 return _ControlResponse(
-                    200, dict(granted=True, permit_id=f'p-{self.permit_seq}')
+                    200,
+                    dict(
+                        granted=True,
+                        permit_id=f'{self.permit_seq:064x}',
+                        permit_token='s' * 32,
+                    ),
                 )
             if url.endswith('/v1/transfermarkt/request-permits/consume-origin'):
                 pid = kwargs['json']['permit_id']
