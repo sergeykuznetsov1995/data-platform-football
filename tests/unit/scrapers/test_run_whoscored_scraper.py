@@ -2745,3 +2745,64 @@ def test_daily_include_frozen_bypasses_frozen_daily_scopes_ready(monkeypatch, tm
     assert rc == 0
     assert len(service_cls.instances) == 2
     assert report["scopes"][0]["status"] == "success"
+
+
+@pytest.mark.unit
+def test_daily_clears_frozen_set_when_all_selected_scopes_are_frozen():
+    import argparse
+
+    s1 = runner.RunnerScope.parse("ENG-Premier League=2526")
+    calls = []
+
+    class DummyService:
+        def __init__(self, scope, **_kwargs):
+            self.scope = scope
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def probe_egress(self):
+            calls.append(("probe", self.scope.spec))
+
+        def traffic_stats(self):
+            return {"requests": 1, "route_successes": {"direct_http": 1}}
+
+        def sync_schedule(self, **_kwargs):
+            calls.append(("schedule", self.scope.spec))
+            return _result("schedule", counts={"schedule": 1})
+
+        def sync_matches(self, **_kwargs):
+            calls.append(("matches", self.scope.spec))
+            return _result("matches", counts={"matches": 0})
+
+        def sync_previews(self, **_kwargs):
+            calls.append(("previews", self.scope.spec))
+            return _result("previews", counts={"previews": 0})
+
+    report = runner._new_report("daily", (s1,))
+    args = argparse.Namespace(
+        command="daily",
+        daily_part="matches",
+        split_lanes="true",
+        max_matches=None,
+    )
+    runner._run_service_operations(
+        service_cls=DummyService,
+        selected=[(s1, s1)],
+        catalog=None,
+        repository=None,
+        report=report,
+        args=args,
+        operations=("schedule",),
+        frozen_scopes={"ENG-Premier League=2526"},
+    )
+    assert calls == [
+        ("probe", "ENG-Premier League=2526"),
+        ("schedule", "ENG-Premier League=2526"),
+        ("matches", "ENG-Premier League=2526"),
+        ("previews", "ENG-Premier League=2526"),
+    ]
+    assert report["scopes"][0]["status"] == "success"

@@ -2949,7 +2949,12 @@ def test_iter_stage_xg_rows_pyiceberg_streams_chunks_and_frozen_daily_scopes(
             "season": "2526",
             "entity_group": "stages",
             "batch_id": "wss2-xg",
-            "entity_counts_json": json.dumps({"whoscored_player_stage_stats": 3}),
+            "entity_counts_json": json.dumps(
+                {
+                    "whoscored_player_stage_stats": 3,
+                    "whoscored_team_stage_stats": 2,
+                }
+            ),
             "dataset_states_json": states_json,
             "payload_sha256": "d" * 64,
             "raw_uris_json": "[]",
@@ -3016,5 +3021,44 @@ def test_iter_stage_xg_rows_pyiceberg_streams_chunks_and_frozen_daily_scopes(
         [closed_season],
         daily_part="matches",
         split_lanes=False,
+        as_of=date(2026, 12, 30),
+    ) == set()
+    # Empty expected_stage_ids fails open (must NOT freeze).
+    with monkeypatch.context() as mp:
+        mp.setattr(repo, "latest_schedule_stage_ids", lambda *_args: ())
+        assert repo.frozen_daily_scopes_ready(
+            [closed_season],
+            daily_part="stages",
+            as_of=date(2026, 12, 30),
+        ) == set()
+    # A newer partial stage manifest missing one STAGE_XG_CATEGORIES key must NOT freeze.
+    t2 = datetime(2026, 12, 21, 10, 0, 0)
+    repo._write_pyiceberg_table(
+        SCOPE_MANIFEST_TABLE,
+        pd.DataFrame(
+            [
+                {
+                    "league": "L",
+                    "season": "2526",
+                    "entity_group": "stages",
+                    "batch_id": "wss2-xg-partial",
+                    "entity_counts_json": json.dumps(
+                        {"whoscored_team_stage_stats": 2}
+                    ),
+                    "dataset_states_json": states_json,
+                    "payload_sha256": "e" * 64,
+                    "raw_uris_json": "[]",
+                    "parser_version": PARSER_VERSION,
+                    "state": "success",
+                    "completed_at": t2,
+                    "_ingested_at": t2,
+                }
+            ]
+        ),
+        mode="append",
+    )
+    assert repo.frozen_daily_scopes_ready(
+        [closed_season],
+        daily_part="stages",
         as_of=date(2026, 12, 30),
     ) == set()

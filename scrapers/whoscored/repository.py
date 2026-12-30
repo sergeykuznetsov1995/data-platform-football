@@ -8223,6 +8223,11 @@ class WhoScoredRepository:
                         _nl(r.get("batch_id")),
                     ),
                 )
+                if not all(
+                    _json_has_key(latest.get("entity_counts_json"), t)
+                    for t in STAGE_XG_CATEGORIES
+                ):
+                    continue
                 if (
                     str(latest.get("parser_version") or "")
                     not in CATALOG_AND_STAGE_FEED_PARSER_VERSIONS
@@ -8250,7 +8255,7 @@ class WhoScoredRepository:
                 checked_stage_ids = {
                     int(k) for k in feed_checks if str(k).isdigit()
                 }
-                if expected_stage_ids and not expected_stage_ids.issubset(
+                if not expected_stage_ids or not expected_stage_ids.issubset(
                     checked_stage_ids
                 ):
                     continue

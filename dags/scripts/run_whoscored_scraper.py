@@ -1624,6 +1624,13 @@ def _run_service_operations(
     daily_matches = args.command == "daily" and args.daily_part == "matches"
     preview_first = set(os.environ.get("WHOSCORED_PREVIEW_FIRST_SCOPES", "").splitlines())
     frozen_set = set(frozen_scopes)
+    selected_specs = {scope.spec for scope, _ in selected}
+    if selected_specs and frozen_set and selected_specs.issubset(frozen_set):
+        logger.info(
+            "All %d selected WhoScored scopes are frozen; disabling freeze skip to preserve rule (c) live probe",
+            len(selected_specs),
+        )
+        frozen_set = set()
     try:
         init_params = inspect.signature(service_cls).parameters
     except (TypeError, ValueError):
