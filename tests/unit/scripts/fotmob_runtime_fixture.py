@@ -88,14 +88,6 @@ def shared_handoff_proof(
     git_sha: str = "a" * 40,
     shared_container: str = "3" * 64,
 ) -> dict:
-    xref_writers = [
-        "xref_transforms.xref_team",
-        "xref_transforms.xref_referee",
-        "xref_transforms.xref_match",
-        "xref_transforms.xref_manager",
-        "xref_player",
-    ]
-    xref_tail = ["validate_xref", "end_marker"]
     hashes = materialize_shared_runtime(release_root)
     return {
         "shared_scheduler_container": shared_container,
@@ -122,34 +114,17 @@ def shared_handoff_proof(
             "present": True,
             "fileloc": "/opt/airflow/dags/dag_sofascore_pipeline.py",
             "sensor_present": True,
-            "xref_present": True,
+            "e3_present": True,
             "e4_present": True,
             "finalizer_present": True,
-            "sensor_downstream": ["trigger_xref_transforms"],
-            "xref_upstream": ["wait_for_fotmob_publication"],
+            "sensor_downstream": ["trigger_e3_transforms"],
+            "e3_upstream": ["wait_for_fotmob_publication"],
             "e4_downstream": ["finalize_fotmob_publication"],
             "finalizer_upstream": [
                 "trigger_e4_transforms",
                 "wait_for_fotmob_publication",
             ],
             "finalizer_trigger_rule": "all_done",
-        },
-        "serialized_xref": {
-            "present": True,
-            "fileloc": "/opt/airflow/dags/dag_transform_xref.py",
-            "task_ids": [
-                "start_marker",
-                "validate_fotmob_publication_consumer",
-                *xref_writers,
-                *xref_tail,
-            ],
-            "start_present": True,
-            "preflight_present": True,
-            "start_downstream": ["validate_fotmob_publication_consumer"],
-            "preflight_upstream": ["start_marker"],
-            "preflight_descendants": [*xref_writers, *xref_tail],
-            "preflight_trigger_rule": "all_success",
-            "task_trigger_rules": {task_id: "all_success" for task_id in xref_writers},
         },
         "serialized_downstream": {
             "dag_transform_e3": _downstream_proof(
@@ -161,11 +136,6 @@ def shared_handoff_proof(
                 "dag_transform_e4",
                 "silver_e4.matchhistory_match_odds",
                 has_start=True,
-            ),
-            "dag_transform_fbref_gold": _downstream_proof(
-                "dag_transform_fbref_gold",
-                "transfermarkt_reader_precondition",
-                has_start=False,
             ),
         },
         "next_scheduled_interval": next_schedule_boundary(),

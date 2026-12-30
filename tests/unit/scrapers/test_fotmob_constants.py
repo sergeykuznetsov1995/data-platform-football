@@ -19,12 +19,7 @@ pytestmark = pytest.mark.unit
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SILVER_SQL = PROJECT_ROOT / "dags" / "sql" / "silver"
-MAP_CONSUMERS = {
-    "xref_manager.sql.j2",
-    "xref_match.sql",
-    "xref_referee.sql.j2",
-    "xref_team.sql.j2",
-}
+MAP_CONSUMERS: set[str] = set()
 
 
 def test_registry_is_complete_and_keeps_the_legacy_public_shape():

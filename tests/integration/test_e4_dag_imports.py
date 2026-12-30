@@ -118,55 +118,26 @@ class TestE4DagImports:
         task_ids = {t.task_id for t in dag.tasks}
 
         expected_minima = {
-            # silver_e4: matchhistory_match_odds (legacy sofascore_player_ratings retired in #2827)
+            "start_marker",
+            "validate_fotmob_publication_consumer",
             "silver_e4.matchhistory_match_odds",
-            # gold_e4: 2 narrow facts (goal/card/substitution dropped — #448)
-            "gold_e4.fct_match_odds",
-            "gold_e4.fct_match_rating",
+            "validate_e4",
+            "end_marker",
         }
         assert "silver_e4.sofascore_player_ratings" not in task_ids
-        # The DAG also has start/end markers + a validate task; assert that
-        # the union of expected_minima + ≥1 validate-style task is present.
+        assert not any(tid.startswith("gold_e4.") for tid in task_ids)
         missing = expected_minima - task_ids
         assert not missing, (
             f"E4 DAG missing tasks: {sorted(missing)}. "
             f"Tasks: {sorted(task_ids)}"
         )
-        # Total must be ≥ 7 (2 silver + 2 gold + ≥3 markers/validate).
-        assert len(dag.tasks) >= 7, (
-            f"E4 DAG expected >=7 tasks, got {len(dag.tasks)}: "
+        assert len(dag.tasks) >= 5, (
+            f"E4 DAG expected >=5 tasks, got {len(dag.tasks)}: "
             f"{sorted(task_ids)}"
         )
 
-    def test_e4_dag_silver_runs_before_gold(self, dag_bag):
-        """Earliest gold task must transitively depend on a silver task."""
+    def test_e4_dag_validate_runs_after_silver(self, dag_bag):
         dag = dag_bag.dags[self.DAG_ID]
-
-        # Pick ANY gold task and walk upstream until we find silver_e4.*.
-        gold_task_ids = [
-            t.task_id for t in dag.tasks if t.task_id.startswith("gold_e4.")
-        ]
-        assert gold_task_ids, "no gold_e4.* tasks present"
-        gold_task = dag.get_task(gold_task_ids[0])
-
-        seen = set()
-        stack = list(gold_task.upstream_list)
-        while stack:
-            t = stack.pop()
-            if t.task_id in seen:
-                continue
-            seen.add(t.task_id)
-            stack.extend(t.upstream_list)
-
-        silver_seen = {tid for tid in seen if tid.startswith("silver_e4.")}
-        assert silver_seen, (
-            f"{gold_task.task_id} has no silver_e4.* upstream. "
-            f"Upstream chain: {sorted(seen)}"
-        )
-
-    def test_e4_dag_validate_runs_after_gold(self, dag_bag):
-        dag = dag_bag.dags[self.DAG_ID]
-        # Find a validate task — name may be 'validate_e4' or contain 'validate'.
         validate_candidates = [
             t for t in dag.tasks
             if "validate" in t.task_id.lower() and "e4" in t.task_id.lower()
@@ -184,9 +155,9 @@ class TestE4DagImports:
             seen.add(t.task_id)
             stack.extend(t.upstream_list)
 
-        gold_upstream = {tid for tid in seen if tid.startswith("gold_e4.")}
-        assert gold_upstream, (
-            f"{validate.task_id} has no gold_e4.* upstream. "
+        silver_upstream = {tid for tid in seen if tid.startswith("silver_e4.")}
+        assert silver_upstream, (
+            f"{validate.task_id} has no silver_e4.* upstream. "
             f"Upstream: {sorted(seen)}"
         )
 
@@ -195,7 +166,6 @@ class TestE4DagImports:
         tags = set(dag.tags)
         assert "medallion-e4" in tags
         assert "silver" in tags
-        assert "gold" in tags
 
     def test_master_pipeline_triggers_e4(self, dag_bag):
         master = dag_bag.dags.get("dag_master_pipeline")

@@ -87,15 +87,6 @@ def test_deprecated_season_stages_metadata_is_removed():
     assert "whoscored_season_stages" not in corpus
 
 
-def test_whoscored_consumers_document_manifest_backed_schedule_view():
-    for filename in (
-        "fct_team_match_audit.yaml",
-        "fct_team_season_stats.yaml",
-    ):
-        text = (DESCRIPTIONS / filename).read_text(encoding="utf-8")
-        assert "bronze.whoscored_schedule_current" in text
-
-
 def test_whoscored_bronze_descriptions_track_the_runtime_parser_version():
     version = PARSER_VERSION.rsplit("-v", 1)[-1]
     for filename in (

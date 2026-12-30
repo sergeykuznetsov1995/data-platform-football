@@ -208,10 +208,21 @@ SELECT
     sn.shot_id,
     sn.understat_game_id,
 
-    xt.canonical_id                                AS team_id,
-    xp.canonical_id                                AS player_id,
-    COALESCE(xa_id.canonical_id, xa_name.canonical_id)
-                                                    AS assist_player_id,
+    CASE
+        WHEN sn.understat_team_source_id IS NOT NULL
+        THEN 'us_' || lower(regexp_replace(trim(sn.understat_team_source_id), '\s+', '_'))
+        ELSE NULL
+    END                                            AS team_id,
+    CASE
+        WHEN sn.understat_player_source_id IS NOT NULL
+        THEN 'us_' || sn.understat_player_source_id
+        ELSE NULL
+    END                                            AS player_id,
+    CASE
+        WHEN COALESCE(sn.understat_assist_player_source_id, upd.understat_player_id) IS NOT NULL
+        THEN 'us_' || COALESCE(sn.understat_assist_player_source_id, upd.understat_player_id)
+        ELSE NULL
+    END                                            AS assist_player_id,
 
     sn.minute,
     sn.x,
@@ -232,35 +243,9 @@ SELECT
 
 FROM shots_norm sn
 
--- Team: name-based, orphan-EXCLUDED (orphan 'us_<slug>' must not leak, #506).
-LEFT JOIN iceberg.silver.xref_team xt
-       ON xt.source     = 'understat'
-      AND xt.source_id  = sn.understat_team_source_id
-      AND xt.league     = sn.league
-      AND xt.season     = sn.season
-      AND xt.confidence <> 'orphan'
-
--- Player: orphan-tolerant (xref_player emits us_* canonical for orphans).
-LEFT JOIN iceberg.silver.xref_player xp
-       ON xp.source    = 'understat'
-      AND xp.source_id = sn.understat_player_source_id
-      AND xp.league    = sn.league
-      AND xp.season    = sn.season
-
--- Assister: native roster id first; name dictionary is compatibility fallback.
-LEFT JOIN iceberg.silver.xref_player xa_id
-       ON xa_id.source    = 'understat'
-      AND xa_id.source_id = sn.understat_assist_player_source_id
-      AND xa_id.league    = sn.league
-      AND xa_id.season    = sn.season
-
+-- Legacy silver.xref_{team,player} joins retired in #2903; keep source-scoped
+-- 'us_*' identifiers and historical assist name dictionary lookup.
 LEFT JOIN us_player_dim upd
        ON upd.player_norm = sn.assist_player_norm
       AND upd.league      = sn.league
       AND upd.season      = sn.season
-
-LEFT JOIN iceberg.silver.xref_player xa_name
-       ON xa_name.source    = 'understat'
-      AND xa_name.source_id = upd.understat_player_id
-      AND xa_name.league    = sn.league
-      AND xa_name.season    = sn.season

@@ -7,7 +7,7 @@ Two layers:
   Layer A (static, NO Trino) — regex over the SQL files. Runs on the host.
     R1 ROLLUP          ERROR  — GROUP BY + aggregate on a *_season table (grain ↑).
     R2 SILVER_ON_SILVER WARN  — reads iceberg.silver.<non-xref> (cross-table dependency).
-    R3 XREF_PREDICATE  ERROR  — xref_* JOIN missing (league AND season).
+    R3 XREF_PREDICATE  ERROR  — references retired iceberg.silver.xref_* (#2903).
     R4 CROSS_SOURCE    WARN   — ≥2 distinct source prefixes referenced (xref excepted).
     R5 NAMING          WARN   — file name not {source}_{entity}_{grain}.
     R6 NO_DDL          ERROR  — file contains CREATE TABLE / INSERT.
@@ -180,7 +180,6 @@ def audit_file(path: Path, cores: dict[str, dict] | None = None) -> list[dict]:
     raw = path.read_text(encoding='utf-8')
     sql = strip_sql(raw)
     findings: list[dict] = []
-    is_xref = stem.startswith('xref_')
 
     # R6 NO_DDL — pure SELECT expected.
     if _DDL.search(sql):
@@ -203,25 +202,17 @@ def audit_file(path: Path, cores: dict[str, dict] | None = None) -> list[dict]:
         findings.append({'rule': 'R2', 'sev': 'WARN',
                          'detail': f'reads silver.{{{", ".join(silver_refs)}}}'})
 
-    # R3 XREF_PREDICATE — each xref_* reference must carry league AND season nearby.
-    # xref is loaded either via JOIN ... ON (predicate after) or a CTE
-    # `SELECT ..., league, season FROM xref_*` (predicate before, in the SELECT list),
-    # so the window is two-sided. xref_* files reference xref by definition — skip them.
-    if not is_xref:
-        for m in _XREF_JOIN.finditer(sql):
-            window = sql[max(0, m.start() - 300):m.end() + 600].lower()
-            if 'league' not in window or 'season' not in window:
-                findings.append({'rule': 'R3', 'sev': 'ERROR',
-                                 'detail': f'{m.group(1)} reference missing (league AND season) predicate'})
-                break
+    # R3 XREF_PREDICATE — legacy iceberg.silver.xref_* retired in #2903.
+    if _XREF_JOIN.search(sql):
+        findings.append({'rule': 'R3', 'sev': 'ERROR',
+                         'detail': 'references retired iceberg.silver.xref_* (#2903)'})
 
-    # R4 CROSS_SOURCE — ≥2 distinct source prefixes among bronze/silver refs (xref excepted).
-    if not is_xref:
-        srcs = {s for ref in _ANY_REF.findall(sql)
-                if not ref.startswith('xref_') and (s := source_of(ref))}
-        if len(srcs) >= 2:
-            findings.append({'rule': 'R4', 'sev': 'WARN',
-                             'detail': f'cross-source refs: {", ".join(sorted(srcs))}'})
+    # R4 CROSS_SOURCE — ≥2 distinct source prefixes among bronze/silver refs.
+    srcs = {s for ref in _ANY_REF.findall(sql)
+            if not ref.startswith('xref_') and (s := source_of(ref))}
+    if len(srcs) >= 2:
+        findings.append({'rule': 'R4', 'sev': 'WARN',
+                         'detail': f'cross-source refs: {", ".join(sorted(srcs))}'})
 
     # R7 CORE_SCHEMA — charter §8: a table of a core-schema source exists only if the
     # schema declares it (new tables on analyst request, via the schema). Declared
@@ -234,7 +225,7 @@ def audit_file(path: Path, cores: dict[str, dict] | None = None) -> list[dict]:
                          'detail': f'not declared in {CORE_SCHEMAS[src].relative_to(REPO_ROOT)}'})
 
     # R5 NAMING — {source}_{...}_{grain-token}.
-    if not is_xref and not is_core:
+    if not is_core:
         src = source_of(stem)
         if src is None:
             findings.append({'rule': 'R5', 'sev': 'WARN', 'detail': 'unknown source prefix'})

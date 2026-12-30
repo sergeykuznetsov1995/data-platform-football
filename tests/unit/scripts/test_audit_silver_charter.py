@@ -561,6 +561,17 @@ class TestWhoscoredCoreLayerA:
         assert [f.name for f in espn_only] == ['espn_matches.sql', 'espn_match_plays.sql']
         assert mod.filter_sql_files([tmp_path / 'fotmob_matches.sql.j2'], source='espn') == []
 
+    def test_r3_flags_retired_xref_reference(self, tmp_path):
+        sql_file = tmp_path / 'understat_example_match.sql'
+        sql_file.write_text(
+            'SELECT * FROM iceberg.bronze.understat_shots s '
+            'JOIN iceberg.silver.xref_team x '
+            'ON x.league = s.league AND x.season = s.season',
+            encoding='utf-8',
+        )
+        findings = mod.audit_file(sql_file)
+        assert any(f['rule'] == 'R3' and f['sev'] == 'ERROR' for f in findings)
+
 
 # ---- Charter §8: SofaScore core schema (#2827) ------------------------------
 

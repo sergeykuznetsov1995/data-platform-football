@@ -165,31 +165,6 @@ with DAG(
         execution_timeout=timedelta(minutes=5),
     )
 
-    trigger_xref_transforms = TriggerDagRunOperator(
-        task_id='trigger_xref_transforms',
-        trigger_dag_id='dag_transform_xref',
-        trigger_run_id='sofascore_xref__{{ dag.dag_id }}__{{ run_id }}',
-        logical_date='{{ ti.start_date }}',
-        conf={
-            **fotmob_consumer_trigger_conf('dag_sofascore_pipeline'),
-            'fbref_source_dag_id': 'dag_ingest_fbref',
-            'fbref_control_run_id': (
-                "{{ ti.xcom_pull(task_ids="
-                "'resolve_fbref_publication_scope') }}"
-            ),
-        },
-        wait_for_completion=True,
-        poke_interval=30,
-        allowed_states=['success'],
-        failed_states=['failed'],
-        reset_dag_run=False,
-        # Child has a 4h DagRun timeout; leave one hour for scheduler handoff
-        # (same sizing as the master pipeline).
-        execution_timeout=timedelta(hours=5),
-        retries=0,
-        trigger_rule='all_success',
-    )
-
     trigger_e3_transforms = TriggerDagRunOperator(
         task_id='trigger_e3_transforms',
         trigger_dag_id='dag_transform_e3',
@@ -199,7 +174,14 @@ with DAG(
         failed_states=['failed'],
         reset_dag_run=True,
         execution_date='{{ ds }}',
-        conf=fotmob_consumer_trigger_conf('dag_sofascore_pipeline'),
+        conf={
+            **fotmob_consumer_trigger_conf('dag_sofascore_pipeline'),
+            'fbref_source_dag_id': 'dag_ingest_fbref',
+            'fbref_control_run_id': (
+                "{{ ti.xcom_pull(task_ids="
+                "'resolve_fbref_publication_scope') }}"
+            ),
+        },
         execution_timeout=timedelta(hours=12),
         retries=0,
         trigger_rule='all_success',
@@ -229,10 +211,9 @@ with DAG(
     )
 
     wait_for_scheduled_fbref >> resolve_fbref_scope
-    trigger_sofascore_ingest >> trigger_xref_transforms
-    resolve_fbref_scope >> trigger_xref_transforms
-    wait_for_fotmob_publication >> trigger_xref_transforms
-    trigger_xref_transforms >> trigger_e3_transforms
+    trigger_sofascore_ingest >> trigger_e3_transforms
+    resolve_fbref_scope >> trigger_e3_transforms
+    wait_for_fotmob_publication >> trigger_e3_transforms
     trigger_e3_transforms >> trigger_e4_transforms
     [wait_for_fotmob_publication, trigger_e4_transforms] \
         >> finalize_fotmob_publication

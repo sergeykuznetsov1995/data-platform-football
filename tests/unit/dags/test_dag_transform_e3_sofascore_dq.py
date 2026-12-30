@@ -31,11 +31,11 @@ def _task(task_id):
     return next(task for task in PythonOperator._instances if task.task_id == task_id)
 
 
-def test_committed_dq_is_between_sofascore_gold_and_general_e3_validation(e3):
+def test_committed_dq_is_between_silver_e3_and_general_e3_validation(e3):
     task = _task("validate_sofascore_committed_state")
 
     assert task.python_callable is e3._validate_sofascore_committed_state
-    assert "gold_e3.fct_sofascore_team_match_post_shot_xg" in task.upstream_task_ids
+    assert "silver_e3.understat_shots" in task.upstream_task_ids
     assert task.downstream_task_ids == {"validate_e3"}
     assert (
         "validate_sofascore_committed_state" in _task("validate_e3").upstream_task_ids

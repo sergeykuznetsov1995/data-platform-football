@@ -156,23 +156,16 @@ class TestE3DagImports:
         ):
             assert f"silver_e3.{retired}" not in task_ids
 
-        # TaskGroup-prefixed gold_e3 (fct_shot_audit added in #602)
-        for suffix in ("fct_event", "fct_shot", "fct_shot_audit", "fct_lineup"):
-            present = any(
-                tid == f"gold_e3.{suffix}" or tid.endswith(f".{suffix}")
-                for tid in task_ids
-            )
-            assert present, (
-                f"gold_e3 task {suffix!r} missing. Tasks: {sorted(task_ids)}"
-            )
+        # TaskGroup-prefixed gold_e3 retired in #2903.
+        assert not any(tid.startswith("gold_e3.") for tid in task_ids)
 
-        # Total ≥ 8 (2 markers + 2 silver + 3 gold + 1 validate).
+        # Total >= 8 (start, preflight, 4 silver_e3, sofascore_dq, validate, end).
         assert len(dag.tasks) >= 8, (
             f"E3 DAG expected >=8 tasks, got {len(dag.tasks)}: {sorted(task_ids)}"
         )
 
     def test_e3_dag_taskgroup_topology(self, dag_bag):
-        """Verify TaskGroup-prefixed task ids — silver_e3 and gold_e3."""
+        """Verify TaskGroup-prefixed task ids — silver_e3 only (gold_e3 retired in #2903)."""
         dag = dag_bag.dags[self.DAG_ID]
         task_ids = {t.task_id for t in dag.tasks}
 
@@ -181,43 +174,18 @@ class TestE3DagImports:
             "silver_e3.understat_player_match_aggregate",
             "silver_e3.understat_team_match",
             "silver_e3.understat_shots",
-            "gold_e3.fct_event",
-            "gold_e3.fct_shot",
-            "gold_e3.fct_shot_audit",
-            "gold_e3.fct_lineup",
         ):
             assert tid in task_ids, (
                 f"Missing TaskGroup-prefixed task {tid!r}. "
                 f"Tasks: {sorted(task_ids)}"
             )
+        assert not any(tid.startswith("gold_e3.") for tid in task_ids)
 
-    def test_e3_dag_silver_runs_before_gold(self, dag_bag):
-        """The first gold task must depend (transitively) on a silver task."""
-        dag = dag_bag.dags[self.DAG_ID]
-
-        gold_first = dag.get_task("gold_e3.fct_event")
-        # Transitive upstream — walk the upstream tree to spot silver_e3 tasks.
-        seen = set()
-        stack = list(gold_first.upstream_list)
-        while stack:
-            t = stack.pop()
-            if t.task_id in seen:
-                continue
-            seen.add(t.task_id)
-            stack.extend(t.upstream_list)
-
-        silver_seen = {tid for tid in seen if tid.startswith("silver_e3.")}
-        assert silver_seen, (
-            "gold_e3.fct_event has no silver_e3.* upstream — gold can fire "
-            f"before silver. Upstream chain: {sorted(seen)}"
-        )
-
-    def test_e3_dag_validate_runs_after_gold(self, dag_bag):
-        """validate_e3 must depend on the gold TaskGroup."""
+    def test_e3_dag_validate_runs_after_silver(self, dag_bag):
+        """validate_e3 must depend on the silver_e3 TaskGroup."""
         dag = dag_bag.dags[self.DAG_ID]
         validate = dag.get_task("validate_e3")
 
-        # Walk transitive upstream for gold_e3.* presence.
         seen = set()
         stack = list(validate.upstream_list)
         while stack:
@@ -227,10 +195,10 @@ class TestE3DagImports:
             seen.add(t.task_id)
             stack.extend(t.upstream_list)
 
-        gold_upstream = {tid for tid in seen if tid.startswith("gold_e3.")}
-        assert gold_upstream, (
-            "validate_e3 has no gold_e3.* upstream — DQ can fire before "
-            f"facts are materialised. Upstream: {sorted(seen)}"
+        silver_upstream = {tid for tid in seen if tid.startswith("silver_e3.")}
+        assert silver_upstream, (
+            "validate_e3 has no silver_e3.* upstream. "
+            f"Upstream: {sorted(seen)}"
         )
 
     def test_e3_dag_validate_trigger_rule_all_success(self, dag_bag):
@@ -264,38 +232,12 @@ class TestE3DagImports:
         assert "silver_e3.understat_player_match_aggregate" in seen
         assert "silver_e3.understat_team_match" in seen
 
-    def test_e3_dag_gold_tasks_sequential_within_group(self, dag_bag):
-        """Within gold_e3, the three facts run in registration order."""
-        dag = dag_bag.dags[self.DAG_ID]
-        fct_shot = dag.get_task("gold_e3.fct_shot")
-        upstream_ids = {t.task_id for t in fct_shot.upstream_list}
-        assert "gold_e3.fct_event" in upstream_ids, (
-            "gold_e3.fct_shot must depend on gold_e3.fct_event for sequential "
-            "execution. Got upstream={!r}".format(sorted(upstream_ids))
-        )
-
-        # #602: fct_shot_audit is wired between fct_shot and fct_lineup.
-        fct_shot_audit = dag.get_task("gold_e3.fct_shot_audit")
-        upstream_ids = {t.task_id for t in fct_shot_audit.upstream_list}
-        assert "gold_e3.fct_shot" in upstream_ids, (
-            "gold_e3.fct_shot_audit must depend on gold_e3.fct_shot (it reads it "
-            f"as the Understat spine). Got upstream={sorted(upstream_ids)}"
-        )
-
-        fct_lineup = dag.get_task("gold_e3.fct_lineup")
-        upstream_ids = {t.task_id for t in fct_lineup.upstream_list}
-        assert "gold_e3.fct_shot_audit" in upstream_ids, (
-            "gold_e3.fct_lineup must depend on gold_e3.fct_shot_audit "
-            f"(sequential chain after #602 insert). Got upstream={sorted(upstream_ids)}"
-        )
-
     def test_e3_dag_tags_include_medallion_e3(self, dag_bag):
         """Tags drive Airflow UI filters; medallion-e3 is the iteration tag."""
         dag = dag_bag.dags[self.DAG_ID]
         tags = set(dag.tags)
         assert "medallion-e3" in tags
         assert "silver" in tags
-        assert "gold" in tags
 
     def test_master_pipeline_triggers_e3(self, dag_bag):
         """``dag_master_pipeline`` must contain a trigger for the E3 DAG."""

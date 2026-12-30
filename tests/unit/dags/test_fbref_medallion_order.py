@@ -62,8 +62,7 @@ def _timedelta_hours(node: ast.AST) -> int:
 @pytest.mark.parametrize(
     ("filename", "child_dag_id", "timeout_hours"),
     [
-        ("dag_master_pipeline.py", "dag_transform_xref", 5),
-        ("dag_master_pipeline.py", "dag_transform_fbref_gold", 12),
+        ("dag_master_pipeline.py", "dag_transform_e3", 12),
     ],
 )
 def test_blocking_fbref_handoffs_do_not_retry_reset_child_dags(
@@ -74,43 +73,28 @@ def test_blocking_fbref_handoffs_do_not_retry_reset_child_dags(
     trigger = _literal_trigger(filename, child_dag_id)
 
     assert _literal(trigger["wait_for_completion"]) is True
-    expected_reset = child_dag_id == "dag_transform_fbref_gold"
-    assert _literal(trigger["reset_dag_run"]) is expected_reset
+    assert _literal(trigger["reset_dag_run"]) is True
     assert _literal(trigger["retries"]) == 0
     assert _timedelta_hours(trigger["execution_timeout"]) == timeout_hours
 
 
 @pytest.mark.unit
-def test_master_child_runs_have_parent_unique_identity():
-    xref = _literal_trigger("dag_master_pipeline.py", "dag_transform_xref")
-    assert "{{ dag.dag_id }}" in _literal(xref["trigger_run_id"])
-    assert "{{ run_id }}" in _literal(xref["trigger_run_id"])
-    assert _literal(xref["logical_date"]) == "{{ ti.start_date }}"
-    assert "execution_date" not in xref
-
-
-@pytest.mark.unit
-def test_master_owns_one_fail_closed_xref_and_one_final_gold_launch():
+def test_master_owns_one_fail_closed_e3_launch():
     calls = _trigger_calls("dag_master_pipeline.py")
     literal_targets = [
         call["trigger_dag_id"].value
         for call in calls
         if isinstance(call.get("trigger_dag_id"), ast.Constant)
     ]
-    assert literal_targets.count("dag_transform_xref") == 1
-    assert literal_targets.count("dag_transform_fbref_gold") == 1
+    assert "dag_transform_xref" not in literal_targets
+    assert "dag_transform_fbref_gold" not in literal_targets
+    assert literal_targets.count("dag_transform_e3") == 1
 
-    xref = _literal_trigger("dag_master_pipeline.py", "dag_transform_xref")
-    assert _literal(xref["wait_for_completion"]) is True
-    assert _literal(xref["allowed_states"]) == ["success"]
-    assert _literal(xref["failed_states"]) == ["failed"]
-    assert _literal(xref["trigger_rule"]) == "all_success"
-
-    gold = _literal_trigger("dag_master_pipeline.py", "dag_transform_fbref_gold")
-    assert _literal(gold["wait_for_completion"]) is True
-    assert _literal(gold["allowed_states"]) == ["success"]
-    assert _literal(gold["failed_states"]) == ["failed"]
-    assert _literal(gold["trigger_rule"]) == "all_success"
+    e3 = _literal_trigger("dag_master_pipeline.py", "dag_transform_e3")
+    assert _literal(e3["wait_for_completion"]) is True
+    assert _literal(e3["allowed_states"]) == ["success"]
+    assert _literal(e3["failed_states"]) == ["failed"]
+    assert _literal(e3["trigger_rule"]) == "all_success"
 
 
 @pytest.mark.unit
@@ -203,20 +187,16 @@ def test_master_senses_scheduled_fbref_then_runs_direct_gold_prerequisites():
     whoscored_sensor = tasks["wait_for_scheduled_whoscored"]
     fbref_sensor = tasks["wait_for_scheduled_fbref"]
     scope = tasks["resolve_fbref_publication_scope"]
-    xref = tasks["trigger_xref_transforms"]
     e3 = tasks["trigger_e3_transforms"]
     e4 = tasks["trigger_e4_transforms"]
-    gold = tasks["trigger_fbref_gold"]
     check = tasks["check_pipeline_success"]
 
     assert whoscored_sensor.task_id in tasks["validate_required_sources"].upstream_task_ids
     assert understat_sensor.task_id in tasks["validate_required_sources"].upstream_task_ids
     assert scope.task_id in fbref_sensor.downstream_task_ids
-    assert xref.task_id in scope.downstream_task_ids
-    assert e3.task_id in xref.downstream_task_ids
+    assert e3.task_id in scope.downstream_task_ids
     assert e4.task_id in e3.downstream_task_ids
     assert {
         "trigger_silver_transfermarkt",
         "trigger_silver_sofifa",
-    } <= gold.upstream_task_ids
-    assert check.task_id in gold.downstream_task_ids
+    } <= check.upstream_task_ids

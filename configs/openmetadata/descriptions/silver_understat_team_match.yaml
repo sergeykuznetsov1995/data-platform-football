@@ -65,8 +65,3 @@ columns:
     description: Сезон slug '2526' (partition key, varchar).
   - name: _silver_created_at
     description: Технический timestamp создания строки в Silver-слое (добавляется CTAS-раннером).
-relationships:
-  - from: team_id_canonical
-    to: trino_iceberg.iceberg.gold.dim_team.team_id
-    type: FOREIGN_KEY
-    description: N:1 — командная матчевая статистика к канонической команде.

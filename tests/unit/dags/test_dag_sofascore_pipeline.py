@@ -37,24 +37,22 @@ def _task(task_id: str):
 
 
 @pytest.mark.unit
-def test_chain_is_ingest_and_fbref_scope_then_xref_then_e3_then_e4():
+def test_chain_is_ingest_and_fbref_scope_then_e3_then_e4():
     _reload_pipeline()
 
     ingest = _task("trigger_sofascore_ingest")
     sensor = _task("wait_for_scheduled_fbref")
     fotmob_sensor = _task("wait_for_fotmob_publication")
     scope = _task("resolve_fbref_publication_scope")
-    xref = _task("trigger_xref_transforms")
     e3 = _task("trigger_e3_transforms")
     e4 = _task("trigger_e4_transforms")
     finalizer = _task("finalize_fotmob_publication")
 
     assert sensor.task_id in scope.upstream_task_ids
     assert ingest.upstream_task_ids == set()
-    assert scope.task_id in xref.upstream_task_ids
-    assert ingest.task_id in xref.upstream_task_ids
-    assert fotmob_sensor.task_id in xref.upstream_task_ids
-    assert xref.task_id in e3.upstream_task_ids
+    assert scope.task_id in e3.upstream_task_ids
+    assert ingest.task_id in e3.upstream_task_ids
+    assert fotmob_sensor.task_id in e3.upstream_task_ids
     assert e3.task_id in e4.upstream_task_ids
     assert finalizer.upstream_task_ids == {fotmob_sensor.task_id, e4.task_id}
     assert finalizer._init_kwargs["trigger_rule"] == "all_done"
@@ -66,7 +64,6 @@ def test_every_child_trigger_is_fail_closed_and_waits():
 
     for task_id in (
         "trigger_sofascore_ingest",
-        "trigger_xref_transforms",
         "trigger_e3_transforms",
         "trigger_e4_transforms",
     ):
@@ -91,12 +88,11 @@ def test_ingest_conf_carries_the_saturday_player_gate_interval():
 def test_every_transform_conf_pins_the_exact_fotmob_generation():
     _reload_pipeline()
 
-    xref_kwargs = _task("trigger_xref_transforms")._init_kwargs
-    conf = xref_kwargs["conf"]
+    e3_kwargs = _task("trigger_e3_transforms")._init_kwargs
+    conf = e3_kwargs["conf"]
     assert conf["fbref_source_dag_id"] == "dag_ingest_fbref"
     assert "resolve_fbref_publication_scope" in conf["fbref_control_run_id"]
     for task_id in (
-        "trigger_xref_transforms",
         "trigger_e3_transforms",
         "trigger_e4_transforms",
     ):
@@ -119,9 +115,6 @@ def test_every_transform_conf_pins_the_exact_fotmob_generation():
             "wait_for_fotmob_publication" in value
             for value in publication_conf["binding"].values()
         )
-    # A distinct run-id namespace: the master uses master_xref__...; colliding
-    # ids would make the two orchestrators steal each other's child runs.
-    assert xref_kwargs["trigger_run_id"].startswith("sofascore_xref__")
 
 
 @pytest.mark.unit

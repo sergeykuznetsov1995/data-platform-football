@@ -92,12 +92,11 @@ class TestSofifaPlayerProfileEmptyRender:
         empty_cols = _final_select_columns(EMPTY_SQL.read_text(encoding="utf-8"))
         assert "_silver_created_at" not in empty_cols
 
-    def test_spine_is_existing_table_and_empty(self):
-        """Spine must be an always-present table filtered to 0 rows."""
+    def test_spine_is_empty_subquery(self):
+        """Spine must stay self-contained (no retired silver.xref_player) and empty."""
         sql = _strip_comments(EMPTY_SQL.read_text(encoding="utf-8"))
-        assert "iceberg.silver.xref_player" in sql, (
-            "empty fallback spine must be silver.xref_player (always exists)"
-        )
+        assert "iceberg.silver.xref_player" not in sql
+        assert "empty_spine" in sql
         assert "WHERE 1 = 0" in sql, (
             "empty fallback must filter to 0 rows (WHERE 1 = 0)"
         )

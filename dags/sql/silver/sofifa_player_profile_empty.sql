@@ -14,6 +14,12 @@
 -- anchor types for the remaining columns (matching the source CASTs).
 -- =============================================================================
 
+WITH empty_spine AS (
+    SELECT
+        CAST(NULL AS VARCHAR) AS league,
+        CAST(NULL AS VARCHAR) AS season
+)
+
 SELECT
     CAST(NULL AS BIGINT)        AS player_id,
     CAST(NULL AS VARCHAR)       AS canonical_id,
@@ -51,8 +57,8 @@ SELECT
 
     CAST(NULL AS TIMESTAMP)     AS _bronze_ingested_at,
 
-    -- Partition keys last (from spine, matching writer convention).
+    -- Partition keys last (from empty spine, matching writer convention).
     league,
     season
-FROM iceberg.silver.xref_player
+FROM empty_spine
 WHERE 1 = 0

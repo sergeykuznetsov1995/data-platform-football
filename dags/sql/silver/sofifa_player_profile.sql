@@ -115,18 +115,11 @@ joined AS (
     LEFT JOIN identity_dedup i
         ON i.player_id    = r.player_id
        AND i.fifa_edition = r.fifa_edition
-),
-
-xp AS (
-    SELECT canonical_id, source_id, league, season
-    FROM iceberg.silver.xref_player
-    WHERE source = 'sofifa'
-      AND confidence <> 'orphan'
 )
 
 SELECT
     j.player_id,
-    xp.canonical_id,
+    CAST(NULL AS VARCHAR)       AS canonical_id,
     j.player_name,
 
     j.overall,
@@ -166,7 +159,3 @@ SELECT
     j.season
 
 FROM joined j
-LEFT JOIN xp
-    ON xp.source_id = CAST(j.player_id AS VARCHAR)
-   AND xp.league    = j.league
-   AND xp.season    = j.season

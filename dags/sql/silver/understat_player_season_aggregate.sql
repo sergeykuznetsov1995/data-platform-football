@@ -42,16 +42,8 @@ WITH understat_manifest_latest AS (
     WHERE rn = 1
 ),
 
-xp AS (
-    SELECT canonical_id, source_id, league, season
-    FROM iceberg.silver.xref_player
-    WHERE source = 'understat'
-      AND confidence <> 'orphan'
-),
-
--- Bronze dedup: append-mode ingest без `replace_partitions` накапливал
--- идентичные копии (см. CLAUDE.md «Full-state Bronze scrapers must pass
--- replace_partitions=True»). Берём самый свежий по `_ingested_at`.
+-- Legacy silver.xref_player dependency retired in #2903; canonical_id uses
+-- source-scoped prefix 'us_' || player_id.
 bronze_dedup AS (
     SELECT *
     FROM (
@@ -93,7 +85,7 @@ SELECT
     league, season
 FROM (
     SELECT
-        xp.canonical_id,
+        'us_' || CAST(b.player_id AS varchar) AS canonical_id,
 
         -- ========= HARD_FACT (for COALESCE on Gold layer) =========
         b.matches                            AS games_played,
@@ -118,13 +110,9 @@ FROM (
         b.season,
 
         ROW_NUMBER() OVER (
-            PARTITION BY xp.canonical_id, b.league, b.season
+            PARTITION BY b.player_id, b.league, b.season
             ORDER BY b.minutes DESC NULLS LAST, b.player_id
         ) AS canonical_rn
     FROM bronze_dedup b
-    JOIN xp
-      ON CAST(b.player_id AS varchar) = xp.source_id
-     AND b.league = xp.league
-     AND b.season = xp.season
 )
 WHERE canonical_rn = 1

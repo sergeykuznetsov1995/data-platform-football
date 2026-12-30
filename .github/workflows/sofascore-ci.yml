@@ -198,7 +198,6 @@ jobs:
             tests/unit/scripts/test_run_sofascore_scope_cycle.py \
             tests/unit/scripts/test_run_sofascore_workload.py \
             tests/unit/scripts/test_sofascore_runtime_preflight.py \
-            tests/unit/sql/test_sofascore_post_shot_xg.py \
             tests/unit/utils/test_sofascore_all_mens_state.py \
             tests/unit/utils/test_sofascore_pool_wait.py \
             tests/unit/utils/test_sofascore_red_share.py \
