@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from typing import Any, Callable, Dict, Optional
@@ -581,6 +582,134 @@ class _ManagedVirtualDisplay:
             pass
 
 
+def _clear_public_ip_cache() -> None:
+    """Drop cached proxy-URL exit lookups so lease tokens are never retained."""
+    mod = sys.modules.get("camoufox.ip")
+    public_ip = getattr(mod, "public_ip", None)
+    cache_clear = getattr(public_ip, "cache_clear", None)
+    if callable(cache_clear):
+        try:
+            cache_clear()
+        except Exception:  # noqa: BLE001 — best-effort token hygiene
+            pass
+
+
+_ACTIVE_BROWSER_HOST = threading.local()
+
+
+class SofascoreBrowserHost:
+    """Scope-level shared Xvfb display and Playwright driver across allocations.
+
+    Each allocation still gets its own isolated Firefox ``Browser`` instance
+    (and its own residential proxy / GeoIP / cookie jar) which closes completely
+    before the lease drains, while avoiding repeated Xvfb and Node driver cold
+    starts within a single scope process.
+    """
+
+    def __init__(self) -> None:
+        self._virtual_display: Optional[_ManagedVirtualDisplay] = None
+        self.display: Optional[str] = None
+        self._pw_cm = None
+        self._playwright = None
+        self._entered = False
+
+    @classmethod
+    def current(cls) -> Optional["SofascoreBrowserHost"]:
+        stack = getattr(_ACTIVE_BROWSER_HOST, "stack", None)
+        return stack[-1] if stack else None
+
+    def _ensure_display(self) -> Optional[str]:
+        if self.display is not None:
+            proc = getattr(self._virtual_display, "_proc", None)
+            if proc is None or proc.poll() is None:
+                return self.display
+            try:
+                self._virtual_display.close()
+            except Exception:  # noqa: BLE001 — dead Xvfb restart cleanup
+                pass
+            self._virtual_display = None
+            self.display = None
+        if sys.platform.startswith("linux"):
+            xvfb_path = shutil.which("Xvfb")
+            if xvfb_path:
+                vd = _ManagedVirtualDisplay(xvfb_path=xvfb_path)
+                self.display = vd.start()
+                self._virtual_display = vd
+        return self.display
+
+    def _ensure_playwright(self):
+        if self._playwright is not None:
+            return self._playwright
+        from playwright.sync_api import sync_playwright
+
+        self._pw_cm = sync_playwright()
+        try:
+            self._playwright = self._pw_cm.__enter__()
+        except BaseException:
+            self._reset_playwright()
+            raise
+        return self._playwright
+
+    def _reset_playwright(self) -> None:
+        if self._pw_cm is not None:
+            try:
+                self._pw_cm.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001 — best-effort reset
+                logger.warning("Playwright driver reset teardown failed", exc_info=True)
+        self._pw_cm = None
+        self._playwright = None
+
+    def launch_browser(self, **kwargs):
+        from camoufox.sync_api import NewBrowser
+
+        launch_kwargs = dict(kwargs)
+        display = self._ensure_display()
+        if display is not None:
+            launch_kwargs["headless"] = False
+            launch_kwargs["virtual_display"] = display
+        for attempt in range(2):
+            playwright = self._ensure_playwright()
+            try:
+                return NewBrowser(playwright, **launch_kwargs)
+            except Exception as exc:
+                if attempt == 0 and (
+                    "TargetClosed" in type(exc).__name__
+                    or "Connection closed" in str(exc)
+                    or "Event loop is closed" in str(exc)
+                ):
+                    self._reset_playwright()
+                    continue
+                raise
+
+    def __enter__(self) -> "SofascoreBrowserHost":
+        stack = getattr(_ACTIVE_BROWSER_HOST, "stack", None)
+        if stack is None:
+            stack = []
+            _ACTIVE_BROWSER_HOST.stack = stack
+        stack.append(self)
+        self._entered = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if self._entered:
+            stack = getattr(_ACTIVE_BROWSER_HOST, "stack", None)
+            if stack and stack[-1] is self:
+                stack.pop()
+            elif stack and self in stack:
+                stack.remove(self)
+            self._entered = False
+        self._reset_playwright()
+        if self._virtual_display is not None:
+            try:
+                self._virtual_display.close()
+            except Exception:  # noqa: BLE001 — teardown is best-effort
+                logger.warning("Shared Xvfb teardown failed", exc_info=True)
+            self._virtual_display = None
+        self.display = None
+        _clear_public_ip_cache()
+        return False
+
+
 # --------------------------------------------------------------------------- #
 #  Camoufox capture session                                                   #
 # --------------------------------------------------------------------------- #
@@ -596,6 +725,7 @@ class SofascoreCamoufoxCapture:
         nav_timeout_ms: int = 60000,
         block_resources: bool = True,
         request_limiter: Optional[Callable[[], object]] = None,
+        browser_host: Optional[SofascoreBrowserHost] = None,
     ) -> None:
         self._proxy = proxy
         self._geoip = geoip
@@ -604,6 +734,8 @@ class SofascoreCamoufoxCapture:
         self._block_resources = block_resources
         self._effective_block_resources = block_resources
         self._request_limiter = request_limiter
+        self._browser_host = browser_host
+        self._uses_shared_host = False
         self._virtual_display: Optional[_ManagedVirtualDisplay] = None
         self._cm = None
         self._browser = None
@@ -636,8 +768,6 @@ class SofascoreCamoufoxCapture:
 
     # -- lifecycle -------------------------------------------------------- #
     def __enter__(self) -> "SofascoreCamoufoxCapture":
-        from camoufox.sync_api import Camoufox  # lazy: heavy (Firefox)
-
         kwargs = {
             "headless": self._headless,
             # Since 2026-09-27 SofaScore's edge answers every /api/v1 request
@@ -663,7 +793,14 @@ class SofascoreCamoufoxCapture:
                 "SofascoreCamoufoxCapture started WITHOUT a proxy — Turnstile 403s "
                 "on a datacenter IP; data endpoints will be empty."
             )
-        if self._headless == "virtual" and sys.platform.startswith("linux"):
+        host = (
+            self._browser_host
+            if self._browser_host is not None
+            else SofascoreBrowserHost.current()
+        )
+        use_shared_host = host is not None and self._headless == "virtual"
+        self._uses_shared_host = use_shared_host
+        if not use_shared_host and self._headless == "virtual" and sys.platform.startswith("linux"):
             xvfb_path = shutil.which("Xvfb")
             if xvfb_path:
                 vd = _ManagedVirtualDisplay(xvfb_path=xvfb_path)
@@ -672,8 +809,13 @@ class SofascoreCamoufoxCapture:
                 kwargs["headless"] = False
                 kwargs["virtual_display"] = display
         try:
-            self._cm = Camoufox(**kwargs)
-            self._browser = self._cm.__enter__()
+            if use_shared_host:
+                self._browser = host.launch_browser(**kwargs)
+            else:
+                from camoufox.sync_api import Camoufox  # lazy: heavy (Firefox)
+
+                self._cm = Camoufox(**kwargs)
+                self._browser = self._cm.__enter__()
             self._page = self._browser.new_page()
             # Cut proxy bytes by aborting images/fonts/media/CSS/analytics (#842).
             # Env kill-switch lets ops disable without a redeploy if Turnstile 403s.
@@ -693,7 +835,16 @@ class SofascoreCamoufoxCapture:
             # teardown the NEXT session in the same process dies with "Sync API
             # inside the asyncio loop" (#879, live-hit on ESP-2016/GER-2022).
             # Camoufox.__exit__ tolerates a browser that never opened.
-            if self._cm is not None:
+            if self._uses_shared_host:
+                if self._browser is not None:
+                    try:
+                        self._browser.close()
+                    except Exception:  # noqa: BLE001 — teardown is best-effort
+                        logger.warning("Shared-host browser teardown after failed start failed",
+                                       exc_info=True)
+                    self._browser = None
+                _clear_public_ip_cache()
+            elif self._cm is not None:
                 try:
                     self._cm.__exit__(type(e), e, e.__traceback__)
                 except Exception:  # noqa: BLE001 — teardown is best-effort
@@ -718,12 +869,19 @@ class SofascoreCamoufoxCapture:
             self._bytes_total / 1_048_576, self._navigation_count,
             self._api_fetch_count, self._blocked_count, top,
         )
-        if self._cm is not None:
+        if self._uses_shared_host and self._browser is not None:
+            try:
+                self._browser.close()
+            except Exception:  # noqa: BLE001 — browser teardown is best-effort
+                logger.warning("Shared-host browser teardown failed", exc_info=True)
+            self._browser = None
+        elif self._cm is not None:
             try:
                 self._cm.__exit__(exc_type, exc_val, exc_tb)
             except Exception:  # noqa: BLE001 — browser teardown is best-effort
                 logger.warning("Camoufox teardown failed", exc_info=True)
         self._close_virtual_display()
+        _clear_public_ip_cache()
         return False
 
     # -- byte accounting / resource blocking (#842) ----------------------- #

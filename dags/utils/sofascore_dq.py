@@ -1648,6 +1648,10 @@ def build_partition_dq_queries(
     manifest_key_sql = ", ".join(
         f'"{column}"' for column in doc["manifest"]["natural_key"]
     )
+    manifest_scope = (
+        f"source_tournament_id = {source_tournament_sql} "
+        f"AND source_season_id = {source_season_sql}"
+    )
     queries.append(
         DQQuery(
             name="duplicate_natural_key[ops.sofascore_capture_manifest]",
@@ -1655,6 +1659,7 @@ def build_partition_dq_queries(
                 "SELECT COUNT(*) FROM ("
                 f"SELECT {manifest_key_sql}, COUNT(*) AS n "
                 f"FROM {doc['manifest']['table']} "
+                f"WHERE {manifest_scope} "
                 f"GROUP BY {manifest_key_sql} HAVING COUNT(*) > 1)"
             ),
             expected_value=0,
@@ -2079,10 +2084,10 @@ def build_batched_bronze_partition_dq_queries(
 
     Returns the exact same logical checks and scalar expectations as
     ``build_bronze_partition_dq_queries`` while collapsing multiple per-table
-    scans (e.g. 10 scans of ``bronze.sofascore_schedule`` -> 2 scans, 2 scans
-    of ``ops.sofascore_capture_manifest`` -> 1 scan, 3-4 scans of every other
-    Bronze table -> 1-2 scans) so SofaScore stays well below the 1,440
-    scans/day Trino norm without weakening any DQ check.
+    scans (e.g. 10 scans of ``bronze.sofascore_schedule`` -> 1 scan, 2 scans
+    of ``ops.sofascore_capture_manifest`` -> 1 scope-filtered scan, 3-4 scans
+    of every other Bronze table -> 1-2 scans) so SofaScore stays well below
+    the 1,440 scans/day Trino norm without weakening any DQ check.
     """
 
     doc = contract or load_coverage_contract()
@@ -2142,6 +2147,7 @@ def build_batched_bronze_partition_dq_queries(
     )
     lineage_set = set(SOURCE_SEASON_LINEAGE_TABLES)
     batches: list[BatchedDQQuery] = []
+    sched_bundle: tuple[str, list[DQQuery], list[str]] | None = None
 
     for table_name in doc["committed_state_dq"]["duplicate_tables"]:
         if not table_name.startswith("bronze."):
@@ -2149,8 +2155,9 @@ def build_batched_bronze_partition_dq_queries(
         key_sql, null_predicate = _natural_key_sql_parts(doc, table_name)
 
         if table_name == "bronze.sofascore_schedule":
-            # One league-scoped scan covers all single-table schedule checks
-            # plus the cross-season game_id conflict check.
+            # One league-scoped CTE covers all single-table schedule checks,
+            # the cross-season game_id conflict check, and the cross-table
+            # schedule/children/manifest join in a single physical scan.
             sched_cols = [
                 "league",
                 "season",
@@ -2163,7 +2170,7 @@ def build_batched_bronze_partition_dq_queries(
                 "start_timestamp",
                 "date",
             ]
-            if verify_unstarted_season:
+            if require_complete or verify_unstarted_season:
                 sched_cols.append("status_type")
             sched_select_sql = ", ".join(f's."{c}"' for c in dict.fromkeys(sched_cols))
             checks: list[DQQuery] = [
@@ -2190,8 +2197,8 @@ def build_batched_bronze_partition_dq_queries(
                 exprs.append(
                     f"COALESCE(SUM(CASE WHEN sub.season = {season_sql} AND sub._own_fin = 1 THEN 1 ELSE 0 END), 0)"
                 )
-            sql = (
-                f"SELECT {', '.join(exprs)} FROM ("
+            league_sched_cte = (
+                "league_sched AS ("
                 f"SELECT {sched_select_sql}, "
                 f"ROW_NUMBER() OVER (PARTITION BY {key_sql} ORDER BY 1) AS _nk_rn, "
                 "ROW_NUMBER() OVER (PARTITION BY s.league, s.game_id ORDER BY 1) AS _gid_rn, "
@@ -2199,15 +2206,13 @@ def build_batched_bronze_partition_dq_queries(
                 "MAX(s.season) OVER (PARTITION BY s.league, s.game_id) AS _gid_max_season"
                 f"{inner_extra} "
                 f"FROM iceberg.bronze.sofascore_schedule s WHERE s.league = {league_sql}"
-                ") sub"
+                "), "
+                "sched_metrics AS ("
+                "SELECT "
+                + ", ".join(f"{expr} AS _sm{idx}" for idx, expr in enumerate(exprs))
+                + " FROM league_sched sub)"
             )
-            batches.append(
-                BatchedDQQuery(
-                    name="batch[bronze.sofascore_schedule]",
-                    sql=sql,
-                    checks=tuple(checks),
-                )
-            )
+            sched_bundle = (league_sched_cte, checks, exprs)
             continue
 
         spec = doc["tables"][table_name]
@@ -2288,6 +2293,13 @@ def build_batched_bronze_partition_dq_queries(
         + f" FROM ({children_union}) u GROUP BY match_id)"
     )
 
+    if sched_bundle is None:
+        raise SofaScoreContractError(
+            "bronze.sofascore_schedule is missing from committed_state_dq.duplicate_tables"
+        )
+    league_sched_cte, sched_checks, sched_exprs = sched_bundle
+    sched_metric_cols = ", ".join(f"sm._sm{idx}" for idx in range(len(sched_exprs)))
+
     if require_complete:
         manifest_table = doc["manifest"]["table"]
         manifest_key_cols = tuple(doc["manifest"]["natural_key"])
@@ -2307,6 +2319,10 @@ def build_batched_bronze_partition_dq_queries(
             )
         )
         manifest_select_sql = ", ".join(f'"{col}"' for col in manifest_select_cols)
+        manifest_scope = (
+            f"source_tournament_id = {parts['source_tournament_sql']} "
+            f"AND source_season_id = {parts['source_season_sql']}"
+        )
         in_scope_manifest = (
             f"m.source_tournament_id = {parts['source_tournament_sql']} "
             f"AND m.source_season_id = {parts['source_season_sql']} "
@@ -2316,12 +2332,25 @@ def build_batched_bronze_partition_dq_queries(
         required_endpoint_count = len(
             set(doc["committed_state_dq"]["required_event_endpoints"])
         )
+        cross_exprs = [
+            "COALESCE(SUM(mg.dup_nk_cnt), 0)",
+            *(
+                f"COALESCE(SUM(CASE WHEN sc._s_present IS NULL THEN ch.{label}_cnt ELSE 0 END), 0)"
+                for label, _ in child_tables
+            ),
+            (
+                f"COALESCE(SUM(CASE WHEN COALESCE(sc.is_own_finished, 0) = 1 "
+                f"THEN {required_endpoint_count} - COALESCE(mg.satisfied_cnt, 0) ELSE 0 END), 0)"
+            ),
+        ]
+        cross_metric_cols = ", ".join(f"cm._cm{idx}" for idx in range(len(cross_exprs)))
         cross_sql = (
-            "WITH sched AS ("
+            f"WITH {league_sched_cte}, "
+            "sched AS ("
             "SELECT CAST(s.game_id AS varchar) AS game_id, 1 AS _s_present, "
             "MAX(CASE WHEN s.status_type = 'finished' "
             f"AND ({parts['own_schedule_rows']}) THEN 1 ELSE 0 END) AS is_own_finished "
-            f"FROM iceberg.bronze.sofascore_schedule s WHERE {parts['schedule_scope']} "
+            f"FROM league_sched s WHERE {parts['schedule_scope']} "
             "GROUP BY CAST(s.game_id AS varchar)), "
             f"{children_cte}, "
             "rejected_matches AS ("
@@ -2339,27 +2368,24 @@ def build_batched_bronze_partition_dq_queries(
             f"SELECT {manifest_select_sql}, "
             f"ROW_NUMBER() OVER (PARTITION BY {manifest_key_sql} "
             "ORDER BY updated_at DESC, attempts DESC) AS _nk_rn "
-            f"FROM {manifest_table}"
+            f"FROM {manifest_table} WHERE {manifest_scope}"
             ") m LEFT JOIN rejected_matches r ON r.match_id = CAST(m.target_id AS varchar) "
-            "GROUP BY 1) "
+            "GROUP BY 1), "
+            "cross_metrics AS ("
             "SELECT "
-            "COALESCE(SUM(mg.dup_nk_cnt), 0), "
-            + ", ".join(
-                f"COALESCE(SUM(CASE WHEN sc._s_present IS NULL THEN ch.{label}_cnt ELSE 0 END), 0)"
-                for label, _ in child_tables
-            )
-            + ", "
-            f"COALESCE(SUM(CASE WHEN COALESCE(sc.is_own_finished, 0) = 1 "
-            f"THEN {required_endpoint_count} - COALESCE(mg.satisfied_cnt, 0) ELSE 0 END), 0) "
-            "FROM sched sc "
+            + ", ".join(f"{expr} AS _cm{idx}" for idx, expr in enumerate(cross_exprs))
+            + " FROM sched sc "
             "FULL OUTER JOIN children ch ON ch.match_id = sc.game_id "
-            "FULL OUTER JOIN manifest_grouped mg ON mg.target_id = COALESCE(sc.game_id, ch.match_id)"
+            "FULL OUTER JOIN manifest_grouped mg ON mg.target_id = COALESCE(sc.game_id, ch.match_id)) "
+            f"SELECT {sched_metric_cols}, {cross_metric_cols} "
+            "FROM sched_metrics sm CROSS JOIN cross_metrics cm"
         )
         batches.append(
             BatchedDQQuery(
                 name="batch[cross_table_schedule_children_manifest]",
                 sql=cross_sql,
                 checks=(
+                    *sched_checks,
                     by_name["duplicate_natural_key[ops.sofascore_capture_manifest]"],
                     *(by_name[f"{label}_season_mismatches"] for label, _ in child_tables),
                     by_name["required_endpoint_completeness"],
@@ -2375,25 +2401,31 @@ def build_batched_bronze_partition_dq_queries(
                 checks=(manifest_q,),
             )
         )
+        cross_exprs = [
+            f"COALESCE(SUM(CASE WHEN sc._s_present IS NULL THEN ch.{label}_cnt ELSE 0 END), 0)"
+            for label, _ in child_tables
+        ]
+        cross_metric_cols = ", ".join(f"cm._cm{idx}" for idx in range(len(cross_exprs)))
         child_sql = (
-            "WITH sched AS ("
-            "SELECT DISTINCT CAST(game_id AS varchar) AS game_id, 1 AS _s_present "
-            "FROM iceberg.bronze.sofascore_schedule "
-            f"WHERE league = {league_sql} AND season = {season_sql}), "
-            f"{children_cte} "
+            f"WITH {league_sched_cte}, "
+            "sched AS ("
+            "SELECT DISTINCT CAST(s.game_id AS varchar) AS game_id, 1 AS _s_present "
+            f"FROM league_sched s WHERE {parts['schedule_scope']}), "
+            f"{children_cte}, "
+            "cross_metrics AS ("
             "SELECT "
-            + ", ".join(
-                f"COALESCE(SUM(CASE WHEN sc._s_present IS NULL THEN ch.{label}_cnt ELSE 0 END), 0)"
-                for label, _ in child_tables
-            )
-            + " FROM children ch LEFT JOIN sched sc ON sc.game_id = ch.match_id"
+            + ", ".join(f"{expr} AS _cm{idx}" for idx, expr in enumerate(cross_exprs))
+            + " FROM children ch LEFT JOIN sched sc ON sc.game_id = ch.match_id) "
+            f"SELECT {sched_metric_cols}, {cross_metric_cols} "
+            "FROM sched_metrics sm CROSS JOIN cross_metrics cm"
         )
         batches.append(
             BatchedDQQuery(
                 name="batch[cross_table_schedule_children]",
                 sql=child_sql,
-                checks=tuple(
-                    by_name[f"{label}_season_mismatches"] for label, _ in child_tables
+                checks=(
+                    *sched_checks,
+                    *(by_name[f"{label}_season_mismatches"] for label, _ in child_tables),
                 ),
             )
         )

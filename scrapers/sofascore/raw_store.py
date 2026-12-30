@@ -13,8 +13,10 @@ import io
 import json
 import os
 import re
+import threading
 import uuid
 import zlib
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -120,9 +122,62 @@ class RawPayloadRecord:
 class RawPayloadStore:
     """Content-addressed gzip blobs and atomic JSON target pointers."""
 
+    _MAX_CACHED_BLOBS = 2048
+    _MAX_CACHED_BYTES = 64 * 1024 * 1024
+    _MAX_CACHED_POINTERS = 4096
+
     def __init__(self, filesystem: fs.FileSystem, root: str) -> None:
         self.filesystem = filesystem
         self.root = root.strip("/") if not root.startswith("/") else root.rstrip("/")
+        self._cache_lock = threading.Lock()
+        self._blob_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._cached_bytes = 0
+        self._pointer_cache: OrderedDict[str, RawPayloadRecord] = OrderedDict()
+
+    def _evict_key(self, relative: str) -> None:
+        with self._cache_lock:
+            removed = self._blob_cache.pop(relative, None)
+            if removed is not None:
+                self._cached_bytes -= len(removed)
+            if relative.startswith("targets/"):
+                self._pointer_cache.pop(relative, None)
+
+    def _get_cached_blob(self, blob_key: str) -> Optional[bytes]:
+        with self._cache_lock:
+            body = self._blob_cache.get(blob_key)
+            if body is not None:
+                self._blob_cache.move_to_end(blob_key)
+            return body
+
+    def _put_cached_blob(self, blob_key: str, body: bytes) -> None:
+        if len(body) > self._MAX_CACHED_BYTES // 4:
+            return
+        with self._cache_lock:
+            old = self._blob_cache.pop(blob_key, None)
+            if old is not None:
+                self._cached_bytes -= len(old)
+            while self._blob_cache and (
+                len(self._blob_cache) >= self._MAX_CACHED_BLOBS
+                or self._cached_bytes + len(body) > self._MAX_CACHED_BYTES
+            ):
+                _, evicted = self._blob_cache.popitem(last=False)
+                self._cached_bytes -= len(evicted)
+            self._blob_cache[blob_key] = body
+            self._cached_bytes += len(body)
+
+    def _get_cached_pointer(self, pointer_key: str) -> Optional[RawPayloadRecord]:
+        with self._cache_lock:
+            record = self._pointer_cache.get(pointer_key)
+            if record is not None:
+                self._pointer_cache.move_to_end(pointer_key)
+            return record
+
+    def _put_cached_pointer(self, pointer_key: str, record: RawPayloadRecord) -> None:
+        with self._cache_lock:
+            self._pointer_cache.pop(pointer_key, None)
+            while len(self._pointer_cache) >= self._MAX_CACHED_POINTERS:
+                self._pointer_cache.popitem(last=False)
+            self._pointer_cache[pointer_key] = record
 
     @classmethod
     def from_uri(cls, uri: str) -> "RawPayloadStore":
@@ -183,18 +238,22 @@ class RawPayloadStore:
 
     def _read_bytes(self, relative: str) -> bytes:
         path = self._path(relative)
-        if self.filesystem.get_file_info(path).type == fs.FileType.NotFound:
-            raise RawPayloadNotFound(f"Raw object not found: {relative}")
-        with self.filesystem.open_input_file(path) as stream:
-            return stream.read()
+        try:
+            with self.filesystem.open_input_file(path) as stream:
+                return stream.read()
+        except FileNotFoundError:
+            raise RawPayloadNotFound(f"Raw object not found: {relative}") from None
 
     def _write_bytes(self, relative: str, payload: bytes) -> None:
+        self._evict_key(relative)
         path = self._path(relative)
         self.filesystem.create_dir(str(PurePosixPath(path).parent), recursive=True)
         with self.filesystem.open_output_stream(path, compression=None) as stream:
             stream.write(payload)
+        self._evict_key(relative)
 
     def _write_json_atomic(self, relative: str, payload: Mapping[str, object]) -> None:
+        self._evict_key(relative)
         rendered = json.dumps(
             payload, ensure_ascii=False, indent=2, sort_keys=True
         ).encode("utf-8") + b"\n"
@@ -214,6 +273,7 @@ class RawPayloadStore:
                 os.unlink(temporary)
             except FileNotFoundError:
                 pass
+            self._evict_key(relative)
 
     def _read_json(self, relative: str) -> dict:
         try:
@@ -309,6 +369,17 @@ class RawPayloadStore:
             raise RawPayloadCorrupt(
                 f"Invalid decoded_bytes in raw manifest: {record.decoded_bytes!r}"
             )
+        cached = self._get_cached_blob(record.blob_key)
+        if cached is not None:
+            if (
+                len(cached) != record.decoded_bytes
+                or hashlib.sha256(cached).hexdigest() != record.content_hash
+            ):
+                self._evict_key(record.blob_key)
+                raise RawPayloadCorrupt(
+                    f"Cached content mismatch: expected={record.content_hash}"
+                )
+            return cached
         compressed = self._read_bytes(record.blob_key)
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb") as gz:
@@ -325,6 +396,7 @@ class RawPayloadStore:
             raise RawPayloadCorrupt(
                 f"Content mismatch: expected={record.content_hash}, actual={actual_hash}"
             )
+        self._put_cached_blob(record.blob_key, body)
         return body
 
     def load_blob_bytes(
@@ -360,6 +432,9 @@ class RawPayloadStore:
                 raise RawPayloadCorrupt(
                     f"Blob key/hash mismatch: key={blob_key!r}, expected_hash={expected_hash!r}"
                 )
+        cached = self._get_cached_blob(blob_key)
+        if cached is not None:
+            return cached
         compressed = self._read_bytes(blob_key)
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb") as gz:
@@ -376,6 +451,7 @@ class RawPayloadStore:
             raise RawPayloadCorrupt(
                 f"Content mismatch: expected={key_hash}, actual={actual_hash}"
             )
+        self._put_cached_blob(blob_key, body)
         return body
 
     def load_blob_json(
@@ -394,15 +470,16 @@ class RawPayloadStore:
 
     def load_bytes(self, target: PayloadTarget) -> tuple[bytes, RawPayloadRecord]:
         key = self.target_pointer_key(target)
-        if not self._exists(key):
-            raise RawPayloadNotFound(f"No raw payload for {target}")
-        payload = self._read_json(key)
-        try:
-            record = RawPayloadRecord(**payload)
-        except TypeError as exc:
-            raise RawPayloadCorrupt(f"Invalid raw payload manifest: {key}") from exc
-        if record.manifest_version != RAW_MANIFEST_VERSION or record.target != target:
-            raise RawPayloadCorrupt(f"Target/version mismatch in raw manifest: {key}")
+        record = self._get_cached_pointer(key)
+        if record is None:
+            payload = self._read_json(key)
+            try:
+                record = RawPayloadRecord(**payload)
+            except TypeError as exc:
+                raise RawPayloadCorrupt(f"Invalid raw payload manifest: {key}") from exc
+            if record.manifest_version != RAW_MANIFEST_VERSION or record.target != target:
+                raise RawPayloadCorrupt(f"Target/version mismatch in raw manifest: {key}")
+            self._put_cached_pointer(key, record)
         return self.load_record(record), record
 
     def load_json(self, target: PayloadTarget) -> tuple[object, RawPayloadRecord]:

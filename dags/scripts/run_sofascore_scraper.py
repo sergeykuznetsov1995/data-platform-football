@@ -2131,53 +2131,56 @@ def _run_match_capture(
                 else:
                     remaining_specs = {spec.key: spec for spec in live_specs}
                     traffic_parts = []
-                    for allocation in workload_allocations:
-                        batch_ids = set(target_ids(allocation))
-                        batch_specs = [
-                            spec
-                            for spec in live_specs
-                            if spec.key.target_id in batch_ids
-                        ]
-                        if batch_specs and stop_reason is None:
-                            stop_reason = _capture_stop_reason(
-                                scope_limits,
-                                spent_bytes,
-                                len({spec.key.target_id for spec in batch_specs}),
-                            )
-                        if batch_specs and stop_reason is not None:
-                            # #1358: this allocation is the next run's.  Its
-                            # specs leave the pass whole: none of them may be
-                            # replayed as if it had been captured.
-                            deferred_targets.update(
-                                spec.key.target_id for spec in batch_specs
-                            )
-                            for spec in batch_specs:
-                                remaining_specs.pop(spec.key, None)
-                            continue
-                        if batch_specs:
-                            captured, batch_traffic = capture_live_specs(
-                                capture_runtime,
-                                batch_specs,
-                                canonical_url=canonical_url,
-                                scope=f"{league}:{season_short}",
-                                entity=ENTITY_MATCH_CAPTURE,
-                                tolerate_schema_error=True,
-                                workload_plan=workload_plan,
-                                allocation_id=allocation.allocation_id,
-                                attempt_id=(
-                                    os.environ.get("AIRFLOW_CTX_TRY_NUMBER", "1")
-                                    + ":"
-                                    + allocation.allocation_id
-                                ),
-                            )
-                            pipeline_results.extend(captured)
-                            traffic_parts.append(batch_traffic)
-                            spent_bytes += int(
-                                (batch_traffic or {}).get("paid_proxy_bytes", 0)
-                                or 0
-                            )
-                            for spec in batch_specs:
-                                remaining_specs.pop(spec.key, None)
+                    from scrapers.sofascore.camoufox_capture import SofascoreBrowserHost
+
+                    with SofascoreBrowserHost():
+                        for allocation in workload_allocations:
+                            batch_ids = set(target_ids(allocation))
+                            batch_specs = [
+                                spec
+                                for spec in live_specs
+                                if spec.key.target_id in batch_ids
+                            ]
+                            if batch_specs and stop_reason is None:
+                                stop_reason = _capture_stop_reason(
+                                    scope_limits,
+                                    spent_bytes,
+                                    len({spec.key.target_id for spec in batch_specs}),
+                                )
+                            if batch_specs and stop_reason is not None:
+                                # #1358: this allocation is the next run's.  Its
+                                # specs leave the pass whole: none of them may be
+                                # replayed as if it had been captured.
+                                deferred_targets.update(
+                                    spec.key.target_id for spec in batch_specs
+                                )
+                                for spec in batch_specs:
+                                    remaining_specs.pop(spec.key, None)
+                                continue
+                            if batch_specs:
+                                captured, batch_traffic = capture_live_specs(
+                                    capture_runtime,
+                                    batch_specs,
+                                    canonical_url=canonical_url,
+                                    scope=f"{league}:{season_short}",
+                                    entity=ENTITY_MATCH_CAPTURE,
+                                    tolerate_schema_error=True,
+                                    workload_plan=workload_plan,
+                                    allocation_id=allocation.allocation_id,
+                                    attempt_id=(
+                                        os.environ.get("AIRFLOW_CTX_TRY_NUMBER", "1")
+                                        + ":"
+                                        + allocation.allocation_id
+                                    ),
+                                )
+                                pipeline_results.extend(captured)
+                                traffic_parts.append(batch_traffic)
+                                spent_bytes += int(
+                                    (batch_traffic or {}).get("paid_proxy_bytes", 0)
+                                    or 0
+                                )
+                                for spec in batch_specs:
+                                    remaining_specs.pop(spec.key, None)
                     if (
                         remaining_specs
                         and scope_limits["max_matches"] is not None
@@ -3039,48 +3042,50 @@ def _run_player_capture(
                         tolerate_schema_error=True,
                     )
                 else:
+                    from scrapers.sofascore.camoufox_capture import SofascoreBrowserHost
                     from scrapers.sofascore.workload_runtime import target_ids
 
                     traffic_parts = []
                     player_deadline = _scope_capture_limits().get("deadline")
-                    for allocation in workload_allocations:
-                        batch_ids = set(target_ids(allocation))
-                        batch_specs = [
-                            spec
-                            for spec in pending_specs
-                            if spec.key.target_id in batch_ids
-                        ]
-                        if not batch_specs:
-                            continue
-                        projected_batch_s = _projected_player_batch_seconds(
-                            batch_specs, capture_runtime.engine
-                        )
-                        if (
-                            player_deadline is not None
-                            and time.time() + projected_batch_s
-                            >= player_deadline - SCOPE_STOP_MARGIN_SECONDS
-                        ):
-                            _flush_manifest_store(capture_runtime.manifest_store)
-                            raise RuntimeError(
-                                "player capture reached scope deadline before completion; "
-                                "saved raw and manifest for retry"
+                    with SofascoreBrowserHost():
+                        for allocation in workload_allocations:
+                            batch_ids = set(target_ids(allocation))
+                            batch_specs = [
+                                spec
+                                for spec in pending_specs
+                                if spec.key.target_id in batch_ids
+                            ]
+                            if not batch_specs:
+                                continue
+                            projected_batch_s = _projected_player_batch_seconds(
+                                batch_specs, capture_runtime.engine
                             )
-                        _, batch_traffic = capture_live_specs(
-                            capture_runtime,
-                            batch_specs,
-                            canonical_url=canonical_url,
-                            scope=f"{league}:{season_short}",
-                            entity=ENTITY_PLAYER_CAPTURE,
-                            tolerate_schema_error=True,
-                            workload_plan=workload_plan,
-                            allocation_id=allocation.allocation_id,
-                            attempt_id=(
-                                os.environ.get("AIRFLOW_CTX_TRY_NUMBER", "1")
-                                + ":"
-                                + allocation.allocation_id
-                            ),
-                        )
-                        traffic_parts.append(batch_traffic)
+                            if (
+                                player_deadline is not None
+                                and time.time() + projected_batch_s
+                                >= player_deadline - SCOPE_STOP_MARGIN_SECONDS
+                            ):
+                                _flush_manifest_store(capture_runtime.manifest_store)
+                                raise RuntimeError(
+                                    "player capture reached scope deadline before completion; "
+                                    "saved raw and manifest for retry"
+                                )
+                            _, batch_traffic = capture_live_specs(
+                                capture_runtime,
+                                batch_specs,
+                                canonical_url=canonical_url,
+                                scope=f"{league}:{season_short}",
+                                entity=ENTITY_PLAYER_CAPTURE,
+                                tolerate_schema_error=True,
+                                workload_plan=workload_plan,
+                                allocation_id=allocation.allocation_id,
+                                attempt_id=(
+                                    os.environ.get("AIRFLOW_CTX_TRY_NUMBER", "1")
+                                    + ":"
+                                    + allocation.allocation_id
+                                ),
+                            )
+                            traffic_parts.append(batch_traffic)
                     # Any pending target absent from the plan can only be
                     # replayable raw. replay_player_specs below proves it;
                     # missing raw fails before another lease is requested.

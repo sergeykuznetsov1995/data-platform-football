@@ -1311,6 +1311,10 @@ def plan_players_batch(
     moment: datetime | None = None,
     release: str | None = None,
     denominator: Denominator | None = None,
+    controller_path: str | Path | None = None,
+    players_slots: int | None = None,
+    players_deadline: str | None = None,
+    slot_queue_size: int | None = None,
 ) -> list[dict[str, str]]:
     """Plan player profiles for the history lane's closed scopes (#1374).
 
@@ -1442,6 +1446,9 @@ def plan_players_batch(
             season,
         ))
     candidates.sort(key=lambda item: item[0])
+    queue_limit = batch_size if slot_queue_size is None else int(slot_queue_size)
+    if isinstance(slot_queue_size, bool) or queue_limit < 1:
+        raise CampaignPlanningError("slot_queue_size must be a positive integer")
     planned: list[dict[str, str]] = []
     for _rank, tournament_id, season in candidates:
         planned.append(_scope_task_env(
@@ -1457,8 +1464,30 @@ def plan_players_batch(
             workload_artifact=workload_artifact,
             dag_run_id=dag_run_id,
         ))
-        if len(planned) == batch_size:
+        if len(planned) == queue_limit:
             break
+    if players_slots is not None and controller_path is not None:
+        from scrapers.sofascore import players_worker
+
+        slot_env = {
+            key: lane_env[key]
+            for key in (
+                "SOFASCORE_PLAYERS_STATE",
+                "SOFASCORE_PLAYERS_FAILURES",
+                "SOFASCORE_PLAYERS_POOL",
+            )
+            if key in lane_env
+        }
+        return players_worker.write_reservation(
+            controller_path,
+            campaign_id=campaign_id,
+            snapshot_id=snapshot_id,
+            run_id=dag_run_id,
+            plan=planned,
+            slot_count=players_slots,
+            deadline=players_deadline,
+            task_env=slot_env,
+        )
     return planned
 
 

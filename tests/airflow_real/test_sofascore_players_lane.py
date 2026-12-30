@@ -144,7 +144,7 @@ class PlayersLaneOnRealAirflow(unittest.TestCase):
         self.assertEqual(run.pool, POOL)
         self.assertEqual(run.pool_slots, 1)
         self.assertEqual(run.partial_kwargs["max_active_tis_per_dag"], 3)
-        self.assertEqual(run.partial_kwargs["execution_timeout"], timedelta(minutes=40))
+        self.assertEqual(run.partial_kwargs["execution_timeout"], timedelta(hours=4, minutes=10))
         self.assertEqual(run.partial_kwargs["retries"], 1)
         self.assertEqual(run.partial_kwargs["retry_delay"], timedelta(minutes=2))
         validate = self.dag.get_task("validate_players_scope")
