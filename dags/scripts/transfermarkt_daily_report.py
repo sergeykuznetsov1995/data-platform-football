@@ -263,8 +263,9 @@ def _measure_payload(denominator, day, as_of, journal_snapshots=None):
 
 
 def _main_journal_snapshots(cur):
-    from dags.utils.transfermarkt_current_state import CHECKS_TABLE, SIGNALS_TABLE
     from dags.utils.transfermarkt_daily_measure import (
+        CHECKS_TABLE,
+        SIGNALS_TABLE,
         MeasurementError,
         validate_journal_snapshots,
     )

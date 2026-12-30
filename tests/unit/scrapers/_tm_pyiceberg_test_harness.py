@@ -121,3 +121,7 @@ class PyIcebergTestHarness:
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
             self._tmpdir = None
+
+
+def make_pyiceberg_writer(root: Path, name: str = "tm_test") -> PyIcebergBronzeWriter:
+    return PyIcebergTestHarness(root, name=name).writer

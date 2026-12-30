@@ -62,7 +62,7 @@ The committed fixtures are synthetic compact/detailed directory, profile and his
 
 ## Capture lineage and production boundary
 
-The capture lane binds `observed_at`, source URL/capture/hash, captured/extracted clocks, parser/schema/scope/run/universe/batch and storage metadata to every physical row. Fixture content never supplies real lineage. The native writer uses only the two referee Bronze tables and `transfermarkt_referee_receipts_v1`, with immutable plans, physical readback, idempotent replay and receipt recovery.
+The capture lane binds `observed_at`, source URL/capture/hash, captured/extracted clocks, parser/schema/scope/run/universe/batch and storage metadata to every physical row. Fixture content never supplies real lineage. The Zero-Trino PyIceberg writer (`CoreRun` / `PyIcebergBronzeWriter`) uses the canonical referee Bronze tables (`iceberg.bronze.transfermarkt_referee_aggregate_observations`, `iceberg.bronze.transfermarkt_referee_profiles`) and core ops tables (`iceberg.ops.transfermarkt_core_receipts_v1`, `iceberg.ops.transfermarkt_core_pages_v1`), with immutable plans, physical readback, idempotent replay and receipt recovery. The legacy `transfermarkt_referee_season_aggregates` and `transfermarkt_referee_receipts_v1` entries were removed from `standing_approval_policy.json` (v10).
 
 `dag_ingest_transfermarkt_referees` runs weekly directory aggregates and due monthly profiles; `dag_backfill_transfermarkt_referees` separately resumes historical directory editions and emits history coverage. Both are paused upon creation. No match route, appointment, event or match discovery is used.
 

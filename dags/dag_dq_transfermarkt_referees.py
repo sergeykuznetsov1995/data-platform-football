@@ -17,14 +17,10 @@ STATE_DIR = Path('/opt/airflow/logs/transfermarkt-referees/dq')
 
 
 def run_daily_referee_dq(**context):
-    from dags.utils import transfermarkt_native_v2 as native
     from dags.utils.transfermarkt_referees import run_referee_physical_dq
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 
-    connection = native.connect()
-    try:
-        report = run_referee_physical_dq(connection)
-    finally:
-        connection.close()
+    report = run_referee_physical_dq(PyIcebergBronzeWriter())
     logical = context.get('logical_date') or context.get('data_interval_start')
     if isinstance(logical, datetime):
         day = logical.date().isoformat()

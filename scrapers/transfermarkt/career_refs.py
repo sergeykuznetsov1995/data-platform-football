@@ -205,7 +205,7 @@ def retained_bundle_snapshots(connection, cycle, outputs, frames):
             execute_statement(cursor, 'SELECT ' + ', '.join(expected.columns) + ' FROM iceberg.bronze.'
                 + output.table_name + f' FOR VERSION AS OF {snapshot} WHERE ' + predicate)
             actual = pd.DataFrame(cursor.fetchall(), columns=expected.columns)
-            from dags.utils.transfermarkt_current_write import _rows
+            from scrapers.transfermarkt.writer import _rows
             if _rows(actual) != _rows(expected):
                 raise RuntimeError('original career snapshot no longer proves exact business and lineage')
             snapshots[output.key] = snapshot
@@ -375,7 +375,7 @@ def recover_bundle_snapshots(connection, cycle, outputs, frames, intent_path, *,
                 execute_statement(cur, 'SELECT ' + ', '.join(expected.columns) + ' FROM iceberg.bronze.' + table
                     + f' FOR VERSION AS OF {snapshot} WHERE ' + predicate)
                 actual = pd.DataFrame(cur.fetchall(), columns=expected.columns)
-                from dags.utils.transfermarkt_current_write import _rows
+                from scrapers.transfermarkt.writer import _rows
                 if _rows(actual) == _rows(expected):
                     snapshots[output.key] = snapshot
                     break

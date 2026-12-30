@@ -23,7 +23,7 @@ from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 from utils import transfermarkt_bronze_dq as dq
-from utils.transfermarkt_current_state import CHECKS_TABLE
+from utils.transfermarkt_daily_measure import CHECKS_TABLE
 
 VERSION = 'tm-daily-bronze-dq-v1'
 MOSCOW = ZoneInfo('Europe/Moscow')

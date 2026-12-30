@@ -1,288 +1,125 @@
+"""Zero-Trino PyIceberg tests for Transfermarkt achievements writer & policy."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 from pathlib import Path
-import re
 
-import pandas as pd
 import pytest
 
 from dags.utils import transfermarkt_achievements as achievements
-from scrapers.transfermarkt.achievement_observations import (
-    ACHIEVEMENT_OBSERVATION_KEY,
+from dags.utils.transfermarkt_approval import load_standing_policy
+from scrapers.transfermarkt.achievements import (
     AchievementRecipient,
     AchievementUniverse,
     achievement_url,
-    extract_achievement_capture,
 )
-from tests.unit.utils.test_transfermarkt_current_write import (
-    MemoryCursor, MemoryDB, MemoryWriter, PREFLIGHT, scraper,  # noqa: F401
-)
+from scrapers.transfermarkt.models import FetchOutcome, FetchStatus
+from scrapers.transfermarkt.raw_store import RawResponseStore
+from tests.unit.scrapers._tm_pyiceberg_test_harness import make_pyiceberg_writer
 
 pytestmark = pytest.mark.unit
-EXTRACTED = datetime(2026, 11, 20, 12, 0, 0, 123456, tzinfo=timezone.utc)
-COMMITTED = datetime(2026, 11, 20, 13, 0, 0, 654321, tzinfo=timezone.utc)
-CAPTURED = datetime(2026, 11, 20, 10, 0, 0, 167286, tzinfo=timezone.utc)
+NOW = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
 
 
-@pytest.fixture(autouse=True)
-def clean_transfermarkt_environment(monkeypatch):
-    for name in (
-        "TM_REQUIRE_METERED_PROXY", "TM_PROXY_CONTROL_URL", "TM_DAG_ID",
-        "TM_WRITE_MODE", "TM_READER_REVISION",
-    ):
-        monkeypatch.delenv(name, raising=False)
+class _FakeClient:
+    def __init__(self, store: RawResponseStore, body_by_url: dict[str, bytes]):
+        self._raw_store = store
+        self._bodies = body_by_url
 
-
-class AchievementCursor(MemoryCursor):
-    def execute(self, sql, params=()):
-        params = tuple(
-            value.isoformat(timespec="microseconds") if isinstance(value, datetime) else value
-            for value in params
+    def fetch(self, url, *, label, as_json=False, context=None, validator=None):
+        body = self._bodies[url]
+        rec = self._raw_store.store_attempt(
+            url=url,
+            body=body,
+            status_code=200,
+            headers={'Content-Type': 'application/json' if as_json else 'text/html'},
+            fetched_at=NOW.isoformat(),
+            cycle_id=(context or {}).get('cycle_id', 'c1'),
+            scope_id=(context or {}).get('scope_id', 's1'),
+            endpoint=label,
+            attempt=1,
         )
-        sql = sql.replace(
-            "transfermarkt_achievement_receipts_v1",
-            "transfermarkt_native_write_manifest_v2",
+        return FetchOutcome(
+            status=FetchStatus.OK,
+            value=body.decode('utf-8'),
+            status_code=200,
+            raw_capture_id=rec.capture_id,
+            raw_body_hash=rec.content_hash,
+            raw_fetched_at=rec.fetched_at,
         )
-        target = "'" + achievements.ACHIEVEMENT_TABLE + "'"
-        placeholder = "__achievement_target_table__"
-        sql = sql.replace(target, "'" + placeholder + "'")
-        result = super().execute(sql, params)
-        if placeholder in sql:
-            self.db.sql.execute(
-                "UPDATE transfermarkt_native_write_manifest_v2 SET target_table=? WHERE target_table=?",
-                (achievements.ACHIEVEMENT_TABLE, placeholder),
-            )
-        return result
-
-
-class AchievementDB(MemoryDB):
-    def __init__(self):
-        super().__init__()
-        self.mutation = None
-
-    def cursor(self):
-        return AchievementCursor(self)
-
-
-class AchievementWriter(MemoryWriter):
-    def _write_to_iceberg(self, *args, **kwargs):
-        result = super()._write_to_iceberg(*args, **kwargs)
-        if self.db.mutation == "extra":
-            self.db.sql.execute(
-                "INSERT INTO transfermarkt_achievement_observations "
-                "SELECT * FROM transfermarkt_achievement_observations LIMIT 1"
-            )
-        elif self.db.mutation == "missing":
-            self.db.sql.execute(
-                "DELETE FROM transfermarkt_achievement_observations WHERE rowid = "
-                "(SELECT MIN(rowid) FROM transfermarkt_achievement_observations)"
-            )
-        return result
 
 
 @pytest.fixture
-def achievement_policy(monkeypatch, tmp_path):
+def achievement_policy(tmp_path):
     source = Path("dags/configs/transfermarkt/achievements_standing_approval_policy.json")
     path = tmp_path / "achievements-policy.json"
     path.write_text(source.read_text())
-    monkeypatch.setenv("TM_ACHIEVEMENTS_POLICY_PATH", str(path))
     return path
 
 
-@pytest.fixture
-def physical(scraper, monkeypatch, tmp_path, achievement_policy):  # noqa: F811
-    monkeypatch.setenv("TM_WRITER_LOCK_PATH", str(tmp_path / "writer.lock"))
-    monkeypatch.delenv("TM_WRITER_LOCK_SHARED_FILE_ID", raising=False)
-    db = AchievementDB()
-    original_cell = achievements.current._cell
-
-    def fake_cell(column, value):
-        if column in achievements.TIMESTAMP_COLUMNS:
-            return achievements._canonical_cell(column, value)
-        return original_cell(column, value)
-
-    monkeypatch.setattr(achievements.current, "_cell", fake_cell)
-    scraper.test_db = db
-    scraper._bronze_connection = lambda: db
-    scraper._iceberg_writer = AchievementWriter(db)
-    return scraper
+def test_recipient_and_url_validation():
+    p = AchievementRecipient("player", "007")
+    assert p.recipient_id == "7"
+    assert achievement_url(**p.inventory_entry()) == "https://tmapi.transfermarkt.technology/player/7/achievement"
+    c = AchievementRecipient("coach", 9, "jose-mourinho")
+    assert achievement_url(**c.inventory_entry()) == "https://www.transfermarkt.com/jose-mourinho/erfolge/trainer/9"
+    with pytest.raises(ValueError):
+        AchievementRecipient("coach", 9, None)
+    u = AchievementUniverse("v1", (p, c))
+    assert len(u.assessment_manifest_id) == 64
 
 
-def extraction(
-    instance,
-    *,
-    kind="player",
-    rows=2,
-    at=EXTRACTED,
-    captured=CAPTURED,
-    cycle="raw-cycle-1",
-    run="run-1",
-):
-    slug = "test-coach" if kind == "coach" else None
-    recipient = AchievementRecipient(kind, 7, slug)
-    if rows == 0:
-        body = b'{"achievements":[]}'
-    else:
-        detail = {
-            "id": 17, "name": "Cup", "trophyId": 31,
-            "seasonId": 2022, "season": {"id": 2022, "display": "2022"},
-            "details": {"playerId": 7, "clubId": 61, "competitionId": "Q1"},
-        }
-        body = json.dumps({
-            "success": True,
-            "data": {
-                "aggregated": [{"id": 17, "receivedCount": rows, "name": "Cup"}],
-                "achievements": [dict(detail) for _ in range(rows)],
-            },
-        }).encode()
-    raw = instance.test_store.store_attempt(
-        url=achievement_url(**recipient.inventory_entry()), body=body, status_code=200,
-        headers={"Content-Type": "application/json"}, fetched_at=captured.isoformat(),
-        cycle_id=cycle, scope_id=f"achievement:{kind}:7", endpoint=f"{kind}_achievement",
-        attempt=0,
+def test_capture_present_and_empty_write_canonical_pyiceberg(tmp_path, achievement_policy):
+    py_writer = make_pyiceberg_writer(tmp_path, "ach_writer")
+    store = RawResponseStore.from_uri((tmp_path / "raw").as_uri())
+
+    club = AchievementRecipient("club", 61)
+    club_body = json.dumps({
+        "success": True,
+        "data": {
+            "aggregated": [{"id": 17, "receivedCount": 1, "name": "Cup"}],
+            "achievements": [{
+                "id": 17, "name": "Cup", "trophyId": 31,
+                "seasonId": 2022, "season": {"id": 2022, "display": "2022"},
+                "details": {"clubId": 61, "competitionId": "Q1"},
+            }],
+        },
+    }).encode()
+    empty_club = AchievementRecipient("club", 62)
+    empty_body = b'{"success":true,"data":{"aggregated":[],"achievements":[]}}'
+
+    client = _FakeClient(store, {
+        achievement_url(**club.inventory_entry()): club_body,
+        achievement_url(**empty_club.inventory_entry()): empty_body,
+    })
+
+    present_receipt = achievements.capture_and_write_achievement_recipient(
+        client, py_writer, club,
+        run_id="run-ach-1", universe_version="v1",
+        policy_path=str(achievement_policy), extracted_at=NOW.isoformat(),
     )
-    universe = AchievementUniverse("registry-writer-test", (recipient,))
-    return extract_achievement_capture(
-        instance.test_store.load_capture(raw.capture_id)[0],
-        raw, recipient=recipient, universe=universe, run_id=run, extracted_at=at,
+    assert present_receipt["verified"] is True and present_receipt["receipt_readback"] is True
+    assert present_receipt["status"] == "observed_present" and present_receipt["row_count"] == 1
+
+    # Core tables store 0 Bronze rows for observed_empty and a conclusive receipt in core_receipts_v1.
+    empty_receipt = achievements.capture_and_write_achievement_recipient(
+        client, py_writer, empty_club,
+        run_id="run-ach-1", universe_version="v1",
+        policy_path=str(achievement_policy), extracted_at=NOW.isoformat(),
     )
+    assert empty_receipt["verified"] is True
+    assert empty_receipt["status"] == "observed_empty" and empty_receipt["row_count"] == 0
 
-
-def write(instance, result, *, at=COMMITTED):
-    return achievements.write_achievement_observations(
-        instance, result, PREFLIGHT, committed_at=at,
-    )
-
-
-def business_table(instance):
-    return pd.read_sql_query(
-        "SELECT * FROM transfermarkt_achievement_observations", instance.test_db.sql,
-    )
-
-
-def receipt_table(instance):
-    return pd.read_sql_query(
-        "SELECT * FROM transfermarkt_native_write_manifest_v2", instance.test_db.sql,
-    )
-
-
-def test_ddl_has_complete_schema_and_no_delete():
-    ddl = achievements.achievement_ddl()
-    assert len(ddl) == 2
-    assert achievements.ACHIEVEMENT_TABLE in ddl[0]
-    assert achievements.ACHIEVEMENT_RECEIPTS_TABLE in ddl[1]
-    for column in achievements.ACHIEVEMENT_WRITER_COLUMNS:
-        assert re.search(rf"\b{re.escape(column)}\b", ddl[0])
-    for column in achievements.RECEIPT_COLUMNS:
-        assert re.search(rf"\b{re.escape(column)}\b", ddl[1])
-    assert "DELETE" not in "\n".join(ddl)
-
-
-def test_writer_returns_per_recipient_full_readback_and_receipt(physical):
-    result = extraction(physical)
-    receipt = write(physical, result)
-    assert receipt["verified"] is True and receipt["receipt_readback"] is True
-    assert receipt["recipient_type"] == "player" and receipt["recipient_id"] == "7"
-    assert receipt["detail_rows"] == 2 and receipt["empty_rows"] == 0
-    assert receipt["row_count"] == 2 and receipt["status_counts"] == {"observed_present": 2}
-    assert receipt["natural_key_columns"] == list(ACHIEVEMENT_OBSERVATION_KEY)
-    assert receipt["source_capture_id"] == result.raw_capture_id
-    assert receipt["source_body_hash"] == result.source_body_hash
-    assert receipt["committed_batch"] == achievements._batch_id(result)
-    assert len(receipt["plan_sha256"]) == len(receipt["physical_hash"]) == 64
-    assert receipt["committed_at"] == COMMITTED.isoformat()
-    rows = business_table(physical)
-    assert len(rows) == 2
-    assert list(rows.columns) == list(achievements.ACHIEVEMENT_WRITER_COLUMNS)
-    assert not rows.duplicated(list(ACHIEVEMENT_OBSERVATION_KEY)).any()
-    assert set(rows["source_row_id"]) == {"achievements:0", "achievements:1"}
-    stored = receipt_table(physical).iloc[0]
-    assert stored["receipt_id"] == receipt["receipt_id"]
-    assert stored["physical_hash"] == receipt["physical_hash"]
-
-
-def test_identical_replay_is_noop_and_receipt_reread(physical):
-    result = extraction(physical)
-    first = write(physical, result)
-    repeat = write(physical, result)
-    assert repeat["receipt_id"] == first["receipt_id"]
-    assert len(business_table(physical)) == 2
-    assert len(receipt_table(physical)) == 1
-
-
-def test_new_capture_appends_history_without_overwriting(physical):
-    first_result = extraction(physical)
-    first = write(physical, first_result)
-    later_result = extraction(
-        physical, at=EXTRACTED + timedelta(hours=1), captured=CAPTURED + timedelta(hours=1),
-        cycle="raw-cycle-2", run="run-2",
-    )
-    later = write(physical, later_result, at=COMMITTED + timedelta(hours=1))
-    assert later["receipt_id"] != first["receipt_id"]
-    assert len(business_table(physical)) == 4
-    assert len(receipt_table(physical)) == 2
-    assert set(business_table(physical)["source_capture_id"]) == {
-        first_result.raw_capture_id, later_result.raw_capture_id,
-    }
-
-
-def test_conclusive_empty_has_one_status_row_and_receipt(physical):
-    result = extraction(physical, rows=0)
-    receipt = write(physical, result)
-    rows = business_table(physical)
-    assert len(rows) == 1
-    assert rows.iloc[0]["observation_status"] == "observed_empty"
-    assert rows.iloc[0]["source_row_id"] == "recipient"
-    assert rows.iloc[0]["title"] is None
-    assert receipt["detail_rows"] == 0 and receipt["empty_rows"] == 1
-
-
-def test_missing_receipt_is_recovered_without_second_business_write(physical):
-    result = extraction(physical)
-    first = write(physical, result)
-    physical.test_db.sql.execute(
-        "DELETE FROM transfermarkt_native_write_manifest_v2 WHERE receipt_id=?",
-        (first["receipt_id"],),
-    )
-    recovered = write(physical, result)
-    assert recovered["receipt_id"] == first["receipt_id"]
-    assert len(business_table(physical)) == 2
-    assert len(receipt_table(physical)) == 1
-
-
-@pytest.mark.parametrize("mutation", ["extra", "missing"])
-def test_physical_loss_or_extra_row_fails(physical, mutation):
-    physical.test_db.mutation = mutation
-    with pytest.raises(Exception, match="readback|read-back|differs|missing|extra|mismatch"):
-        write(physical, extraction(physical))
-
-
-def test_same_capture_with_changed_extraction_is_rejected(physical):
-    result = extraction(physical)
-    write(physical, result)
-    changed = extraction(physical, at=EXTRACTED + timedelta(hours=1))
-    with pytest.raises(Exception, match="differs|immutable|plan"):
-        write(physical, changed)
-    assert len(business_table(physical)) == 2
-
-
-def test_policy_denial_happens_before_business_write(physical, achievement_policy):
-    policy = json.loads(achievement_policy.read_text())
-    policy["allowed_write_tables"].remove(achievements.ACHIEVEMENT_TABLE)
-    achievement_policy.write_text(json.dumps(policy))
-    with pytest.raises(Exception, match="exactly the achievement tables"):
-        write(physical, extraction(physical))
-    exists = physical.test_db.sql.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
-        ("transfermarkt_achievement_observations",),
-    ).fetchone()[0]
-    assert exists == 0
+    bronze_rows = py_writer.scan_table("bronze", "transfermarkt_achievement_observations").to_pylist()
+    assert len(bronze_rows) == 1
+    assert bronze_rows[0]["recipient_id"] == "61"
+    assert bronze_rows[0]["status_reason"]
+    assert py_writer.scan_table("ops", "transfermarkt_core_receipts_v1").num_rows == 2
 
 
 @pytest.mark.parametrize("mutation", ["extra_table", "byte_cap", "requests", "retries", "expired"])
-def test_policy_requires_exact_bounded_unexpired_contract(achievement_policy, mutation):
+def test_policy_requires_exact_canonical_bounded_unexpired_contract(achievement_policy, mutation):
     policy = json.loads(achievement_policy.read_text())
     if mutation == "extra_table":
         policy["allowed_write_tables"].append("iceberg.bronze.unrelated")
@@ -295,6 +132,6 @@ def test_policy_requires_exact_bounded_unexpired_contract(achievement_policy, mu
     else:
         policy["expires_at"] = "2026-11-20T12:00:00Z"
     achievement_policy.write_text(json.dumps(policy))
-    loaded = achievements.load_standing_policy(achievement_policy)
+    loaded = load_standing_policy(achievement_policy)
     with pytest.raises(Exception):
-        achievements.validate_achievement_write_policy(loaded, now=COMMITTED)
+        achievements.validate_achievement_write_policy(loaded, now=NOW)

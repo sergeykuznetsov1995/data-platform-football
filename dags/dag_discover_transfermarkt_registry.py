@@ -708,42 +708,21 @@ def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
         raise
 
 
-def _connect_trino():
-    from utils.transfermarkt_native_v2 import connect
+def _py_writer_factory():
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 
-    return connect()
+    return PyIcebergBronzeWriter()
 
 
-def _read_canonical_registry_state(connection) -> tuple[int, datetime | None]:
-    """Read the live canonical revision and promotion time before the CAS."""
+def _read_canonical_registry_state(py_writer) -> tuple[int, datetime | None]:
+    """Read the live canonical revision and promotion time via PyIceberg."""
 
     from utils import transfermarkt_registry_publish as registry_publish
 
-    cursor = connection.cursor()
-    try:
-        cursor.execute(
-            "SELECT revision, promoted_at FROM "
-            f"{registry_publish.REGISTRY_STATE_TABLE} "
-            "WHERE state_key = 'canonical'"
-        )
-        rows = list(cursor.fetchall())
-    finally:
-        cursor.close()
-    if not rows:
-        # publish_registry treats a missing canonical row as revision zero.
+    state = registry_publish.read_canonical_registry_state(py_writer)
+    if state is None:
         return 0, None
-    if len(rows) != 1 or len(rows[0]) != 2:
-        raise AirflowException("canonical registry state must be exactly one row")
-    revision, promoted_at = rows[0][0], rows[0][1]
-    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
-        raise AirflowException("canonical registry revision is invalid")
-    if not isinstance(promoted_at, datetime):
-        raise AirflowException("canonical registry promoted_at is invalid")
-    if promoted_at.tzinfo is None or promoted_at.utcoffset() is None:
-        # The column is timestamp(6) without zone; every writer is a UTC
-        # in-container session whose CURRENT_TIMESTAMP renders in UTC.
-        promoted_at = promoted_at.replace(tzinfo=timezone.utc)
-    return revision, promoted_at.astimezone(timezone.utc)
+    return state.revision, state.promoted_at
 
 
 def _manifest_fetched_at(manifest: Mapping[str, Any]) -> datetime:
@@ -763,39 +742,25 @@ def _manifest_fetched_at(manifest: Mapping[str, Any]) -> datetime:
 
 
 def _assert_standing_publication_tables(policy, plan) -> None:
-    """Every publication write target must be covered by the standing policy.
-
-    Staging tables carry a per-manifest suffix, so each is validated as an
-    exact derivation of an allowed Silver table instead of by literal name.
-    """
+    """Every publication write target must be covered by the standing policy."""
 
     from utils import transfermarkt_registry_publish as registry_publish
 
     allowed = set(policy.allowed_write_tables)
-    silver_targets = {
+    required = {
         registry_publish.COMPETITIONS_TABLE,
         registry_publish.EDITIONS_TABLE,
+        registry_publish.REGISTRY_STATE_TABLE,
     }
-    missing = sorted(
-        (silver_targets | {registry_publish.REGISTRY_STATE_TABLE}) - allowed
-    )
+    missing = sorted(required - allowed)
     if missing:
         raise AirflowException(
             f"standing policy omits publication tables: {missing}"
         )
-    for _, staging in plan.staging_tables:
-        base, separator, suffix = str(staging).partition("__publish_")
-        if (
-            not separator
-            # Only the two Silver targets legitimately stage; a state or
-            # Bronze table with a __publish_ suffix is not a derivation.
-            or base not in silver_targets
-            or len(suffix) != 16
-            or any(character not in _DIGEST for character in suffix)
-        ):
-            raise AirflowException(
-                f"staging table is not derived from an allowed table: {staging}"
-            )
+    if plan.staging_tables:
+        raise AirflowException(
+            f"Zero-Trino registry publication forbids staging tables: {plan.staging_tables}"
+        )
 
 
 def _publish_registry_standing(
@@ -849,15 +814,11 @@ def _publish_registry_standing(
         )
     fetched_at = _manifest_fetched_at(manifest)
 
-    # The connection is opened only after the policy is proven, and performs
+    # PyIceberg writer is opened only after the policy is proven, and performs
     # one read before the plan is rendered against the live revision.
-    connection = connection_factory()
+    py_writer = connection_factory()
     try:
-        revision, promoted_at = _read_canonical_registry_state(connection)
-        # One-shot replay was blocked by the consumed promotion packet; the
-        # standing equivalent is this freshness anchor: a manifest captured
-        # before the current canonical promotion must not be re-published
-        # over it by clearing an old run's publish task.
+        revision, promoted_at = _read_canonical_registry_state(py_writer)
         if promoted_at is not None and promoted_at >= fetched_at:
             raise AirflowException(
                 "stale discovery manifest: the canonical registry was "
@@ -883,12 +844,8 @@ def _publish_registry_standing(
             edition_count=edition_count,
             expected_revision=revision,
             apply=True,
-            connection=connection,
+            py_writer=py_writer,
         )
-        # apply=True re-renders the plan from disk; the executed plan must be
-        # the one whose write targets were validated above, or the evidence
-        # must not claim success (one-shot re-verified the same hash after
-        # consuming its packet).
         if (
             applied.plan.registry_manifest_hash
             != planned.plan.registry_manifest_hash
@@ -934,7 +891,9 @@ def _publish_registry_standing(
             "dq": dict(applied.dq),
         }
     finally:
-        connection.close()
+        close_fn = getattr(py_writer, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def _publish_registry(
@@ -1024,7 +983,7 @@ def _publish_registry(
             edition_count=edition_count,
             revision_param=revision,
             publish_fn=publish_fn,
-            connection_factory=connection_factory or _connect_trino,
+            connection_factory=connection_factory or _py_writer_factory,
         )
 
     publication_path = _publication_manifest_path(
@@ -1126,9 +1085,9 @@ def _publish_registry(
             != planned.plan.registry_manifest_hash
         ):
             raise AirflowException("registry publication plan changed after approval")
-        # The production connection is deliberately created only after the
-        # exact approval has become consumed.
-        connection = (connection_factory or _connect_trino)()
+        # The PyIceberg writer is deliberately created only after the exact
+        # approval has become consumed.
+        connection = (connection_factory or _py_writer_factory)()
         applied = publish_fn(
             manifest,
             manifest_hash=manifest_hash,
@@ -1137,7 +1096,7 @@ def _publish_registry(
             edition_count=edition_count,
             expected_revision=revision,
             apply=True,
-            connection=connection,
+            py_writer=connection,
         )
         evidence = {
             "status": "success",

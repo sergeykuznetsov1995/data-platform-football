@@ -17,14 +17,23 @@ from urllib.parse import urlsplit
 
 from scrapers.transfermarkt.registry import deterministic_scope_id, RegistryError
 
-SIGNALS_TABLE = 'iceberg.ops.transfermarkt_current_signals_v1'
-CHECKS_TABLE = 'iceberg.ops.transfermarkt_current_checks_v1'
+from dags.utils.transfermarkt_daily_measure import (
+    CHECKS_TABLE,
+    SIGNALS_TABLE,
+    TOP_LEAGUES,
+    CurrentTarget,
+    CurrentTargets,
+    _field,
+    current_scope_targets,
+    denominator_definition_hash,
+    edition_measurement_fingerprint,
+)
+
 CURRENT_POLICY_VERSION = 'change-signals-v1'
 DAILY_INTERVAL = timedelta(hours=20)
 WEEKLY_INTERVAL = timedelta(days=7)
 MONTHLY_INTERVAL = timedelta(days=30)
 ERROR_BACKOFF = timedelta(hours=4)
-TOP_LEAGUES = ('GB1', 'ES1', 'IT1', 'L1', 'FR1')
 DAILY_CHECKS = ('listing', 'players', 'injury', 'rumours')
 
 
@@ -310,29 +319,6 @@ class EditionCheck:
         return cls(**_mapping(cls, {'edition_fingerprint': None, 'denominator_definition_hash': None, **value}))
 
 
-def edition_measurement_fingerprint(row: Mapping[str, Any]) -> str:
-    """Stable promoted edition meaning, excluding refresh-only snapshot/clocks."""
-    from scrapers.transfermarkt.current_capture import semantic_signature
-    names = ('competition_id', 'edition_id', 'competition_type', 'gender', 'team_type',
-             'age_category', 'competition_season_format', 'competition_active',
-             'classification_status', 'competition_source_url', 'canonical_season',
-             'edition_season_format', 'edition_active', 'is_current', 'start_date', 'end_date',
-             'participant_count', 'participant_hash', 'edition_source_url',
-             'competition_parser_revision', 'competition_schema_revision',
-             'edition_parser_revision', 'edition_schema_revision')
-    return semantic_signature({'version': 'edition-measurement-v1',
-                               'fields': {name: row.get(name) for name in names}})
-
-
-def denominator_definition_hash(rows: Iterable[Any]) -> str:
-    """The live core definition remains stable across discovery promotions."""
-    from scrapers.transfermarkt.current_capture import semantic_signature
-    core = [(str(_field(row, 'competition_id')), _field(row, 'competition_class'), _field(row, 'route'))
-            for row in rows if _field(row, 'live') is True
-            and _field(row, 'competition_class') in {'core_club', 'core_national'}]
-    return semantic_signature({'version': 'live-core-measurement-v1', 'core': sorted(core)})
-
-
 def _sql(value: Any) -> str:
     if value is None:
         return 'NULL'
@@ -600,110 +586,6 @@ def daily_complete(cursor: ScopeCursor, now: datetime) -> bool:
     return all(getattr(cursor, f'{name}_checked_at') is not None
                and timedelta(0) <= current - getattr(cursor, f'{name}_checked_at') <= timedelta(hours=24)
                for name in DAILY_CHECKS)
-
-
-@dataclass(frozen=True)
-class CurrentTarget:
-    scope_id: str
-    competition_id: str
-    edition_id: str
-    registry_snapshot_id: str
-    tier: float
-    queue_rank: int = 0
-
-    @property
-    def cold_priority(self) -> tuple[int, int, float, str, str]:
-        return (self.queue_rank, TOP_LEAGUES.index(self.competition_id) if self.competition_id in TOP_LEAGUES
-                else len(TOP_LEAGUES), self.tier, self.competition_id, self.edition_id)
-
-
-@dataclass(frozen=True)
-class CurrentTargets:
-    targets: tuple[CurrentTarget, ...]
-    denominator_competition_ids: tuple[str, ...]
-    blocked_competitions: tuple[tuple[str, str], ...]
-
-
-def _field(row: Any, name: str, default: Any = None) -> Any:
-    return row.get(name, default) if isinstance(row, Mapping) else getattr(row, name, default)
-
-
-def current_scope_targets(
-    denominator_rows: Iterable[Any], registry_rows: Iterable[Mapping[str, Any]], *,
-    quarantined: Mapping[str, str] | None = None,
-) -> CurrentTargets:
-    """Retain every live core competition in coverage, including missing ones.
-
-    Inputs are the promoted registry query's validated row contract. Quarantine,
-    inactive/unknown rows and missing current editions remain explicit blockers.
-    """
-    all_rows = {str(_field(row, 'competition_id')): row for row in denominator_rows}
-    denominator = {key: row for key, row in all_rows.items()
-                   if _field(row, 'live') is True and _field(row, 'competition_class')
-                   in {'core_club', 'core_national'}}
-    by_competition: dict[str, list[Mapping[str, Any]]] = {}
-    for row in registry_rows:
-        by_competition.setdefault(str(row.get('competition_id', '')), []).append(row)
-    # Preserve the previous denominator planner's tail: newly discovered
-    # eligible competitions must not disappear until the file is refreshed.
-    selected = dict(denominator)
-    for competition in by_competition:
-        row = all_rows.get(competition)
-        if row is None or (_field(row, 'live') is True
-                           and _field(row, 'competition_class') in {'youth', 'reserve'}):
-            selected[competition] = row
-    targets: list[CurrentTarget] = []
-    blocked = dict(quarantined or {})
-    # Reuse the registry query's canonical field conversions and derived
-    # classification; an "eligible" status string alone is no crawl proof.
-    from .transfermarkt_scope_planner import _competition_from_joined_row, _edition_from_joined_row
-    for competition, denominator_row in sorted(selected.items()):
-        if competition in blocked:
-            continue
-        candidates = [row for row in by_competition.get(competition, ())
-                      if row.get('is_current') is True]
-        if not candidates:
-            blocked[competition] = 'missing current edition in promoted registry'
-            continue
-        editions: dict[str, Mapping[str, Any]] = {}
-        reason = ''
-        for row in candidates:
-            edition = str(row.get('edition_id') or '')
-            if (not edition or not row.get('registry_snapshot_id')
-                or row.get('competition_active') is not True or row.get('edition_active') is not True
-                or row.get('classification_status') != 'eligible'):
-                reason = 'inactive, unclassified or incomplete current registry row'
-                break
-            try:
-                competition_record = _competition_from_joined_row(row)
-                edition_record = _edition_from_joined_row(row)
-            except (RegistryError, TypeError, ValueError) as exc:
-                reason = f'invalid promoted registry row: {exc}'
-                break
-            if (not competition_record.crawl_eligible or not edition_record.active
-                or not edition_record.current or competition_record.competition_id != edition_record.competition_id
-                or competition_record.registry_snapshot_id != edition_record.registry_snapshot_id):
-                reason = 'registry classification or edition evidence is not eligible'
-                break
-            if edition in editions and dict(editions[edition]) != dict(row):
-                reason = 'conflicting current registry rows'
-                break
-            editions[edition] = row
-        if reason:
-            blocked[competition] = reason
-            continue
-        try:
-            tier = float(_field(denominator_row, 'tier'))
-            if not math.isfinite(tier) or tier < 0:
-                tier = math.inf
-        except (ValueError, TypeError):
-            tier = math.inf
-        for edition, row in sorted(editions.items()):
-            targets.append(CurrentTarget(deterministic_scope_id(competition, edition), competition, edition,
-                                         str(row['registry_snapshot_id']), tier,
-                                         0 if competition in denominator else 1))
-    return CurrentTargets(tuple(sorted(targets, key=lambda target: target.cold_priority)),
-                          tuple(sorted(denominator)), tuple(sorted(blocked.items())))
 
 
 @dataclass(frozen=True)

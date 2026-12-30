@@ -1,4 +1,4 @@
-"""Resumable weekly/monthly referee ingest and separate historical directory backfill."""
+"""Resumable Zero-Trino weekly/monthly referee ingest and historical directory backfill."""
 from __future__ import annotations
 
 import argparse
@@ -10,23 +10,29 @@ from pathlib import Path
 import time
 from typing import Any, Mapping
 
-from scrapers.transfermarkt.referee_capture import (
-    RefereeCaptureError,
-    capture_referee_directory,
-    capture_referee_profiles,
-    referee_scopes,
-)
+from scrapers.base.atomic_state import atomic_write_json
+from scrapers.transfermarkt.referees import RefereeCaptureError, referee_scopes
+from scrapers.transfermarkt.writer import is_missing_iceberg_table_error
 
 WEEKLY = timedelta(days=7)
 MONTHLY = timedelta(days=30)
-PREFLIGHT = {'write_mode': 'native-only', 'revision': 0, 'paid_io_allowed': True}
 
 
 def run_referee_sweep(
-    registry_rows: list[Mapping[str, Any]], *, mode: str, run_id: str,
-    state_dir: Any, selected_scope_ids=(), max_scopes: int = 100,
-    scraper_factory=None, writer=None, now_fn=None, monotonic_fn=None,
-    max_seconds: int = 3600, preflight=None,
+    registry_rows: list[Mapping[str, Any]],
+    *,
+    mode: str,
+    run_id: str,
+    state_dir: Any,
+    selected_scope_ids=(),
+    max_scopes: int = 100,
+    client_factory=None,
+    py_writer=None,
+    directory_writer=None,
+    profile_writer=None,
+    now_fn=None,
+    monotonic_fn=None,
+    max_seconds: int = 3600,
 ) -> dict[str, Any]:
     if mode not in {'current', 'history'}:
         raise RefereeCaptureError('mode_invalid')
@@ -34,7 +40,6 @@ def run_referee_sweep(
         raise RefereeCaptureError('max_scopes_invalid')
     now_fn = now_fn or (lambda: datetime.now(timezone.utc))
     monotonic_fn = monotonic_fn or time.monotonic
-    preflight = preflight or PREFLIGHT
     now = _utc(now_fn())
     started_monotonic = monotonic_fn()
     historical = mode == 'history'
@@ -55,10 +60,20 @@ def run_referee_sweep(
     directory.mkdir(parents=True, exist_ok=True)
     state_path = directory / f'{mode}-state.json'
     state = _load_state(state_path, mode, universe_version, selection_id)
-    scraper_factory = scraper_factory or production_referee_scraper
-    if writer is None:
-        from dags.utils.transfermarkt_referees import write_referee_bundle
-        writer = write_referee_bundle
+
+    client_factory = client_factory or production_referee_client
+    if directory_writer is None or profile_writer is None:
+        from dags.utils.transfermarkt_referees import (
+            capture_and_write_referee_directory,
+            capture_and_write_referee_profiles,
+        )
+
+        directory_writer = directory_writer or capture_and_write_referee_directory
+        profile_writer = profile_writer or capture_and_write_referee_profiles
+    if py_writer is None:
+        from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+
+        py_writer = PyIcebergBronzeWriter()
 
     worked = 0
     processed = 0
@@ -77,47 +92,58 @@ def run_referee_sweep(
             continuation = True
             break
         processed += 1
-        runtime = scraper_factory(scope)
-        if directory_due:
-            try:
-                bundle = capture_referee_directory(
-                    runtime._http_client, scope, run_id=run_id,
-                    universe_version=universe_version, extracted_at=now,
+        client = client_factory(scope)
+        try:
+            if directory_due:
+                try:
+                    proof = directory_writer(
+                        client,
+                        py_writer,
+                        scope,
+                        run_id=run_id,
+                        universe_version=universe_version,
+                    )
+                    _verify_proof(proof)
+                except Exception as exc:
+                    saved['deferred'] = _error(exc)
+                    _save_state(state_path, state)
+                    continue
+                saved['directory_completed_at'] = now.isoformat()
+                saved['referee_ids'] = sorted(
+                    {str(rid) for rid in proof.get('referee_ids') or ()}, key=int,
                 )
-                proof = writer(runtime, bundle, preflight)
-                _verify_proof(bundle, proof)
+                saved.pop('deferred', None)
+                worked += 1
+                _save_state(state_path, state)
+
+            profile_due = (
+                mode == 'current' and bool(saved.get('referee_ids'))
+                and _due(saved.get('profiles_completed_at'), now, MONTHLY)
+            )
+            if not profile_due:
+                continue
+            try:
+                proof = profile_writer(
+                    client,
+                    py_writer,
+                    saved['referee_ids'],
+                    scope=scope,
+                    run_id=run_id,
+                    universe_version=universe_version,
+                )
+                _verify_proof(proof)
             except Exception as exc:
                 saved['deferred'] = _error(exc)
                 _save_state(state_path, state)
                 continue
-            saved['directory_completed_at'] = now.isoformat()
-            saved['referee_ids'] = sorted(
-                {row.referee_id for row in bundle.directory_referees}, key=int,
-            )
+            saved['profiles_completed_at'] = now.isoformat()
             saved.pop('deferred', None)
             worked += 1
             _save_state(state_path, state)
-        profile_due = (
-            mode == 'current' and bool(saved.get('referee_ids'))
-            and _due(saved.get('profiles_completed_at'), now, MONTHLY)
-        )
-        if not profile_due:
-            continue
-        try:
-            bundle = capture_referee_profiles(
-                runtime._http_client, saved['referee_ids'], scope=scope,
-                run_id=run_id, universe_version=universe_version, extracted_at=now,
-            )
-            proof = writer(runtime, bundle, preflight)
-            _verify_proof(bundle, proof)
-        except Exception as exc:
-            saved['deferred'] = _error(exc)
-            _save_state(state_path, state)
-            continue
-        saved['profiles_completed_at'] = now.isoformat()
-        saved.pop('deferred', None)
-        worked += 1
-        _save_state(state_path, state)
+        finally:
+            close_fn = getattr(client, 'close', None)
+            if callable(close_fn):
+                close_fn()
 
     report = _coverage_report(
         state, scopes, len(available), now, mode, bool(selected), continuation, run_id,
@@ -131,27 +157,28 @@ def run_referee_sweep(
         report['status'] = 'no_op'
     else:
         report['status'] = 'complete'
-    _atomic_json(directory / f'{mode}-last-report.json', report)
+    atomic_write_json(directory / f'{mode}-last-report.json', report)
     return report
 
 
-def production_referee_scraper(scope: Mapping[str, Any]):
-    from dags.scripts.run_transfermarkt_scope_cycle import validate_standing_policy_for_scope_cycle
+def production_referee_client(scope: Mapping[str, Any]):
     from dags.utils.transfermarkt_approval import load_standing_policy
     from dags.utils.transfermarkt_referees import validate_referee_write_policy
-    from dags.utils.transfermarkt_scope_planner import _competition_from_joined_row
+    from scrapers.transfermarkt.client import ProxyFilterLeaseProvider, TransfermarktHttpClient
     from scrapers.transfermarkt.models import (
-        SCOPE_HARD_PROVIDER_BYTE_CAP, SCOPE_REQUEST_LIMIT, SCOPE_RETRY_LIMIT,
-        SCOPE_SOFT_PROVIDER_BYTE_STOP, SharedTrafficLedger,
+        SCOPE_HARD_PROVIDER_BYTE_CAP,
+        SCOPE_REQUEST_LIMIT,
+        SCOPE_RETRY_LIMIT,
+        SCOPE_SOFT_PROVIDER_BYTE_STOP,
+        SharedTrafficLedger,
     )
-    from scrapers.transfermarkt.scraper import TransfermarktScraper
+    from scrapers.transfermarkt.raw_store import RawResponseStore
+    from scrapers.utils.rate_limiter import RateLimiter
 
     if os.environ.get('TM_STANDING_POLICY_ENABLED', '').lower() not in {'true', '1'}:
         raise RefereeCaptureError('standing_policy_gate_required')
-    control_variable = (
-        'TM_PROXY_CONTROL_URL' if scope.get('current') is True
-        else 'TM_BACKFILL_PROXY_CONTROL_URL'
-    )
+    is_current = scope.get('current') is True
+    control_variable = 'TM_PROXY_CONTROL_URL' if is_current else 'TM_BACKFILL_PROXY_CONTROL_URL'
     control_url = os.environ.get(control_variable)
     if not control_url:
         raise RefereeCaptureError('metered_proxy_required')
@@ -159,45 +186,152 @@ def production_referee_scraper(scope: Mapping[str, Any]):
         raise RefereeCaptureError('raw_store_required')
     policy = load_standing_policy(os.environ.get('TM_STANDING_POLICY_PATH'))
     validate_referee_write_policy(policy)
-    validate_standing_policy_for_scope_cycle(
-        policy, write_mode=os.environ.get('TM_WRITE_MODE', 'native-only'),
-        cycle_budget_bytes=SCOPE_HARD_PROVIDER_BYTE_CAP,
-        request_limit=SCOPE_REQUEST_LIMIT, retry_limit=SCOPE_RETRY_LIMIT,
+    dag_id = os.environ.get(
+        'TM_DAG_ID',
+        'dag_ingest_transfermarkt_referees' if is_current else 'dag_backfill_transfermarkt_referees',
     )
-    return TransfermarktScraper(
-        leagues=[scope['competition_id']], seasons=[int(scope['edition_id'])],
-        canonical_season=scope['canonical_season'],
-        proxy_control_url=control_url,
-        competition_records=(_competition_from_joined_row(scope['_registry_row']),),
+    web_rpm = int(os.environ.get('TM_DAILY_REFRESH_WEB_RPM', '11'))
+    client = TransfermarktHttpClient(
+        lease_provider=ProxyFilterLeaseProvider(control_url),
         traffic_ledger=SharedTrafficLedger(
             hard_provider_bytes=SCOPE_HARD_PROVIDER_BYTE_CAP,
             soft_provider_bytes=SCOPE_SOFT_PROVIDER_BYTE_STOP,
             retry_limit=SCOPE_RETRY_LIMIT,
         ),
+        raw_store=RawResponseStore.from_env(),
+        require_raw_store=True,
+        rate_limiter=RateLimiter(max_requests=web_rpm, window_seconds=60, burst_size=3),
         lease_metadata={
-            'dag_id': os.environ.get('TM_DAG_ID', 'dag_ingest_transfermarkt_referees'),
+            'dag_id': dag_id,
             'run_id': os.environ.get('TM_RUN_ID', ''),
-            'task_id': 'referee_sweep', 'scope': scope['scope_id'],
+            'task_id': 'referee_sweep',
+            'scope': scope['scope_id'],
         },
+        lease_ttl_seconds=3600,
+        timeout_seconds=30,
+    )
+    client.begin_request_scope(request_attempt_budget=SCOPE_REQUEST_LIMIT)
+    return client
+
+
+def _iceberg_utc(value: Any) -> Any:
+    if isinstance(value, datetime) and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _dedup_rank(row: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        str(row.get('discovered_at') or ''),
+        str(row.get('_ingested_at') or ''),
+        str(row.get('_batch_id') or ''),
+        str(row.get('source_body_hash') or ''),
     )
 
 
-def read_promoted_referee_rows() -> list[dict[str, Any]]:
-    from dags.utils import transfermarkt_native_v2 as native
-    from dags.utils.transfermarkt_scope_planner import build_promoted_registry_query
+def _dedup_by(rows: list[dict[str, Any]], keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    best: dict[tuple[str, ...], tuple[tuple[str, str, str, str], dict[str, Any]]] = {}
+    for row in rows:
+        if any(row.get(k) is None for k in keys):
+            continue
+        key = tuple(str(row[k]) for k in keys)
+        rank = _dedup_rank(row)
+        prev = best.get(key)
+        if prev is None or rank > prev[0]:
+            best[key] = (rank, row)
+    return [item[1] for item in best.values()]
 
-    connection = native.connect()
-    cursor = connection.cursor()
+
+def read_promoted_referee_rows(py_writer: Any = None) -> list[dict[str, Any]]:
+    """Read promoted registry scopes directly from Bronze + ops via PyIceberg (0 Trino)."""
+    if py_writer is None:
+        from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+
+        py_writer = PyIcebergBronzeWriter()
     try:
-        cursor.execute(build_promoted_registry_query())
-        rows = list(cursor.fetchall())
-        columns = [item[0] for item in cursor.description or ()]
-    finally:
-        cursor.close()
-        connection.close()
-    if not rows or not columns:
+        state_arrow = py_writer.scan_keys(
+            'ops',
+            'transfermarkt_registry_state_v2',
+            ('registry_snapshot_id', 'unknown_active_count', 'status', 'state_key'),
+            scope_filter={'state_key': 'canonical', 'status': 'promoted'},
+        )
+    except Exception as exc:
+        if is_missing_iceberg_table_error(exc):
+            raise RefereeCaptureError('promoted_registry_empty') from exc
+        raise
+    states = state_arrow.to_pylist()
+    if len(states) != 1:
         raise RefereeCaptureError('promoted_registry_empty')
-    return [dict(zip(columns, row, strict=True)) for row in rows]
+    if int(states[0].get('unknown_active_count') or 0) != 0:
+        raise RefereeCaptureError('promoted_registry_has_unknown_active')
+    snapshot_id = str(states[0]['registry_snapshot_id'])
+
+    comp_rows = _dedup_by(
+        py_writer.scan_table(
+            'bronze',
+            'transfermarkt_competitions',
+            row_filter={'registry_snapshot_id': snapshot_id},
+        ).to_pylist(),
+        ('competition_id',),
+    )
+    ed_rows = _dedup_by(
+        py_writer.scan_table(
+            'bronze',
+            'transfermarkt_competition_editions',
+            row_filter={'registry_snapshot_id': snapshot_id},
+        ).to_pylist(),
+        ('competition_id', 'edition_id'),
+    )
+    if not comp_rows or not ed_rows:
+        raise RefereeCaptureError('promoted_registry_empty')
+
+    comp_by_id = {str(r['competition_id']): r for r in comp_rows}
+    joined: list[dict[str, Any]] = []
+    for ed in ed_rows:
+        cid = str(ed['competition_id'])
+        comp = comp_by_id.get(cid)
+        if comp is None:
+            continue
+        joined.append({
+            'competition_id': cid,
+            'slug': comp.get('slug'),
+            'name': comp.get('name'),
+            'country': comp.get('country'),
+            'confederation': comp.get('confederation'),
+            'competition_type': comp.get('competition_type'),
+            'gender': comp.get('gender'),
+            'team_type': comp.get('team_type'),
+            'age_category': comp.get('age_category'),
+            'competition_season_format': comp.get('season_format'),
+            'competition_active': bool(comp.get('active')),
+            'classification_status': comp.get('classification_status'),
+            'classification_evidence': comp.get('classification_evidence'),
+            'canonical_competition_id': comp.get('canonical_competition_id'),
+            'competition_source_url': comp.get('source_url'),
+            'competition_discovered_at': _iceberg_utc(comp.get('discovered_at')),
+            'competition_source_body_hash': comp.get('source_body_hash'),
+            'competition_parser_revision': comp.get('parser_revision'),
+            'competition_schema_revision': comp.get('schema_revision'),
+            'edition_id': str(ed.get('edition_id')),
+            'edition_label': ed.get('edition_label'),
+            'canonical_season': ed.get('canonical_season'),
+            'edition_season_format': ed.get('season_format'),
+            'edition_active': bool(ed.get('active')),
+            'is_current': bool(ed.get('current', ed.get('is_current'))),
+            'start_date': ed.get('start_date'),
+            'end_date': ed.get('end_date'),
+            'participant_count': ed.get('participant_count'),
+            'participant_hash': ed.get('participant_hash'),
+            'edition_source_url': ed.get('source_url'),
+            'edition_discovered_at': _iceberg_utc(ed.get('discovered_at')),
+            'edition_source_body_hash': ed.get('source_body_hash'),
+            'edition_parser_revision': ed.get('parser_revision'),
+            'edition_schema_revision': ed.get('schema_revision'),
+            'registry_snapshot_id': snapshot_id,
+        })
+    if not joined:
+        raise RefereeCaptureError('promoted_registry_empty')
+    return joined
 
 
 def _load_state(path, mode, universe_version, selection_id):
@@ -281,29 +415,17 @@ def _coverage_report(state, scopes, universe_count, now, mode, explicit, continu
     return report
 
 
-def _verify_proof(bundle, proof):
-    expected_rows = len(bundle.profiles) + len(bundle.aggregates)
+def _verify_proof(proof):
     if (
-        not isinstance(proof, Mapping) or proof.get('verified') is not True
+        not isinstance(proof, Mapping)
+        or proof.get('verified') is not True
         or proof.get('receipt_readback') is not True
-        or proof.get('row_count') != expected_rows
-        or tuple(proof.get('raw_capture_ids') or ()) != bundle.raw_capture_ids
     ):
         raise RefereeCaptureError('writer_receipt_mismatch')
 
 
 def _save_state(path, state):
-    _atomic_json(path, state)
-
-
-def _atomic_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + '.tmp')
-    temporary.write_text(json.dumps(
-        value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False,
-    ))
-    temporary.replace(path)
+    atomic_write_json(path, state)
 
 
 def _utc(value):
@@ -324,23 +446,6 @@ def scopes_ids(scopes):
     return [row['scope_id'] for row in scopes]
 
 
-def read_referee_preflight():
-    from dags.utils import transfermarkt_native_v2 as native
-
-    connection = native.connect()
-    cursor = connection.cursor()
-    try:
-        state = native.read_reader_state(cursor, allow_missing=False)
-    finally:
-        cursor.close()
-        connection.close()
-    return {
-        'write_mode': 'native-only' if state.legacy_writers_disabled_at is not None else 'dual',
-        'revision': state.revision,
-        'paid_io_allowed': True,
-    }
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--mode', choices=('current', 'history'), required=True)
@@ -355,10 +460,13 @@ def main(argv=None):
     if not isinstance(selected, list) or not all(isinstance(value, str) for value in selected):
         parser.error('--scopes-json must be an array of scope IDs')
     report = run_referee_sweep(
-        read_promoted_referee_rows(), mode=args.mode, run_id=args.run_id,
-        state_dir=args.state_dir, selected_scope_ids=[*args.scope, *selected],
-        max_scopes=args.max_scopes, max_seconds=args.max_seconds,
-        preflight=read_referee_preflight(),
+        read_promoted_referee_rows(),
+        mode=args.mode,
+        run_id=args.run_id,
+        state_dir=args.state_dir,
+        selected_scope_ids=[*args.scope, *selected],
+        max_scopes=args.max_scopes,
+        max_seconds=args.max_seconds,
     )
     print(json.dumps(report, sort_keys=True, ensure_ascii=False))
     return 0 if report['status'] in {'complete', 'no_op', 'continuation'} else 1

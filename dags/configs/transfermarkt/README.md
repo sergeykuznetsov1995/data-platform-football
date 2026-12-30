@@ -35,3 +35,11 @@
 Переподпись 28.10.2026: версии актуалки/реестра/истории — 6/3/4,
 `approved_at = 2026-10-28T00:00:00Z`, `expires_at = 2027-10-28T00:00:00Z`.
 Parser/schema revision, формат данных, кеш и career-write-intents не меняются.
+
+Обновление Zero-Trino PyIceberg (#2949, #2727): `standing_approval_policy.json`
+v10 (убраны устаревшие `transfermarkt_referee_season_aggregates` и
+`transfermarkt_referee_receipts_v1`), `standing_registry_policy.json` v4
+(убраны снятые `silver.transfermarkt_competitions_v2` и
+`silver.transfermarkt_competition_editions_v2`),
+`achievements_standing_approval_policy.json` v2
+(`ops.transfermarkt_achievement_receipts_v1` → `ops.transfermarkt_core_receipts_v1`).

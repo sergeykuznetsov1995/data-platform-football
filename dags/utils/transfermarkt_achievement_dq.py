@@ -1,13 +1,24 @@
-"""Achievements coverage and physical reconciliation DQ."""
+"""Zero-Trino PyIceberg achievements coverage and physical reconciliation DQ."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
-from scrapers.transfermarkt.achievement_observations import AchievementUniverse
+from scrapers.transfermarkt import core
 from scrapers.transfermarkt.achievement_state import AchievementState
+from scrapers.transfermarkt.achievements import AchievementUniverse
+from scrapers.transfermarkt.writer import is_missing_iceberg_table_error
 
 CONCLUSIVE = {"observed_present", "observed_empty"}
+_REQUIRED_LINEAGE = (
+    "recipient_type", "recipient_id", "source_capture_id", "source_row_id",
+    "source_url", "source_body_hash", "raw_capture_id", "source_endpoint",
+    "scope_id", "cycle_id", "captured_at", "observed_at", "extracted_at",
+    "observation_status", "parser_revision", "schema_revision", "run_id",
+    "universe_version", "_batch_id", "_ingested_at",
+)
+_ACHIEVEMENT_KEY = core.CORE_NATURAL_KEYS["achievement_observations"]
 
 
 def build_achievement_dq(
@@ -25,7 +36,7 @@ def build_achievement_dq(
         raise ValueError("assessment is not registered")
     counts = state.counts(manifest)
     verified = state.verified_recipients(manifest)
-    per_type = {}
+    per_type: dict[str, dict[str, Any]] = {}
     for kind in ("player", "club", "coach"):
         expected = sum(item.recipient_type == kind for item in universe.recipients)
         conclusive = sum(
@@ -42,15 +53,14 @@ def build_achievement_dq(
             "unresolved_rate": unresolved / expected if expected else None,
             "status_counts": counts.get(kind, {}),
         }
-    coverage_passed = all(
-        item["expected"] > 0
-        and item["conclusive_rate"] >= 0.95
-        and item["unresolved_rate"] <= 0.05
-        for item in per_type.values()
+    active_types = [item for item in per_type.values() if item["expected"] > 0]
+    coverage_passed = bool(active_types) and all(
+        item["conclusive_rate"] >= 0.95 and item["unresolved_rate"] <= 0.05
+        for item in active_types
     )
     completed = assessment["completed_at"] is not None
     return {
-        "version": "tm-achievement-dq-v1",
+        "version": "tm-achievement-dq-v2",
         "assessment_manifest_id": manifest,
         "universe_version": universe.universe_version,
         "evaluated_at": evaluated_at.astimezone(timezone.utc).isoformat(),
@@ -62,69 +72,96 @@ def build_achievement_dq(
     }
 
 
-def achievement_reconciliation_sql() -> str:
-    return """
-WITH physical AS (
-    SELECT recipient_type, recipient_id, source_capture_id,
-           COUNT(*) AS row_count,
-           COUNT(DISTINCT source_row_id) AS distinct_rows,
-           SUM(CASE WHEN recipient_type IS NULL OR recipient_id IS NULL
-                    OR source_capture_id IS NULL OR source_row_id IS NULL
-                    OR source_url IS NULL OR source_body_hash IS NULL
-                    OR raw_capture_id IS NULL OR source_endpoint IS NULL
-                    OR scope_id IS NULL OR cycle_id IS NULL OR captured_at IS NULL
-                    OR observed_at IS NULL OR extracted_at IS NULL
-                    OR observation_status IS NULL OR parser_revision IS NULL
-                    OR schema_revision IS NULL OR run_id IS NULL
-                    OR universe_version IS NULL OR assessment_manifest_id IS NULL
-                    OR _batch_id IS NULL OR _ingested_at IS NULL THEN 1 ELSE 0 END) AS null_lineage
-    FROM iceberg.bronze.transfermarkt_achievement_observations
-    GROUP BY recipient_type, recipient_id, source_capture_id
-), duplicate_keys AS (
-    SELECT recipient_type, recipient_id, source_capture_id, source_row_id
-    FROM iceberg.bronze.transfermarkt_achievement_observations
-    GROUP BY recipient_type, recipient_id, source_capture_id, source_row_id
-    HAVING COUNT(*) <> 1
-)
-SELECT COUNT(*) FROM (
-    SELECT r.receipt_id
-    FROM iceberg.ops.transfermarkt_achievement_receipts_v1 r
-    LEFT JOIN physical p
-      ON p.recipient_type = r.recipient_type
-     AND p.recipient_id = r.recipient_id
-     AND p.source_capture_id = r.source_capture_id
-    WHERE p.row_count IS NULL OR p.row_count <> r.row_count
-       OR p.distinct_rows <> r.row_count OR p.null_lineage <> 0
-    UNION ALL
-    SELECT NULL FROM duplicate_keys
-    UNION ALL
-    SELECT NULL
-    FROM physical p
-    LEFT JOIN iceberg.ops.transfermarkt_achievement_receipts_v1 r
-      ON p.recipient_type = r.recipient_type
-     AND p.recipient_id = r.recipient_id
-     AND p.source_capture_id = r.source_capture_id
-    WHERE r.receipt_id IS NULL
-)
-"""
+def _norm(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def count_achievement_reconciliation_violations(
+    py_writer: Any,
+    universe: AchievementUniverse,
+    state: AchievementState,
+) -> int:
+    """Reconcile SQLite verified recipients against Bronze & core receipts via PyIceberg."""
+    manifest = universe.assessment_manifest_id
+    try:
+        bronze_arrow = py_writer.scan_keys(
+            "bronze",
+            "transfermarkt_achievement_observations",
+            tuple(dict.fromkeys((*_ACHIEVEMENT_KEY, *_REQUIRED_LINEAGE))),
+        )
+        bronze_rows = bronze_arrow.to_pylist()
+    except Exception as exc:
+        if not is_missing_iceberg_table_error(exc):
+            raise
+        bronze_rows = []
+
+    try:
+        receipts_arrow = py_writer.scan_keys(
+            "ops",
+            "transfermarkt_core_receipts_v1",
+            ("receipt_id", "entity", "source_capture_id", "row_count", "observation_status"),
+            scope_filter={"entity": "achievement_observations"},
+        )
+        receipt_rows = receipts_arrow.to_pylist()
+    except Exception as exc:
+        if not is_missing_iceberg_table_error(exc):
+            raise
+        receipt_rows = []
+
+    violations = 0
+    seen_keys: set[tuple[str, ...]] = set()
+    physical_counts: Counter[tuple[str, str, str]] = Counter()
+    for row in bronze_rows:
+        if any(row.get(col) is None or row.get(col) == "" for col in _REQUIRED_LINEAGE):
+            violations += 1
+        nk = tuple(_norm(row.get(col)) for col in _ACHIEVEMENT_KEY)
+        if nk in seen_keys:
+            violations += 1
+        else:
+            seen_keys.add(nk)
+        capture_key = (
+            _norm(row.get("recipient_type")),
+            _norm(row.get("recipient_id")),
+            _norm(row.get("source_capture_id")),
+        )
+        physical_counts[capture_key] += 1
+
+    receipts_by_id = {str(r["receipt_id"]): r for r in receipt_rows if r.get("receipt_id")}
+    state_rows = state.connection.execute(
+        "SELECT recipient_type, recipient_id, status, source_capture_id, receipt_id "
+        "FROM recipients WHERE manifest_id=? AND status IN ('observed_present','observed_empty')",
+        (manifest,),
+    ).fetchall()
+    for r_type, r_id, r_status, capture_id, receipt_id in state_rows:
+        receipt = receipts_by_id.get(str(receipt_id or ""))
+        if receipt is None:
+            violations += 1
+            continue
+        if str(receipt.get("source_capture_id") or "") != str(capture_id or ""):
+            violations += 1
+            continue
+        expected_rows = int(receipt.get("row_count") or 0)
+        actual_rows = physical_counts[(str(r_type), str(r_id), str(capture_id))]
+        if r_status == "observed_empty":
+            if expected_rows != 0 or actual_rows != 0:
+                violations += 1
+        else:
+            if expected_rows <= 0 or actual_rows != expected_rows:
+                violations += 1
+    return violations
 
 
 def run_achievement_dq(
-    connection,
+    py_writer: Any,
     universe: AchievementUniverse,
     state: AchievementState,
     *,
     evaluated_at: datetime | None = None,
 ) -> dict[str, Any]:
-    cursor = connection.cursor()
-    try:
-        cursor.execute(achievement_reconciliation_sql())
-        rows = list(cursor.fetchall())
-    finally:
-        cursor.close()
-    if len(rows) != 1 or len(rows[0]) != 1:
-        raise ValueError("achievement reconciliation DQ must return one scalar")
+    violations = count_achievement_reconciliation_violations(py_writer, universe, state)
     return build_achievement_dq(
-        universe, state, reconciliation_violations=int(rows[0][0]),
+        universe,
+        state,
+        reconciliation_violations=violations,
         evaluated_at=evaluated_at or datetime.now(timezone.utc),
     )

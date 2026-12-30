@@ -152,21 +152,27 @@ paths are admitted explicitly by the raw store; coach pages use the saved slug
 and numeric ID from the existing coach universe. Direct HTTP fallback is
 forbidden.
 
-The frozen universe is read from player attribute observations, squad
-memberships and coach profiles. `AchievementState` stores every recipient and
-terminal status in durable SQLite, including errors and exact remaining work.
-An assessment completes only after every recipient has a terminal outcome and
-each recipient type has at least 95% verified conclusive observations.
+The frozen universe is read via Zero-Trino PyIceberg from player attribute
+observations, squad memberships, and coach stints (canonical `coach_slug` with
+`coach_profiles.source_url` fallback). `AchievementState` stores every
+recipient and terminal status in durable SQLite, including errors and exact
+remaining work. An assessment completes only after every recipient has a
+terminal outcome and each recipient type has at least 95% verified conclusive
+observations.
 
 `iceberg.bronze.transfermarkt_achievement_observations` is append-only. Its
 physical key is `(recipient_type,recipient_id,source_capture_id,source_row_id)`.
 The same capture replays without duplicates; a later capture appends history.
-A conclusive empty recipient has one status row with null achievement fields.
-`iceberg.ops.transfermarkt_achievement_receipts_v1` binds each recipient plan to
+A conclusive empty recipient has one status row with null achievement fields
+and `status_reason`. The Zero-Trino PyIceberg writer (`CoreRun` /
+`PyIcebergBronzeWriter`) records receipts in
+`iceberg.ops.transfermarkt_core_receipts_v1`, binding each recipient plan to
 its raw hash, parser/schema, universe/run, detail/status counts, batch and full
 physical hash. The writer verifies all physical columns and then rereads the
 receipt. Missing receipts can be recovered from the identical committed plan;
-any physical drift fails.
+any physical drift fails. `achievements_standing_approval_policy.json` v2
+replaces `iceberg.ops.transfermarkt_achievement_receipts_v1` with
+`iceberg.ops.transfermarkt_core_receipts_v1`.
 
 `dag_ingest_transfermarkt_achievements` is paused at creation. Its hourly
 45-minute portions use one metered stream, exactly 180 initial requests and 360
