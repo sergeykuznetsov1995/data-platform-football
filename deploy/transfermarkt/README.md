@@ -4,7 +4,7 @@
 127.0.0.1:8084) и свой платный шлюз (`transfermarkt-gw`: `transfermarkt_gw`,
 `filter_proxy.py --source-mode transfermarkt-only`, без суточного бюджета). Код — из
 замороженного дерева `/opt/transfermarkt/releases/release-<sha8>`; логи и состояние —
-в `/root/transfermarkt-runtime`, вне дерева. В DagBag девять DAG. Текущие
+в `/var/lib/dpf/transfermarkt`, вне дерева. В DagBag девять DAG. Текущие
 паузы и запуски показывает метабаза изолированного Airflow.
 
 ## Основной сбор Bronze
@@ -26,15 +26,15 @@
 
 1. `docker network create transfermarkt-net`
 2. `install -d -m 0755 /etc/data-platform /opt/transfermarkt/releases`;
-   `install -d -m 0700 /root/transfermarkt-runtime/auto-deliver`;
-   `install -d -o 50000 -g 0 -m 0750 /root/transfermarkt-runtime/logs /root/transfermarkt-runtime/gateway-state`
+   `install -d -m 0700 /var/lib/dpf/transfermarkt /var/lib/dpf/transfermarkt/auto-deliver`;
+   `install -d -o 50000 -g 0 -m 0750 /var/lib/dpf/transfermarkt/logs /var/lib/dpf/transfermarkt/gateway-state`
 3. `/etc/data-platform/transfermarkt.env` (root, 0600) по `transfermarkt.env.example`:
    образы = образы контура SofaScore, `TRANSFERMARKT_AIRFLOW_DB_PASSWORD` и
    `TM_PROXY_CONTROL_TOKEN` — `openssl rand -hex 32` (токен обязан отличаться от
    `PROXY_FILTER_CONTROL_TOKEN` общего .env). Пул Decodo — только файлом
-   `TRANSFERMARKT_PROXY_POOL_FILE`, сам JSON в env не кладётся.
+   `/etc/data-platform/transfermarkt-proxy-pool.decodo.json` (`TRANSFERMARKT_PROXY_POOL_FILE`, 0600), сам JSON в env не кладётся.
 4. Автомат: `install -d /usr/local/libexec/transfermarkt` и
-   `install -m 0755 deploy/transfermarkt/{auto_deliver.sh,rotate_state.sh} /usr/local/libexec/transfermarkt/`,
+   `install -m 0755 deploy/transfermarkt/{auto_deliver.sh,rotate_state.sh,safe_auto_deliver_guard.py} /usr/local/libexec/transfermarkt/`,
    `install -m 0644 deploy/transfermarkt/env.sh /usr/local/libexec/transfermarkt/`.
 5. Первое дерево: `bash deploy/transfermarkt/freeze_release.sh <master sha>`.
 
@@ -42,7 +42,7 @@
 
 - `deploy.sh <NEW> [<OLD>]`: коды 2 предпосылки, 4 контур занят (running-ран TM) или
   замок выката занят — бой не тронут, 5 шлюз, 6 импорт/приёмка, 7 паузы. Журнал —
-  `/root/transfermarkt-runtime/deploy.log`. Откат = `deploy.sh` старого дерева.
+  `/var/lib/dpf/transfermarkt/deploy.log`. Откат = `deploy.sh` старого дерева.
 - Автомат (#2039): в любой час, когда полоса свободна и до ближайшего прогона
   `dag_discover_transfermarkt_registry` хватает запаса (дренаж + доставка + откат), доставляет
   `origin/master`, при провале откатывает. Одна попытка на sha (защёлка

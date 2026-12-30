@@ -34,6 +34,14 @@ MAX_DAYS = 180
 DECIMAL_GB = 1_000_000_000.0
 MSK_TZ = timezone(timedelta(hours=3))
 
+def _resolve_gateway_bytes(preferred: str, legacy: str) -> Path:
+    pref = Path(preferred)
+    if pref.exists():
+        return pref
+    leg = Path(legacy)
+    return leg if leg.exists() else pref
+
+
 DEFAULT_LOCAL_GATEWAYS: dict[str, Path] = {
     "SofaScore (актуалка)": Path("/root/sofascore-runtime/gateway-state/bytes.json"),
     "SofaScore (история)": Path(
@@ -42,9 +50,15 @@ DEFAULT_LOCAL_GATEWAYS: dict[str, Path] = {
     "SofaScore (игроки/тепл.)": Path(
         "/root/sofascore-runtime/gateway-state-players/bytes.json"
     ),
-    "Transfermarkt": Path("/root/transfermarkt-runtime/gateway-state/bytes.json"),
+    "Transfermarkt": _resolve_gateway_bytes(
+        "/var/lib/dpf/transfermarkt/gateway-state/bytes.json",
+        "/root/transfermarkt-runtime/gateway-state/bytes.json",
+    ),
     "FBref": Path("/root/dpf-whoscored-merge/logs/fbref/proxy_filter/bytes.json"),
-    "ClubElo": Path("/root/clubelo-runtime/gateway/state/bytes.json"),
+    "ClubElo": _resolve_gateway_bytes(
+        "/var/lib/dpf/clubelo/gateway-state/bytes.json",
+        "/root/clubelo-runtime/gateway/state/bytes.json",
+    ),
     "Общий proxy_filter": Path("/root/dpf-whoscored-merge/logs/proxy_filter/bytes.json"),
 }
 

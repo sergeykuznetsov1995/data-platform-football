@@ -163,6 +163,7 @@ services:
       resources:
         limits:
           memory: 512M
+          pids: 4096
         reservations:
           memory: 128M
     memswap_limit: 512M
@@ -196,6 +197,7 @@ services:
       resources:
         limits:
           memory: 2G
+          pids: 4096
     memswap_limit: 2G
 
   airflow-scheduler:
@@ -216,6 +218,7 @@ services:
       resources:
         limits:
           memory: 5G
+          pids: 4096
         reservations:
           memory: 1G
     memswap_limit: 6G
@@ -246,6 +249,7 @@ services:
       resources:
         limits:
           memory: 2G
+          pids: 4096
     memswap_limit: 2G
 
 volumes:

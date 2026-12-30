@@ -20,7 +20,12 @@ AFTER = "a1d2d2dfa33b496ca891e0752560099ac0b99fef71146c67e4a1d7f09970e9c4"
 ROOT = Path("/root/dpf-whoscored-merge")
 STATE = Path("/root/watchdog/state")
 SOFASCORE_STATE = Path("/root/sofascore-runtime/auto-deliver")
-TRANSFERMARKT_STATE = Path("/root/transfermarkt-runtime/auto-deliver")
+_NEW_TRANSFERMARKT_STATE = Path("/var/lib/dpf/transfermarkt/auto-deliver")
+TRANSFERMARKT_STATE = (
+    _NEW_TRANSFERMARKT_STATE
+    if _NEW_TRANSFERMARKT_STATE.is_dir()
+    else Path("/root/transfermarkt-runtime/auto-deliver")
+)
 LOCK_PATHS = (
     STATE / "shared-writer-release.lock",
     STATE / "clubelo-auto-deliver.lock",

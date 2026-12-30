@@ -70,6 +70,16 @@ DAG unit-тесты используют Airflow stubs; реальное пер�
 проверенной копии попадает в список `files` как `D`); откат возвращает его из копии. Созданные
 файлы откат удаляет только в `scrapers/clubelo/` и тестах ClubElo.
 
+## Изолированный шлюз (`clubelo-gw`)
+
+Контейнер `clubelo-gw-clubelo_proxy_filter-1` запускается отдельным Compose-проектом
+`clubelo-gw` (`deploy/clubelo/gateway.compose.yaml`, без `container_name`, сетевой алиас
+`clubelo_proxy_filter` в `dp-backend`, лимит `pids: 4096` внутри `deploy.resources.limits`).
+Целевая раскладка по `#2882`:
+- код: `/opt/clubelo/releases/release-<sha>` (ссылка `/opt/clubelo/releases/current`);
+- состояние и леджер: `/var/lib/dpf/clubelo/gateway-state` (`uid 50000`, `0750`);
+- env-файл: `/etc/data-platform/clubelo-gateway.env` (`0600`).
+
 ## Установка (руками, после мержа)
 
 ```bash
