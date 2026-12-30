@@ -471,6 +471,13 @@ elif 'python' not in a:
             f"""#!{sys.executable}
 from pathlib import Path
 import sys
+args_path = Path({str(self.tmp)!r}) / 'gh-last-args.txt'
+args_tmp = Path({str(self.tmp)!r}) / 'gh-last-args.txt.tmp'
+args_str = ' '.join(sys.argv[1:])
+args_tmp.write_text(args_str, encoding='utf-8')
+args_tmp.replace(args_path)
+if '.git/commits/' in args_str:
+    sys.exit(1)
 p = Path({str(self.tmp)!r}) / 'gh-response.json'
 if not p.exists():
     sys.exit(1)
@@ -687,3 +694,46 @@ def test_auto_deliver_clears_stale_needs_owner_on_revert_and_fails_closed_withou
     assert res_missing.returncode == 1
     assert "не найден" in res_missing.stdout
     assert _git(stand.tree, "rev-parse", "HEAD") == stand.base
+
+
+@pytest.mark.unit
+def test_auto_deliver_parses_github_remote_urls_with_dot_git(tmp_path):
+    stand = _DeliveryStand(tmp_path)
+    stand.commit_change("scrapers/whoscored/history.py", "SPEED = 4\n")
+    (tmp_path / "gh-response.json").write_text(
+        json.dumps(
+            {
+                "total_count": 1,
+                "check_runs": [
+                    {
+                        "id": 1,
+                        "name": "unit-suite",
+                        "app": {"id": 15368},
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-12-30T10:00:00Z",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    remote_urls = [
+        "https://github.com/sergeykuznetsov1995/data-platform-football.git",
+        "https://github.com/sergeykuznetsov1995/data-platform-football.git/",
+        "git@github.com:sergeykuznetsov1995/data-platform-football.git",
+        "ssh://git@github.com/sergeykuznetsov1995/data-platform-football.git",
+        "https://github.com/sergeykuznetsov1995/data-platform-football/",
+    ]
+    args_file = stand.tmp / "gh-last-args.txt"
+    for url in remote_urls:
+        args_file.unlink(missing_ok=True)
+        _git(stand.tree, "remote", "set-url", "origin", url)
+        res = stand.run("--check")
+        assert res.returncode == 0, f"{url}: {res.stdout} {res.stderr}"
+        assert "проверки пройдены" in res.stdout, f"{url}: {res.stdout}"
+        assert "недоступен" not in res.stdout, f"{url}: {res.stdout}"
+        last_args = args_file.read_text(encoding="utf-8")
+        assert "repos/sergeykuznetsov1995/data-platform-football/commits/" in last_args, (
+            f"{url}: {last_args}"
+        )

@@ -330,7 +330,9 @@ check_github_ci() {
   if [ -z "$gh_repo" ]; then
     remote_url=$(g remote get-url origin 2>/dev/null || true)
     remote_url="${remote_url%/}"
-    if [[ "$remote_url" =~ github\.com[:/]([^/]+/[^/]+?)(\.git)?$ ]]; then
+    remote_url="${remote_url%.git}"
+    remote_url="${remote_url%/}"
+    if [[ "$remote_url" =~ github\.com[:/]([^/]+/[^/]+)$ ]]; then
       gh_repo="${BASH_REMATCH[1]}"
     else
       return 0
