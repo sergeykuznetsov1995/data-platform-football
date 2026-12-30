@@ -78,18 +78,18 @@ cmp всех файлов Understat в бою с master пустой. Успех
 
 ```bash
 git -C /root/data-platform-football fetch -q origin
-git -C /root/data-platform-football show origin/master:deploy/understat/auto_deliver.sh > /root/understat-auto-deliver.sh
-chmod +x /root/understat-auto-deliver.sh
-mkdir -p /root/watchdog/state /root/understat-deliveries
+mkdir -p /usr/local/libexec/understat /root/watchdog/state /var/lib/dpf/understat/deliveries
+git -C /root/data-platform-football show origin/master:deploy/understat/auto_deliver.sh > /usr/local/libexec/understat/auto_deliver.sh
+chmod +x /usr/local/libexec/understat/auto_deliver.sh
 # посев базы: полный SHA master, файлам Understat которого СЕЙЧАС равен бой (проверить cmp!)
 echo <полный-sha> > /root/watchdog/state/understat-accepted
-/root/understat-auto-deliver.sh --check
+/usr/local/libexec/understat/auto_deliver.sh --check
 ```
 
 Строка crontab (ежечасно; защёлка — одна попытка на SHA master):
 
 ```
-10 * * * * /root/understat-auto-deliver.sh >> /root/watchdog/understat_auto_deliver_cron.log 2>&1
+10 * * * * /usr/local/libexec/understat/auto_deliver.sh >> /root/watchdog/understat_auto_deliver_cron.log 2>&1
 ```
 
 До 29.10 автомат ходил раз в сутки (`10 3 * * *`) в окно 11:00–08:30 UTC.
@@ -99,7 +99,7 @@ echo <полный-sha> > /root/watchdog/state/understat-accepted
 - `--check` — все проверки без записи: печатает «к доставке: …» и «проверки пройдены» либо причину
   стопа (exit 1). Окно, занятость, выключатель и `inflight` только отмечаются, в Telegram не шлёт,
   защёлку суток не ставит.
-- `--rollback <YYYYMMDD>` — возврат доставки из `/root/understat-deliveries/<дата>/` (`.prev-<дата>`,
+- `--rollback <YYYYMMDD>` — возврат доставки из `/var/lib/dpf/understat/deliveries/<дата>/` (`.prev-<дата>`,
   созданные файлы удаляются) + приёмка против прежней базы; при успехе `understat-accepted` ← прежняя база.
   Подчиняется тому же окну и проверке занятости, что и доставка (иначе — стоп без изменений).
   Перед возвратом ставит `understat-inflight`; возврат или приёмка не подтверждены → 🆘, выключатель,
@@ -121,9 +121,10 @@ echo <полный-sha> > /root/watchdog/state/understat-accepted
 
 ## Где что лежит
 
-- Лог: `/root/understat-deliveries/auto_deliver.log`; журнал исходов (строка на запуск с записью):
-  `/root/understat-deliveries/journal.log`; копии доставки: `/root/understat-deliveries/<дата>/`
+- Лог: `/var/lib/dpf/understat/deliveries/auto_deliver.log`; журнал исходов (строка на запуск с записью):
+  `/var/lib/dpf/understat/deliveries/journal.log`; копии доставки: `/var/lib/dpf/understat/deliveries/<дата>/`
   (`*.prev-<дата>`, `*.absent-<дата>`, `*.new`, `files`, `accepted-before`).
 - Состояние: `/root/watchdog/state/understat-accepted`, `understat-inflight`, `understat-auto-deliver.off`,
+  `understat-needs-owner.json`, `understat-approved-target`,
   `understat-auto-deliver-attempted-<дата>`, `understat-inflight-reminded-<дата>`, замок `understat-auto-deliver.lock`.
 - Тест: `tests/unit/deploy/test_understat_delivery_script.py`.

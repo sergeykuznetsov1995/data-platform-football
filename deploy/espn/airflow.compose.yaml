@@ -4,15 +4,16 @@
 #
 # Код и образ едут вместе: образ — по digest прямо здесь, код — каталоги (не файлы: rename при
 # checkout теряет файловый bind-mount) из неизменяемого корня релиза ${ESPN_RELEASE_ROOT}
-# (git archive <sha> → /root/espn-release-<sha>, ro). Корень задаёт только автомат
-# deploy/espn/auto_deliver.py по своему пину state/accepted — в env-файле его нет.
-# Env-файл /root/.secrets/espn.env (0600) — только секреты. Никаких *_PROXY (транспорт ESPN
+# (git archive <sha> → /opt/espn/releases/release-<sha>, ro; симлинк /opt/espn/releases/current).
+# Корень задаёт только автомат /usr/local/libexec/espn/auto_deliver.py (deploy/espn/auto_deliver.py)
+# по своему пину /var/lib/dpf/espn/state/accepted — в env-файле его нет.
+# Env-файл /etc/data-platform/espn.env (fallback /root/.secrets/espn.env, 0600) — только секреты. Никаких *_PROXY (транспорт ESPN
 # падает AmbientProxyError), canary-state, контрольной БД, RELEASE_COMMIT/TREE_SHA256.
 #
 # Запуск — только через автомат (README «Доставка»), всегда поимённо и с --no-deps:
-#   ESPN_RELEASE_ROOT=/root/espn-release-<sha> docker compose -p espn-live \
-#     --project-directory /root/espn-deploy -f <корень>/deploy/espn/airflow.compose.yaml \
-#     --env-file /root/.secrets/espn.env up -d --no-deps --force-recreate \
+#   ESPN_RELEASE_ROOT=/opt/espn/releases/release-<sha> docker compose -p espn-live \
+#     --project-directory /var/lib/dpf/espn -f <корень>/deploy/espn/airflow.compose.yaml \
+#     --env-file /etc/data-platform/espn.env up -d --no-deps --force-recreate \
 #     airflow-scheduler airflow-webserver
 name: espn-live
 
@@ -20,6 +21,7 @@ x-espn-live-common: &espn-live-common
   image: data-platform-airflow-scheduler@sha256:5286d9cf18bf4328c8a360d6098e384d6bce8ea7bb559377ae1aad6a143617cf
   pull_policy: never
   user: "50000:0"
+  pids_limit: 4096
   shm_size: 512m
   security_opt:
     - no-new-privileges:true
@@ -83,6 +85,7 @@ services:
   airflow-metadb:
     image: postgres@sha256:e013e867e712fec275706a6c51c966f0bb0c93cfa8f51000f85a15f9865a28cb
     pull_policy: never
+    pids_limit: 4096
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true

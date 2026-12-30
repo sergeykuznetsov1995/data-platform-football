@@ -95,6 +95,10 @@ class Stand:
         for rel, body in BASE_FILES.items():
             self.write(rel, body)
         self.write("deploy/understat/auto_deliver.sh", self.installed_text)
+        self.write("deploy/shared/safe_auto_deliver_guard.py",
+                   (ROOT / "deploy/shared/safe_auto_deliver_guard.py").read_text())
+        self.write("deploy/understat/safe_auto_deliver_guard.py",
+                   (AUTO.parent / "safe_auto_deliver_guard.py").read_text())
         _git(self.source, "add", "-A")
         _git(self.source, "commit", "-q", "-m", "бой")
         self.base = _git(self.source, "rev-parse", "HEAD")
@@ -414,3 +418,35 @@ def test_allowed_lag_does_not_cover_other_shared_files(stand: Stand) -> None:
     (stand.tree / "dags/utils/config.py").write_text(LAG_BODY, encoding="utf-8")
     res = stand.run()
     assert res.returncode == 1 and "ОТМЕНА: общий модуль dags/utils/config.py в бою ≠ master" in stand.log()
+
+
+@pytest.mark.parametrize("snippet,expected_reason", [
+    ('PARSER_VERSION = "v99"\n', "version_or_schema_bump:"),
+    ('SQL = "DROP TABLE iceberg.bronze.understat_match"\n', "destructive_dml_or_ddl:"),
+])
+def test_needs_owner_hold_and_approved_target_release(stand: Stand, snippet: str, expected_reason: str) -> None:
+    import json
+    sha = stand.master({MAIN: snippet})
+    chk = stand.run("--check")
+    assert chk.returncode == 0, chk.stdout + chk.stderr
+    assert "NEEDS_OWNER (--check)" in chk.stdout
+    res1 = stand.run()
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    res2 = stand.run()
+    assert res2.returncode == 0, res2.stdout + res2.stderr
+    assert stand.tree_text(MAIN) == "VERSION = 1\n"
+    assert stand.accepted() == stand.base
+    assert not (stand.state / "understat-auto-deliver.off").exists()
+    assert not list(stand.state.glob("understat-auto-deliver-attempted-*"))
+    assert stand.tg().count("sendMessage") == 1
+    info = json.loads((stand.state / "understat-needs-owner.json").read_text(encoding="utf-8"))
+    assert info["verdict"] == "NEEDS_OWNER" and info["target_sha"] == sha
+    assert any(r.startswith(expected_reason) for r in info["owner_reasons"])
+
+    (stand.state / "understat-approved-target").write_text(sha + "\n", encoding="utf-8")
+    res3 = stand.run()
+    assert res3.returncode == 0, res3.stdout + res3.stderr
+    assert stand.accepted() == sha
+    assert stand.tree_text(MAIN) == snippet
+    assert not (stand.state / "understat-needs-owner.json").exists()
+    assert not (stand.state / "understat-approved-target").exists()

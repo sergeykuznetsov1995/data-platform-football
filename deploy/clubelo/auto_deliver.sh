@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Автомат доставки ClubElo (#1465) в общее боевое дерево планировщика ($TREE).
+# Канонический путь на хосте: /usr/local/libexec/clubelo/auto_deliver.sh; логи и копии:
+# /var/lib/dpf/clubelo/deliveries.
 # С 29.10 (гриль процесса) доставляет в любой час, когда контур свободен; раньше — окно 01:30–02:25 UTC.
 # Копия deploy/understat/auto_deliver.sh: доставляет из origin/master ТОЛЬКО файлы ClubElo
 # (включая тесты ClubElo в tests/), перезаписью на месте (`cat >`, инод сохраняется, ctime
@@ -14,7 +16,7 @@ set -u -o pipefail
 TREE="${TREE:-/root/dpf-whoscored-merge}"
 REPO="${REPO:-/root/data-platform-football}"
 STATE="${STATE:-/root/watchdog/state}"
-OUT="${OUT:-/root/clubelo-deliveries}"
+OUT="${OUT:-/var/lib/dpf/clubelo/deliveries}"
 METADB="${METADB:-postgres}"
 TG_ENV="${TG_ENV:-$HOME/.claude/telegram.env}"
 MODE="${1:-night}"
@@ -225,8 +227,34 @@ fi
 COMPAT=$(mktemp -d) || stop "ОТМЕНА: временная копия"
 trap 'rm -rf "${COMPAT:?}"; [ -z "${CHECK_WORK:-}" ] || rm -rf "${CHECK_WORK:?}"' EXIT
 g archive "$SHA" | tar -x -C "$COMPAT" || stop "ОТМЕНА: git archive кандидата"
-CHECKER="$COMPAT/deploy/clubelo/check_compatibility.py"
+APPROVED_F="$STATE/clubelo-approved-target"
+NEEDS_OWNER_F="$STATE/clubelo-needs-owner.json"
+GUARD_SCRIPT="$COMPAT/deploy/clubelo/safe_auto_deliver_guard.py"
+GUARD_JSON="$COMPAT/guard.json"
 CHECK_PY="${CHECK_PY:-/root/.venvs/dpf-test/bin/python}"
+if [ -f "$GUARD_SCRIPT" ] && [ -n "$(g diff --no-renames --name-only "$ACC" "$SHA" -- "${CLUBELO_PATHS[@]}")" ]; then
+  "$CHECK_PY" "$GUARD_SCRIPT" --source-only --repo "$REPO" --prod-sha "$ACC" --target-sha "$SHA" --json > "$GUARD_JSON"
+  GUARD_RC=$?
+  if [ "$GUARD_RC" -eq 10 ]; then
+    if [ "$(cat "$APPROVED_F" 2>/dev/null)" = "$SHA" ]; then
+      log "NEEDS_OWNER подтверждён владельцем (${SHA:0:12}) — продолжаю доставку"
+    elif [ "$MODE" = --check ]; then
+      log "пауза NEEDS_OWNER (--check) для ${SHA:0:12}: $(tr '\n' ' ' < "$GUARD_JSON" | head -c 300)"
+      exit 0
+    else
+      cp "$GUARD_JSON" "$NEEDS_OWNER_F.tmp" && mv "$NEEDS_OWNER_F.tmp" "$NEEDS_OWNER_F"
+      log "пауза NEEDS_OWNER для ${SHA:0:12} — ждём подтверждения владельца (выключатель НЕ ставится)"
+      R="$STATE/clubelo-needs-owner-reminded-${SHA:0:12}-$DAY"
+      [ -f "$R" ] || { tg "⏸️ ClubElo: автодоставка ${SHA:0:7} ждёт владельца (NEEDS_OWNER), см. $NEEDS_OWNER_F" && touch "$R"; }
+      exit 0
+    fi
+  elif [ "$GUARD_RC" -ne 0 ]; then
+    stop "ошибка safe_auto_deliver_guard (rc=$GUARD_RC)"
+  elif [ "$MODE" = night ]; then
+    rm -f "$NEEDS_OWNER_F"
+  fi
+fi
+CHECKER="$COMPAT/deploy/clubelo/check_compatibility.py"
 # Внешний timeout покрывает также чтение/копирование и ошибки тестового окружения.
 # 990 с: внутренний бюджет чекера поднят до 900 с — набор ClubElo вырос до ~442 с (21.11).
 if ! timeout 990 "$CHECK_PY" -I "$CHECKER" prepare "$COMPAT" "$TREE" $SHARED_PATHS; then
@@ -263,6 +291,10 @@ while IFS=$'\t' read -r st p1 p2; do
   esac
 done < <(g diff --no-renames --name-status "$ACC" "$SHA" -- "${CLUBELO_PATHS[@]}")
 if [ "${#ST[@]}" = 0 ]; then
+  if [ "$MODE" = night ]; then
+    rm -f "$NEEDS_OWNER_F"
+    [ "$(cat "$APPROVED_F" 2>/dev/null)" = "$SHA" ] && rm -f "$APPROVED_F"
+  fi
   [ "$ACC" = "$SHA" ] && [ "$MODE" = night ] && exit 0   # тик каждый час: без шума в логе и журнале
   log "нечего доставлять: файлы ClubElo ${ACC:0:7} = ${SHA:0:7}"
   [ "$MODE" = night ] && { set_accepted "$SHA" || stop "не записан $ACCEPTED_F"; journal "нечего доставлять, база сдвинута"; }
@@ -338,7 +370,8 @@ if [ "$WRITE_OK" = 1 ] && accept "$CUT" "$SHA"; then
     tg "🆘 ClubElo: доставка ${SHA:0:7} принята, но база $ACCEPTED_F не записана — НУЖНЫ РУКИ; автомат выключен"
     exit 2
   fi
-  rm -f "$INFLIGHT"
+  rm -f "$INFLIGHT" "$NEEDS_OWNER_F"
+  [ "$(cat "$APPROVED_F" 2>/dev/null)" = "$SHA" ] && rm -f "$APPROVED_F"
   journal "доставлено: $(echo $ORDERED)"
   tg "✅ ClubElo: доставлено $FILES_N файлов из ${SHA:0:7}, DAG перечитаны без ошибок"
   exit 0
