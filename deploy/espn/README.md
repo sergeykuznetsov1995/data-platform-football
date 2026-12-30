@@ -376,12 +376,12 @@ FROM iceberg.ops.espn_history_queue_v1 ORDER BY updated_at DESC LIMIT 20;
 
 - **Образ** — digest `data-platform-airflow-scheduler@sha256:5286d9cf…` прямо в compose
   (`pull_policy: never`): код и образ едут одним коммитом, пересборки нет.
-- **Код** — неизменяемый корень релиза `/root/espn-release-<sha>` (`git archive <sha> --
-  deploy/espn scrapers configs/espn`, права без записи). Монтируются **каталоги** ro:
+- **Код** — неизменяемый корень релиза `/opt/espn/releases/release-<sha>` (симлинк `/opt/espn/releases/current`,
+  `git archive <sha> -- deploy/espn scrapers configs/espn`, права без записи). Монтируются **каталоги** ro:
   `deploy/espn/dags` → `/opt/airflow/dags`, `scrapers` → `/opt/airflow/scrapers`, `configs/espn` →
   `/opt/airflow/configs/espn`; `PYTHONPATH=/opt/airflow`. Файловых монтирований нет (rename при
   checkout теряет файловый bind-mount). Тест: замыкание импортов DAG ⊆ смонтированных каталогов.
-- **Env** — `/root/.secrets/espn.env` (0600), только секреты: `AIRFLOW__CORE__FERNET_KEY`,
+- **Env** — `/etc/data-platform/espn.env` (fallback `/root/.secrets/espn.env`, 0600), только секреты: `AIRFLOW__CORE__FERNET_KEY`,
   `AIRFLOW__WEBSERVER__SECRET_KEY`, `ESPN_LIVE_DB_PASSWORD` (hex), `TRINO_PORT`,
   `TRINO_SRC_ESPN_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `ICEBERG_WAREHOUSE`.
   Compose задаёт пользователя Trino `src_espn`. Пароль этой роли предоставляет частный профиль ESPN.
@@ -396,18 +396,22 @@ FROM iceberg.ops.espn_history_queue_v1 ORDER BY updated_at DESC LIMIT 20;
 
 ### Автомат `auto_deliver.py`
 
-Хост-копия `/root/espn-deploy/auto_deliver.py` (= master, иначе «обнови автомат» в Telegram и
-стоп), cron `*/5`, лог — `/root/watchdog/espn_auto_deliver_cron.log`. Каталог проекта compose —
-`/root/espn-deploy` (метка `working_dir` не держит дерево кода). Посеян 26.09.2026 (master e2f5ba59).
+Хост-копия `/usr/local/libexec/espn/auto_deliver.py` (= master, иначе «обнови автомат» в Telegram и
+стоп), рядом — `safe_auto_deliver_guard.py` (общий движок `/usr/local/libexec/shared/safe_auto_deliver_guard.py`),
+cron `*/5`, лог — `/root/watchdog/espn_auto_deliver_cron.log`. Каталог проекта compose —
+`/var/lib/dpf/espn` (метка `working_dir` не держит дерево кода). Посеян 26.09.2026 (master e2f5ba59);
+миграция в `/opt/espn/releases/` + `/var/lib/dpf/espn/` + `/usr/local/libexec/espn/` — Этап 4 Волна 1 (`#2882`).
 Состояние
-`/root/espn-deploy/state/`:
+`/var/lib/dpf/espn/state/`:
 
 | Файл | Смысл |
 | --- | --- |
-| `accepted` | живой SHA — **единственный пин**; корень релиза = `/root/espn-release-<accepted>` |
+| `accepted` | живой SHA — **единственный пин**; корень релиза = `/opt/espn/releases/release-<accepted>` (плюс симлинк `current`) |
 | `accepted-prev` | прежний принятый — цель `--rollback` |
 | `rejected` | SHA, не прошедшие приёмку (по строке); master с тем же содержимым контура не выкатывается повторно |
 | `inflight` | выкат идёт/оборвался; висит — автомат стоит и раз в сутки просит руки |
+| `needs_owner.json` | активный hold `NEEDS_OWNER` (причины из `safe_auto_deliver_guard.py`; постоянный `off` не ставится) |
+| `approved_target` | SHA, явно одобренный владельцем для однократной доставки `NEEDS_OWNER` (удаляется после успеха) |
 | `off` | выключатель: есть файл — автомат ничего не делает |
 | `lock` | flock от параллельного запуска |
 | `notified` | какие остановки уже ушли в Telegram сегодня (повтор — раз в сутки) |
@@ -438,9 +442,9 @@ airflow-webserver` с `ESPN_RELEASE_ROOT=<корень>` в окружении �
 Ручные режимы (из-под root, как cron):
 
 ```bash
-python3 /root/espn-deploy/auto_deliver.py --target <sha|ветка>   # выкат потомка accepted вне фильтра путей (проверка отката)
-python3 /root/espn-deploy/auto_deliver.py --rollback              # вернуть accepted-prev; текущий → rejected
-touch /root/espn-deploy/state/off                                 # выключить; rm — включить
+python3 /usr/local/libexec/espn/auto_deliver.py --target <sha|ветка>   # выкат потомка accepted вне фильтра путей (проверка отката)
+python3 /usr/local/libexec/espn/auto_deliver.py --rollback              # вернуть accepted-prev; текущий → rejected
+touch /var/lib/dpf/espn/state/off                                       # выключить; rm — включить
 ```
 
 Окно и приёмка — те же, что у cron; вне окна ручной режим отказывается (стоп с причиной).
@@ -452,20 +456,20 @@ Fernet и secret key; S3/Trino — копия значений из старог
 `50000:0` для `state`/`logs`; хост-копия автомата из master; затем
 
 ```bash
-python3 /root/espn-deploy/auto_deliver.py --seed <sha мержа>
+python3 /usr/local/libexec/espn/auto_deliver.py --seed <sha мержа>
 ```
 
 — `up -d --wait airflow-metadb` → `airflow-init` → scheduler/webserver → та же приёмка →
-`accepted`. Дальше cron-строка:
+`accepted` + симлинк `/opt/espn/releases/current`. Дальше cron-строка:
 
 ```
-*/5 * * * * /usr/bin/python3 /root/espn-deploy/auto_deliver.py >> /root/watchdog/espn_auto_deliver_cron.log 2>&1
+4-59/5 * * * * /usr/bin/python3 /usr/local/libexec/espn/auto_deliver.py >> /root/watchdog/espn_auto_deliver_cron.log 2>&1
 ```
 
 `dag_espn_current` создаётся на паузе; снятие паузы — отдельным шагом после посева.
 
-**Откат контура целиком:** `touch /root/espn-deploy/state/off`, `docker compose -p espn-live …
-stop airflow-scheduler airflow-webserver` (поимённо). Старый `espn-airflow` так и стоит на паузе.
+**Откат контура целиком:** `touch /var/lib/dpf/espn/state/off`, `docker compose -p espn-live …
+stop airflow-scheduler airflow-webserver` (поимённо).
 
 ## #1510: контролируемый замер темпа (выведен в PR #2794)
 

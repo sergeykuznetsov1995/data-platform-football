@@ -74,20 +74,20 @@ DAG unit-тесты используют Airflow stubs; реальное пер�
 
 ```bash
 git -C /root/data-platform-football fetch -q origin
-git -C /root/data-platform-football show origin/master:deploy/clubelo/auto_deliver.sh > /root/clubelo-auto-deliver.sh
-chmod +x /root/clubelo-auto-deliver.sh
-mkdir -p /root/watchdog/state /root/clubelo-deliveries
+mkdir -p /usr/local/libexec/clubelo /root/watchdog/state /var/lib/dpf/clubelo/deliveries
+git -C /root/data-platform-football show origin/master:deploy/clubelo/auto_deliver.sh > /usr/local/libexec/clubelo/auto_deliver.sh
+chmod +x /usr/local/libexec/clubelo/auto_deliver.sh
 # посев базы: полный SHA коммита, файлам ClubElo которого СЕЙЧАС равен бой (проверить cmp!).
 # Только первичная установка; для ремонта #1880 существующую базу НЕ менять.
 # Под замком автомата, после полной сверки файлов:
 flock /root/watchdog/state/clubelo-auto-deliver.lock sh -c 'printf "%s\n" "$1" > /root/watchdog/state/clubelo-accepted.tmp && mv /root/watchdog/state/clubelo-accepted.tmp /root/watchdog/state/clubelo-accepted' sh <проверенный-полный-sha>
-/root/clubelo-auto-deliver.sh --check
+/usr/local/libexec/clubelo/auto_deliver.sh --check
 ```
 
 Постоянная строка crontab для Europe/Berlin (Debian cron без `CRON_TZ`):
 
 ```
-40 * * * * /root/clubelo-auto-deliver.sh >> /root/watchdog/clubelo_auto_deliver_cron.log 2>&1
+40 * * * * /usr/local/libexec/clubelo/auto_deliver.sh >> /root/watchdog/clubelo_auto_deliver_cron.log 2>&1
 ```
 
 Летом 03:40, зимой 02:40 соответствуют 01:40 UTC. Wildcard в поле часов
@@ -101,7 +101,7 @@ flock /root/watchdog/state/clubelo-auto-deliver.lock sh -c 'printf "%s\n" "$1" >
 - `--check` — все проверки без записи: печатает «к доставке: …» и «проверки пройдены» либо причину
   стопа (exit 1). Окно, занятость, выключатель и `inflight` только отмечаются, в Telegram не шлёт,
   защёлку суток не ставит.
-- `--rollback <YYYYMMDD>` — возврат доставки из `/root/clubelo-deliveries/<дата>/` (`.prev-<дата>`
+- `--rollback <YYYYMMDD>` — возврат доставки из `/var/lib/dpf/clubelo/deliveries/<дата>/` (`.prev-<дата>`
   возвращаются, в т. ч. удалённые файлы; созданные — удаляются) + приёмка против исходного снимка (для старых доставок — прежней базы); при успехе
   `clubelo-accepted` ← прежняя база. Подчиняется тому же окну и проверке занятости.
 
@@ -157,10 +157,11 @@ Offline-проверки: `tests/unit/scrapers/test_clubelo_watch.py`, допо�
 
 ## Файлы автомата
 
-- Лог: `/root/clubelo-deliveries/auto_deliver.log`; журнал исходов: `/root/clubelo-deliveries/journal.log`;
-  копии доставки: `/root/clubelo-deliveries/<дата>/` (`*.prev-<дата>`, `*.absent-<дата>`, `*.new`,
+- Лог: `/var/lib/dpf/clubelo/deliveries/auto_deliver.log`; журнал исходов: `/var/lib/dpf/clubelo/deliveries/journal.log`;
+  копии доставки: `/var/lib/dpf/clubelo/deliveries/<дата>/` (`*.prev-<дата>`, `*.absent-<дата>`, `*.new`,
   `files`, `accepted-before`).
 - Состояние: `/root/watchdog/state/clubelo-accepted`, `clubelo-inflight`, `clubelo-auto-deliver.off`,
+  `clubelo-needs-owner.json`, `clubelo-approved-target`,
   `clubelo-auto-deliver-attempted-<дата>`, `clubelo-inflight-reminded-<дата>`, замок `clubelo-auto-deliver.lock`.
 - Тест: `tests/unit/deploy/test_clubelo_delivery_script.py`.
 

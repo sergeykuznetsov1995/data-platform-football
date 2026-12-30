@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Автомат доставки ClubElo (#1465) в общее боевое дерево планировщика ($TREE).
+# Канонический путь на хосте: /usr/local/libexec/clubelo/auto_deliver.sh; логи и копии:
+# /var/lib/dpf/clubelo/deliveries.
 # С 29.10 (гриль процесса) доставляет в любой час, когда контур свободен; раньше — окно 01:30–02:25 UTC.
 # Копия deploy/understat/auto_deliver.sh: доставляет из origin/master ТОЛЬКО файлы ClubElo
 # (включая тесты ClubElo в tests/), перезаписью на месте (`cat >`, инод сохраняется, ctime
@@ -14,7 +16,7 @@ set -u -o pipefail
 TREE="${TREE:-/root/dpf-whoscored-merge}"
 REPO="${REPO:-/root/data-platform-football}"
 STATE="${STATE:-/root/watchdog/state}"
-OUT="${OUT:-/root/clubelo-deliveries}"
+OUT="${OUT:-/var/lib/dpf/clubelo/deliveries}"
 METADB="${METADB:-postgres}"
 TG_ENV="${TG_ENV:-$HOME/.claude/telegram.env}"
 MODE="${1:-night}"
@@ -268,6 +270,32 @@ if [ "${#ST[@]}" = 0 ]; then
   [ "$MODE" = night ] && { set_accepted "$SHA" || stop "не записан $ACCEPTED_F"; journal "нечего доставлять, база сдвинута"; }
   exit 0
 fi
+GUARD_SCRIPT="$COMPAT/deploy/clubelo/safe_auto_deliver_guard.py"
+GUARD_JSON="$COMPAT/guard.json"
+APPROVED_F="$STATE/clubelo-approved-target"
+NEEDS_OWNER_F="$STATE/clubelo-needs-owner.json"
+if [ -f "$GUARD_SCRIPT" ]; then
+  "$CHECK_PY" "$GUARD_SCRIPT" --source-only --repo "$REPO" --prod-sha "$ACC" --target-sha "$SHA" --json > "$GUARD_JSON"
+  GUARD_RC=$?
+  if [ "$GUARD_RC" -eq 10 ]; then
+    if [ "$(cat "$APPROVED_F" 2>/dev/null)" = "$SHA" ]; then
+      log "NEEDS_OWNER подтверждён владельцем (${SHA:0:12}) — продолжаю доставку"
+    elif [ "$MODE" = --check ]; then
+      log "пауза NEEDS_OWNER (--check) для ${SHA:0:12}: $(tr '\n' ' ' < "$GUARD_JSON" | head -c 300)"
+      exit 0
+    else
+      cp "$GUARD_JSON" "$NEEDS_OWNER_F.tmp" && mv "$NEEDS_OWNER_F.tmp" "$NEEDS_OWNER_F"
+      log "пауза NEEDS_OWNER для ${SHA:0:12} — ждём подтверждения владельца (выключатель НЕ ставится)"
+      R="$STATE/clubelo-needs-owner-reminded-${SHA:0:12}-$DAY"
+      [ -f "$R" ] || { tg "⏸️ ClubElo: автодоставка ${SHA:0:7} ждёт владельца (NEEDS_OWNER), см. $NEEDS_OWNER_F" && touch "$R"; }
+      exit 0
+    fi
+  elif [ "$GUARD_RC" -ne 0 ]; then
+    stop "ошибка safe_auto_deliver_guard (rc=$GUARD_RC)"
+  elif [ "$MODE" = night ]; then
+    rm -f "$NEEDS_OWNER_F"
+  fi
+fi
 LATCH="$STATE/clubelo-auto-deliver-attempted-${SHA:0:12}"   # одна попытка на SHA, не на сутки (гриль 29.10)
 if [ "$MODE" = night ] && [ -f "$LATCH" ]; then log "попытка доставки ${SHA:0:12} уже была — жду нового коммита master"; exit 0; fi
 [ "$MODE" = night ] && touch "$LATCH"
@@ -338,7 +366,8 @@ if [ "$WRITE_OK" = 1 ] && accept "$CUT" "$SHA"; then
     tg "🆘 ClubElo: доставка ${SHA:0:7} принята, но база $ACCEPTED_F не записана — НУЖНЫ РУКИ; автомат выключен"
     exit 2
   fi
-  rm -f "$INFLIGHT"
+  rm -f "$INFLIGHT" "$NEEDS_OWNER_F"
+  [ "$(cat "$APPROVED_F" 2>/dev/null)" = "$SHA" ] && rm -f "$APPROVED_F"
   journal "доставлено: $(echo $ORDERED)"
   tg "✅ ClubElo: доставлено $FILES_N файлов из ${SHA:0:7}, DAG перечитаны без ошибок"
   exit 0

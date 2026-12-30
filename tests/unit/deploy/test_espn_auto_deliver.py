@@ -284,6 +284,8 @@ def test_seed_brings_up_metadb_init_services_and_pins_accepted(env):
     ]
     assert state(paths, "accepted") == base
     assert world.root == paths.root(base)
+    assert paths.current.is_symlink()
+    assert paths.current.resolve() == paths.root(base).resolve()
     assert host.sent == [f"✅ ESPN: контур espn-live посеян, {base[:12]}"]
 
 
@@ -307,7 +309,14 @@ def test_pin_lives_only_in_accepted(env):
     repo, paths, world, host, base = env
     seed(env)
     sha = repo.commit({"configs/espn/denominator.tsv": "slug\nx\n"}, "cfg")
+    # configs/espn/denominator.tsv — NEEDS_OWNER: без approved_target крон держит доставку.
     assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == base
+    assert (paths.state / "needs_owner.json").is_file()
+    (paths.state / "approved_target").write_text(sha + "\n")
+    assert ad.main([], host=host) == 0
+    assert not (paths.state / "needs_owner.json").exists()
+    assert not (paths.state / "approved_target").exists()
     assert world.compose_envs == [str(paths.root(state(paths, "accepted")))]
     assert sorted(p.name for p in paths.state.iterdir() if re.search(r"[0-9a-f]{40}", p.read_text() if p.is_file() else "")) \
         == ["accepted", "accepted-prev"]
@@ -335,9 +344,15 @@ def test_pools_change_runs_init_before_up_and_is_accepted(env):
     seed(env)
     sha = repo.commit({"deploy/espn/pools.json": json.dumps({"espn_live": {"slots": 6, "description": "d"}})}, "pools")
     assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == base
+    assert (paths.state / "needs_owner.json").is_file()
+    (paths.state / "approved_target").write_text(sha + "\n")
+    assert ad.main([], host=host) == 0
     assert [c[0] for c in world.compose_calls] == ["run", "up"]
     assert world.pools["espn_live"] == (6, False)
     assert state(paths, "accepted") == sha
+    assert not (paths.state / "needs_owner.json").exists()
+    assert not (paths.state / "approved_target").exists()
 
 
 # ---------- что выкатывать ----------
@@ -357,26 +372,40 @@ def test_monotonic_master_must_descend_from_accepted(env):
     assert len(host.sent) == 1   # та же остановка — в Telegram раз в сутки
 
 
-@pytest.mark.parametrize("rel, delivered", [
-    ("scrapers/other/x.py", False),               # вне замыкания импортов DAG
-    ("README.md", False),
-    ("scrapers/espn/helper.py", True),            # относительный импорт из wave
-    ("scrapers/base/trino_manager.py", True),     # общий модуль в замыкании
-    ("configs/espn/denominator.tsv", True),
-    ("deploy/espn/README.md", False),
-    ("deploy/espn/systemd/espn-1510-measure.service", False),
-    ("deploy/espn/systemd/nested/measure.conf", False),
-    ("tests/unit/deploy/test_espn_auto_deliver.py", False),
+@pytest.mark.parametrize("rel, delivered, needs_owner", [
+    ("scrapers/other/x.py", False, False),               # вне замыкания импортов DAG
+    ("README.md", False, False),
+    ("scrapers/espn/helper.py", True, False),            # относительный импорт из wave
+    ("scrapers/base/trino_manager.py", True, True),      # общий модуль в замыкании (NEEDS_OWNER)
+    ("configs/espn/denominator.tsv", True, True),        # политика охвата (NEEDS_OWNER)
+    ("deploy/espn/README.md", False, False),
+    ("deploy/espn/systemd/espn-1510-measure.service", False, False),
+    ("deploy/espn/systemd/nested/measure.conf", False, False),
+    ("tests/unit/deploy/test_espn_auto_deliver.py", False, False),
 ])
-def test_path_filter(env, rel, delivered):
+def test_path_filter(env, rel, delivered, needs_owner):
     repo, paths, world, host, base = env
     seed(env)
     sha = repo.commit({rel: "# changed\nX = 2\n"}, "touch")
+    sh("git", "-C", str(repo.clone), "fetch", "-q", "origin")
+    assert ad.contour_differs(host, base, sha) is delivered
     assert ad.main([], host=host) == 0
-    assert (state(paths, "accepted") == sha) is delivered
-    if not delivered:
+    if needs_owner:
         assert state(paths, "accepted") == base
-    assert bool(up_calls(world)) is delivered
+        assert (paths.state / "needs_owner.json").is_file()
+        assert not (paths.state / "off").exists()
+        assert up_calls(world) == []
+        (paths.state / "approved_target").write_text(sha + "\n")
+        assert ad.main([], host=host) == 0
+        assert state(paths, "accepted") == sha
+        assert not (paths.state / "needs_owner.json").exists()
+        assert not (paths.state / "approved_target").exists()
+        assert bool(up_calls(world)) is True
+    else:
+        assert (state(paths, "accepted") == sha) is delivered
+        if not delivered:
+            assert state(paths, "accepted") == base
+        assert bool(up_calls(world)) is delivered
 
 
 def test_runtime_changes_accumulate_after_skipped_commits(env):
@@ -534,6 +563,7 @@ def test_pools_differ_from_code_fail_acceptance(env):
     seed(env)
     world.ignore_init = True
     sha = repo.commit({"deploy/espn/pools.json": json.dumps({"espn_live": {"slots": 6, "description": "d"}})}, "pools")
+    (paths.state / "approved_target").write_text(sha + "\n")
     assert ad.main([], host=host) == 1   # откат на старые пулы (4) проходит
     assert "пулы ≠ pools.json (слоты|include_deferred): espn_live=4|f (надо 6|f)" in host.sent[0]
     assert state(paths, "rejected") == sha
@@ -544,6 +574,7 @@ def test_include_deferred_change_runs_init_and_extra_pool_fails_acceptance(env):
     seed(env)
     sha = repo.commit({"deploy/espn/pools.json": json.dumps(
         {"espn_live": {"slots": 4, "description": "d", "include_deferred": True}})}, "deferred")
+    (paths.state / "approved_target").write_text(sha + "\n")
     assert ad.main([], host=host) == 0
     assert [c[0] for c in world.compose_calls] == ["run", "up"]
     assert world.pools["espn_live"] == (4, True) and state(paths, "accepted") == sha
@@ -763,6 +794,47 @@ def test_acceptance_waits_for_both_dags_and_rollback_only_for_its_own(env):
     assert "dag_espn_history: has_import_errors|перечитан = 'f|f'" in host.sent[0]
     # Откат на корень без истории её разбора не ждёт и принимается.
     assert state(paths, "accepted") == base and sha in (paths.state / "rejected").read_text()
+
+
+def test_current_symlink_updates_on_promote_rollback_and_ignored_by_cleanup(env):
+    repo, paths, world, host, base = env
+    seed(env)
+    assert paths.current.is_symlink() and paths.current.resolve() == paths.root(base).resolve()
+    sha = repo.commit({"scrapers/espn/helper.py": "def go():\n    return 2\n"}, "fix")
+    assert ad.main([], host=host) == 0
+    assert paths.current.resolve() == paths.root(sha).resolve()
+    ad.cleanup_roots(host)
+    assert paths.current.is_symlink() and paths.current.resolve() == paths.root(sha).resolve()
+    assert ad.main(["--rollback"], host=host) == 0
+    assert paths.current.resolve() == paths.root(base).resolve()
+
+
+@pytest.mark.parametrize("rel,body,expected_reason", [
+    ("scrapers/espn/helper.py", 'PARSER_VERSION = "v99"\n', "version_or_schema_bump:"),
+    ("scrapers/espn/helper.py", 'SQL = "DROP TABLE iceberg.bronze.espn_match"\n', "destructive_dml_or_ddl:"),
+    ("deploy/espn/dags/dag_espn_current.py", DAG_OK + 'SCHEDULE = "0 * * * *"\n', "dag_schedule_or_pool_change:"),
+    ("scrapers/espn/helper.py", 'ENV = "HTTPS_PROXY=http://bad"\n', "proxy_leak:"),
+])
+def test_needs_owner_hold_alerts_once_without_off_and_releases_on_approval(env, rel, body, expected_reason):
+    repo, paths, world, host, base = env
+    seed(env)
+    sha = repo.commit({rel: body}, "high-risk")
+    assert ad.main([], host=host) == 0
+    assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == base
+    assert not (paths.state / "off").exists()
+    assert up_calls(world) == []
+    assert len(host.sent) == 1 and "NEEDS_OWNER" in host.sent[0]
+    info = json.loads((paths.state / "needs_owner.json").read_text())
+    assert info["verdict"] == "NEEDS_OWNER"
+    assert info["target_sha"] == sha
+    assert any(r.startswith(expected_reason) for r in info["owner_reasons"])
+
+    (paths.state / "approved_target").write_text(sha + "\n")
+    assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == sha
+    assert not (paths.state / "needs_owner.json").exists()
+    assert not (paths.state / "approved_target").exists()
     assert ad.dag_ids(paths.root(base)) == ["dag_espn_current"]
     assert f"откат на {base[:12]} принят" in host.sent[0]
 
@@ -784,3 +856,44 @@ def test_root_without_the_current_dag_is_never_accepted(env, tmp_path):
     assert ad.main([], host=host) == 1
     assert "dag_espn_current: has_import_errors|перечитан = 'f|f'" in host.sent[0]
     assert state(paths, "accepted") == base and sha in (paths.state / "rejected").read_text()
+
+
+def test_current_symlink_updates_on_promote_rollback_and_ignored_by_cleanup(env):
+    repo, paths, world, host, base = env
+    seed(env)
+    assert paths.current.is_symlink() and paths.current.resolve() == paths.root(base).resolve()
+    sha = repo.commit({"scrapers/espn/helper.py": "def go():\n    return 2\n"}, "fix")
+    assert ad.main([], host=host) == 0
+    assert paths.current.resolve() == paths.root(sha).resolve()
+    ad.cleanup_roots(host)
+    assert paths.current.is_symlink() and paths.current.resolve() == paths.root(sha).resolve()
+    assert ad.main(["--rollback"], host=host) == 0
+    assert paths.current.resolve() == paths.root(base).resolve()
+
+
+@pytest.mark.parametrize("rel,body,expected_reason", [
+    ("scrapers/espn/helper.py", 'PARSER_VERSION = "v99"\n', "version_or_schema_bump:"),
+    ("scrapers/espn/helper.py", 'SQL = "DROP TABLE iceberg.bronze.espn_match"\n', "destructive_dml_or_ddl:"),
+    ("deploy/espn/dags/dag_espn_current.py", DAG_OK + 'SCHEDULE = "0 * * * *"\n', "dag_schedule_or_pool_change:"),
+    ("scrapers/espn/helper.py", 'ENV = "HTTPS_PROXY=http://bad"\n', "proxy_leak:"),
+])
+def test_needs_owner_hold_alerts_once_without_off_and_releases_on_approval(env, rel, body, expected_reason):
+    repo, paths, world, host, base = env
+    seed(env)
+    sha = repo.commit({rel: body}, "high-risk")
+    assert ad.main([], host=host) == 0
+    assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == base
+    assert not (paths.state / "off").exists()
+    assert up_calls(world) == []
+    assert len(host.sent) == 1 and "NEEDS_OWNER" in host.sent[0]
+    info = json.loads((paths.state / "needs_owner.json").read_text())
+    assert info["verdict"] == "NEEDS_OWNER"
+    assert info["target_sha"] == sha
+    assert any(r.startswith(expected_reason) for r in info["owner_reasons"])
+
+    (paths.state / "approved_target").write_text(sha + "\n")
+    assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == sha
+    assert not (paths.state / "needs_owner.json").exists()
+    assert not (paths.state / "approved_target").exists()

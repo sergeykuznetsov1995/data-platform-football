@@ -1030,8 +1030,10 @@ def _espn_extra() -> tuple[list[str], str, str]:
                     hrs = int(parts[1]) / 3600.0
                     meta.append(f"Replay r7 идёт ({hrs:.0f}ч)")
                 break
-    if Path("/root/espn-deploy/state/off").exists():
+    if Path("/var/lib/dpf/espn/state/off").exists() or Path("/root/espn-deploy/state/off").exists():
         meta.append("Автодоставка: hold (r7)")
+    if Path("/var/lib/dpf/espn/state/needs_owner.json").is_file():
+        meta.append("Автодоставка: NEEDS_OWNER")
     return meta, "", ""
 
 
@@ -1137,11 +1139,14 @@ def resolve_source_prod_sha(site_id: str, meta: dict[str, str]) -> str:
     """Resolve currently deployed SHA from local runtime state (0 Trino queries)."""
     try:
         if site_id == "espn":
-            p = Path("/root/espn-deploy/state/accepted")
-            if p.is_file():
-                val = p.read_text(encoding="utf-8", errors="replace").strip()
-                if val:
-                    return val[:8]
+            for p in (
+                Path("/var/lib/dpf/espn/state/accepted"),
+                Path("/root/espn-deploy/state/accepted"),
+            ):
+                if p.is_file():
+                    val = p.read_text(encoding="utf-8", errors="replace").strip()
+                    if val:
+                        return val[:8]
         elif site_id == "fotmob":
             rc, out, _ = run_cmd(["git", "-C", "/root/dpf-fotmob-930-runtime", "--no-optional-locks", "rev-parse", "--short=8", "HEAD"], timeout=5)
             if rc == 0 and out.strip():
@@ -1161,13 +1166,27 @@ def resolve_source_prod_sha(site_id: str, meta: dict[str, str]) -> str:
             if m:
                 return m.group(1)[:8]
         elif site_id == "clubelo":
-            j = Path("/root/clubelo-deliveries/journal.log")
-            if j.is_file():
-                lines = j.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
-                for ln in reversed(lines):
-                    m = re.search(r"\bsha=([0-9a-fA-F]{7,40})", ln)
-                    if m:
-                        return m.group(1)[:8]
+            acc = Path("/root/watchdog/state/clubelo-accepted")
+            if acc.is_file():
+                val = acc.read_text(encoding="utf-8", errors="replace").strip()
+                if val:
+                    return val[:8]
+            for j in (
+                Path("/var/lib/dpf/clubelo/deliveries/journal.log"),
+                Path("/root/clubelo-deliveries/journal.log"),
+            ):
+                if j.is_file():
+                    lines = j.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+                    for ln in reversed(lines):
+                        m = re.search(r"\bsha=([0-9a-fA-F]{7,40})", ln)
+                        if m:
+                            return m.group(1)[:8]
+        elif site_id == "understat":
+            acc = Path("/root/watchdog/state/understat-accepted")
+            if acc.is_file():
+                val = acc.read_text(encoding="utf-8", errors="replace").strip()
+                if val:
+                    return val[:8]
     except OSError:
         pass
     return (meta.get("prod_sha") or "")[:8]
@@ -1415,6 +1434,26 @@ def collect_proxy_spend(
     }
 
 
+_RUNTIME_NEEDS_OWNER_FILES: dict[str, Path] = {
+    "espn": Path("/var/lib/dpf/espn/state/needs_owner.json"),
+    "clubelo": Path("/root/watchdog/state/clubelo-needs-owner.json"),
+    "understat": Path("/root/watchdog/state/understat-needs-owner.json"),
+}
+
+
+def _read_runtime_needs_owner(site_id: str) -> list[str]:
+    path = _RUNTIME_NEEDS_OWNER_FILES.get(site_id)
+    if path is None or not path.is_file():
+        return []
+    data = _read_json_safe(path)
+    if not data or data.get("verdict") != "NEEDS_OWNER":
+        return []
+    reasons = data.get("owner_reasons")
+    if isinstance(reasons, list):
+        return [str(r) for r in reasons if str(r).strip()]
+    return []
+
+
 def collect_control_plane(now: datetime, server_card: dict[str, Any]) -> dict[str, Any]:
     """Collect local delivery gap, owner decision queue, and repo/host hygiene."""
     del now, server_card  # reserved for future time/load correlation without changing signature
@@ -1430,8 +1469,11 @@ def collect_control_plane(now: datetime, server_card: dict[str, Any]) -> dict[st
         prod_sha = resolve_source_prod_sha(site_id, meta)
         pending = count_master_gap(site_id, prod_sha)
         mode = (meta.get("delivery_mode") or "manual").lower()
-        needs_owner = (meta.get("needs_owner") or "").lower() == "true"
+        runtime_reasons = _read_runtime_needs_owner(site_id)
+        needs_owner = (meta.get("needs_owner") or "").lower() == "true" or bool(runtime_reasons)
         owner_action = (meta.get("owner_action") or "").strip()
+        if not owner_action and runtime_reasons:
+            owner_action = "NEEDS_OWNER: " + "; ".join(runtime_reasons[:3])
 
         delivery_rows.append(
             {

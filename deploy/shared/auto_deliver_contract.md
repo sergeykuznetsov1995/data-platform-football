@@ -21,13 +21,26 @@
 
 Автодоставка **не запускается**, источник помечается `needs_owner=true` с конкретной причиной (`owner_reasons`) в сводке `/status/` и утреннем Telegram-дайджесте (`09:00 МСК`).
 
-## Пилотная реализация: SofaScore
+## Классификаторы (8 из 8 источников)
 
-- Классификатор: [safe_auto_deliver_guard.py](../sofascore/safe_auto_deliver_guard.py)
+Общий движок для новых обёрток: [safe_auto_deliver_guard.py](safe_auto_deliver_guard.py).
+
+| Источник | Классификатор | Примечание |
+| --- | --- | --- |
+| `sofascore` | [safe_auto_deliver_guard.py](../sofascore/safe_auto_deliver_guard.py) | Пилотная реализация |
+| `whoscored` | [safe_auto_deliver_guard.py](../whoscored/safe_auto_deliver_guard.py) | Подключён в `deploy/whoscored/auto_deliver.sh` |
+| `sofifa` | [safe_auto_deliver_guard.py](../sofifa/safe_auto_deliver_guard.py) | Без прокси/Trino |
+| `espn` | [safe_auto_deliver_guard.py](../espn/safe_auto_deliver_guard.py) | Подключён в `deploy/espn/auto_deliver.py`; запрещает `*_PROXY` и `FLARESOLVERR*` |
+| `clubelo` | [safe_auto_deliver_guard.py](../clubelo/safe_auto_deliver_guard.py) | Подключён в `deploy/clubelo/auto_deliver.sh` (`--source-only`, т.к. общие модули проверяет `check_compatibility.py`) |
+| `understat` | [safe_auto_deliver_guard.py](../understat/safe_auto_deliver_guard.py) | Подключён в `deploy/understat/auto_deliver.sh` (`--source-only`, т.к. общие модули сверяет сам скрипт) |
+| `fotmob` | [safe_auto_deliver_guard.py](../fotmob/safe_auto_deliver_guard.py) | Standalone CLI (подключение в `auto_deliver.sh` — после закрытия открытой правки FotMob) |
+| `transfermarkt` | [safe_auto_deliver_guard.py](../transfermarkt/safe_auto_deliver_guard.py) | Standalone CLI (подключение в доставку — после закрытия открытой правки Transfermarkt) |
+
 - Коды возврата CLI:
   - `0` — `AUTO_SAFE` или `NO_SOURCE_CHANGES`
-  - `10` — `NEEDS_OWNER` (штатный hold до слова владельца)
+  - `10` — `NEEDS_OWNER` (штатный hold до слова владельца; постоянный выключатель `off` **не** ставится)
   - `2` — ошибка аргументов или `git`
+- Дополнительный флаг `--source-only` отключает срабатывание на общие модули для доставщиков, которые не копируют shared-код и проверяют его отдельно.
 - Пример запуска:
   ```bash
   python3 deploy/sofascore/safe_auto_deliver_guard.py \

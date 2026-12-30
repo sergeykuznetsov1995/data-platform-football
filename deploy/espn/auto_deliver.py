@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Автодоставка нового контура ESPN (#1507): master → проект espn-live.
 
-Хост-копия /root/espn-deploy/auto_deliver.py, cron */5. Шаг:
+Хост-копия /usr/local/libexec/espn/auto_deliver.py, cron */5. Шаг:
   самопроверка (хост-копия = master) → fetch → цель: master, потомок принятого SHA, не
-  отклонённый, diff задевает пути контура → окно (нет running/queued dag_espn_current и
-  dag_espn_history, в cron нет живого замера #1510, до волны
-  01:20/07:20/13:20/19:20 UTC ≥ 30 мин) → git archive → /root/espn-release-<sha> (ro) → [airflow-init при
-  смене pools.json] → up -d --no-deps --force-recreate scheduler/webserver → приёмка по metadb,
-  байтам в контейнере, пулам и env → успех: пин; провал: тот же up на принятом, SHA → rejected.
+  отклонённый, diff задевает пути контура → Safe Auto-Deliver guard (NEEDS_OWNER держится в
+  state/needs_owner.json без включения off, пока нет state/approved_target) → окно (нет
+  running/queued dag_espn_current и dag_espn_history, до волны 01:20/07:20/13:20/19:20 UTC ≥ 30 мин) →
+  git archive → /opt/espn/releases/release-<sha> (ro) → [airflow-init при смене pools.json] →
+  up -d --no-deps --force-recreate scheduler/webserver → приёмка по metadb, байтам в контейнере,
+  пулам и env → успех: пин + симлинк current; провал: тот же up на принятом, SHA → rejected.
 
 Единственный пин — state/accepted (живой SHA); корень релиза выводится из него, в env-файле
 его нет. Режимы: без аргументов (cron) | --target <sha> | --rollback | --seed <sha>.
@@ -19,6 +20,7 @@ import argparse
 import ast
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -62,16 +64,48 @@ WINDOW = timedelta(minutes=30)   # запас до волны ≥ 2× потол
 ACCEPT_TIMEOUT_S = 420
 ACCEPT_POLL_S = 20
 KEEP_ROOTS = 3
-RELEASE_PREFIX = "espn-release-"
+RELEASE_PREFIX = "release-"
+LEGACY_RELEASE_PREFIX = "espn-release-"
+CURRENT_LINK = "current"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_GUARD_MOD = None
+
+
+def _default_env_file() -> Path:
+    preferred = Path("/etc/data-platform/espn.env")
+    return preferred if preferred.is_file() else Path("/root/.secrets/espn.env")
+
+
+def _load_guard_module():
+    global _GUARD_MOD
+    if _GUARD_MOD is not None:
+        return _GUARD_MOD
+    guard_path = Path(__file__).resolve().with_name("safe_auto_deliver_guard.py")
+    spec = importlib.util.spec_from_file_location("espn_safe_auto_deliver_guard", guard_path)
+    if spec is None or spec.loader is None:
+        raise Stop(f"не загружен классификатор {guard_path}", "guard")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("espn_safe_auto_deliver_guard", mod)
+    spec.loader.exec_module(mod)
+    _GUARD_MOD = mod
+    return mod
+
+
+def _classify_espn_diff(changed_paths: list[str], diff_text: str, *, prod_sha: str, target_sha: str):
+    return _load_guard_module().classify_diff(
+        changed_paths,
+        diff_text,
+        prod_sha=prod_sha,
+        target_sha=target_sha,
+    )
 
 
 @dataclass
 class Paths:
     repo: Path = Path("/root/data-platform-football")
-    deploy_dir: Path = Path("/root/espn-deploy")
-    release_parent: Path = Path("/root")
-    env_file: Path = Path("/root/.secrets/espn.env")
+    deploy_dir: Path = Path("/var/lib/dpf/espn")
+    release_parent: Path = Path("/opt/espn/releases")
+    env_file: Path = field(default_factory=_default_env_file)
     tg_env: Path = Path("/root/.claude/telegram.env")
     self_file: Path = field(default_factory=lambda: Path(__file__).resolve())
 
@@ -81,6 +115,10 @@ class Paths:
 
     def root(self, sha: str) -> Path:
         return self.release_parent / f"{RELEASE_PREFIX}{sha}"
+
+    @property
+    def current(self) -> Path:
+        return self.release_parent / CURRENT_LINK
 
 
 class Stop(Exception):
@@ -348,13 +386,27 @@ def make_writable(root: Path) -> None:
             path.chmod(path.stat().st_mode | 0o200)
 
 
+def update_current_symlink(paths: Paths, root: Path) -> None:
+    """Атомарно переключить симлинк release_parent/current на каталог релиза."""
+    paths.release_parent.mkdir(parents=True, exist_ok=True)
+    current = paths.current
+    tmp = paths.release_parent / f".{CURRENT_LINK}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+    target = root.name if root.parent == paths.release_parent else str(root)
+    try:
+        os.symlink(target, tmp)
+        os.replace(tmp, current)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def cleanup_roots(h: Host) -> None:
     """Храним KEEP_ROOTS последних корней и корни accepted/accepted-prev; старший удаляем,
     только если на него не ссылается метка ни одного контейнера (в т.ч. остановленного)."""
     state = h.paths.state
     keep = {read_sha(state / "accepted"), read_sha(state / "accepted-prev")}
     roots = sorted((p for p in h.paths.release_parent.glob(f"{RELEASE_PREFIX}*")
-                    if p.is_dir() and SHA_RE.match(p.name[len(RELEASE_PREFIX):])),
+                    if p.is_dir() and not p.is_symlink() and SHA_RE.match(p.name[len(RELEASE_PREFIX):])),
                    key=lambda p: p.stat().st_mtime, reverse=True)
     for root in roots[KEEP_ROOTS:]:
         if root.name[len(RELEASE_PREFIX):] in keep:
@@ -547,6 +599,7 @@ def seed(h: Host, sha: str) -> int:
     if reason:
         raise Stop(f"посев {sha[:12]} не принят: {reason}")
     write_atomic(state / "accepted", sha + "\n")
+    update_current_symlink(h.paths, root)
     h.log(f"посев: принято {sha[:12]}")
     h.telegram(f"✅ ESPN: контур {PROJECT} посеян, {sha[:12]}")
     return 0
@@ -577,6 +630,38 @@ def pick_cron_target(h: Host, master: str, accepted: str) -> str | None:
     if not contour_differs(h, accepted, master):
         h.log(f"master {master[:12]}: пути контура не менялись с {accepted[:12]}")
         return None
+    names_out = git(h, "diff", "--no-renames", "--name-only", f"{accepted}..{master}")
+    diff_out = git(h, "diff", "--no-renames", "--unified=0", f"{accepted}..{master}")
+    decision = _classify_espn_diff(
+        [ln for ln in names_out.splitlines() if ln.strip()],
+        diff_out,
+        prod_sha=accepted,
+        target_sha=master,
+    )
+    needs_owner_file = h.paths.state / "needs_owner.json"
+    if decision.verdict == "NEEDS_OWNER":
+        if read_sha(h.paths.state / "approved_target") == master:
+            h.log(f"master {master[:12]}: NEEDS_OWNER подтверждён state/approved_target — продолжаем выкат")
+            return master
+        payload = {
+            "verdict": decision.verdict,
+            "source": decision.source,
+            "prod_sha": decision.prod_sha,
+            "target_sha": decision.target_sha,
+            "source_paths": decision.source_paths,
+            "owner_reasons": decision.owner_reasons,
+            "updated_at_utc": f"{h.now():%Y-%m-%dT%H:%M:%SZ}",
+        }
+        write_atomic(needs_owner_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        reasons_txt = "; ".join(decision.owner_reasons[:4])
+        h.log(f"master {master[:12]}: пауза NEEDS_OWNER ({reasons_txt}) — ждём решения владельца")
+        notify_once(
+            h,
+            f"needs_owner:{master[:12]}",
+            f"⏸️ ESPN автодоставка ждёт владельца (NEEDS_OWNER, {master[:12]}): {reasons_txt}",
+        )
+        return None
+    needs_owner_file.unlink(missing_ok=True)
     return master
 
 
@@ -635,6 +720,10 @@ def run(h: Host, args) -> int:
         else:
             write_atomic(state / "accepted-prev", accepted + "\n")
             write_atomic(state / "accepted", target + "\n")
+        update_current_symlink(h.paths, h.paths.root(target))
+        (state / "needs_owner.json").unlink(missing_ok=True)
+        if read_sha(state / "approved_target") == target:
+            (state / "approved_target").unlink(missing_ok=True)
 
     return switch(h, target, accepted, label=label, on_success=promote)
 
