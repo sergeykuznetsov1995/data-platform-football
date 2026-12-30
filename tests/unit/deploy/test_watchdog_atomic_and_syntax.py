@@ -38,15 +38,15 @@ def test_empty_runs_watch_atomic_write_text(tmp_path: Path) -> None:
     assert not list(target.parent.glob(".tmp-*"))
 
 
-def test_all_watchdog_python_files_compile() -> None:
+def test_all_watchdog_python_files_compile(tmp_path: Path) -> None:
     py_files = sorted(WATCHDOG_DIR.glob("*.py"))
     assert len(py_files) == 11
     for path in py_files:
-        py_compile.compile(str(path), doraise=True)
+        py_compile.compile(str(path), cfile=str(tmp_path / f"{path.stem}.pyc"), doraise=True)
 
 
 def test_all_watchdog_shell_scripts_pass_bash_n() -> None:
     sh_files = sorted(WATCHDOG_DIR.glob("*.sh"))
-    assert len(sh_files) == 7
+    assert len(sh_files) == 9
     for path in sh_files:
         subprocess.run(["bash", "-n", str(path)], check=True)

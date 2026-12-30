@@ -1,0 +1,215 @@
+# Единый боевой override для базового стека `data-platform` (Этап 2 ревью инфраструктуры, 30.12.2026).
+# Заменяет разрозненную цепочку из 9 файлов в /root/whoscored-954-runtime/, /root/stack-recovery/,
+# /root/dpf-whoscored-engine29/ и /root/data-platform-football/.local/tasks/1896/.../trino-484.yaml.
+#
+# Использование (строго точечное --no-deps обновление с разрешения владельца):
+#   docker compose -p data-platform --project-directory /root/dpf-whoscored-merge \
+#     -f /root/dpf-whoscored-merge/compose.yaml \
+#     -f /root/data-platform-football/deploy/data_platform/prod.override.yaml \
+#     up -d --no-deps <service>
+#
+# НЕ добавлять сюда compose.seaweedfs-supervised.yaml (оно заменяет `weed mini` на 4-плоскостную
+# схему и удаляет `seaweedfs-s3`) и admission-.../digest-only.yaml (устаревший пин scheduler'а
+# 17.07.2026, который попал в `docker compose ls` только из контейнера `flaresolverr`).
+
+services:
+  postgres:
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+    memswap_limit: 9G
+    cpu_shares: 2048
+
+  seaweedfs:
+    environment:
+      GOMEMLIMIT: "4608MiB"
+    volumes: !override
+      - seaweedfs_data:/data
+      - ./scripts/seaweedfs_legacy_entrypoint.sh:/usr/local/bin/seaweedfs-legacy-entrypoint:ro
+      - ${SEAWEEDFS_S3_CONFIG_FILE:-/root/data-platform-football/configs/seaweedfs/s3.config.json}:/etc/seaweedfs/s3.config.json:ro
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+    memswap_limit: 10G
+    cpu_shares: 2048
+
+  seaweedfs-s3:
+    volumes: !override
+      - ${SEAWEEDFS_S3_CONFIG_FILE:-/root/data-platform-football/configs/seaweedfs/s3.config.json}:/etc/seaweedfs/s3.config.json:ro
+      - ./scripts/seaweedfs_legacy_entrypoint.sh:/usr/local/bin/seaweedfs-legacy-entrypoint:ro
+    deploy:
+      resources:
+        limits:
+          memory: 3G
+    memswap_limit: 6G
+    cpu_shares: 2048
+
+  seaweedfs-s3-proxy:
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    memswap_limit: 1G
+    cpu_shares: 2048
+
+  lakekeeper:
+    deploy:
+      resources:
+        limits:
+          memory: 3G
+    memswap_limit: 6G
+    cpu_shares: 2048
+
+  trino:
+    image: trinodb/trino:484@sha256:2704eb53935af5e582d63d6033e9bf99d20c325e9b0e30b1016ef59a4773979f
+    deploy:
+      resources:
+        limits:
+          memory: 20G
+    memswap_limit: 20G
+    cpu_shares: 1024
+
+  caddy:
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    memswap_limit: 512M
+    cpu_shares: 2048
+
+  keycloak:
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    memswap_limit: 2G
+    cpu_shares: 1024
+
+  jupyterhub:
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    memswap_limit: 1G
+    cpu_shares: 1024
+
+  flaresolverr:
+    build: !reset null
+    image: 127.0.0.1:5000/ws954/flaresolverr-whoscored@sha256:95343000456a5b2cc962cb2de376bfecf5803fb6d7390637f199ccbe8a5cf70c
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+    memswap_limit: 8G
+    cpu_shares: 2048
+
+  proxy_filter:
+    build: !reset null
+    image: 127.0.0.1:5000/ws954/airflow-scheduler@sha256:119a3f47593e8655877da8a235374c33f0ae4e03f0b391873ce11d8846a101e3
+    entrypoint:
+      - /usr/bin/dumb-init
+      - --
+      - /entrypoint
+    environment:
+      CONNECTION_CHECK_MAX_COUNT: "0"
+      PROXY_FILTER_MAX_ACTIVE_LEASES: "128"
+      SOFASCORE_PROXY_BUDGET_ARTIFACT_ID: "${SOFASCORE_PROXY_BUDGET_ARTIFACT_ID}"
+    volumes:
+      - ${DPF_SOFASCORE_BUDGET_CANARY_JSON:-/root/sofascore-runtime/artifacts/bf2ea6c81e17ace5e13e95427f25c27a1e67c38217dfbf3ed02c92dc14e8f3fe/proxy_budget_canary.json}:/opt/airflow/configs/sofascore/proxy_budget_canary.json:ro
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    memswap_limit: 512M
+    cpu_shares: 2048
+
+  fbref_proxy_filter:
+    build: !reset null
+    image: 127.0.0.1:5000/ws954/airflow-scheduler@sha256:119a3f47593e8655877da8a235374c33f0ae4e03f0b391873ce11d8846a101e3
+    command:
+      - python
+      - /opt/airflow/scripts/fbref_proxy/filter_proxy.py
+      - --source-mode
+      - fbref-only
+      - --listen
+      - 0.0.0.0:8899
+      - --lease-listen
+      - 0.0.0.0:8900
+      - --lease-proxy-url
+      - http://fbref_proxy_filter:8900
+      - --proxy-file
+      - /opt/airflow/proxys.txt
+      - --allow-proxy-file-fallback
+      - --blocklist
+      - /opt/airflow/configs/proxy_filter/blocklist.txt
+      - --out
+      - /opt/airflow/logs/fbref/proxy_filter/bytes.json
+      - --daily-budget-mb
+      - ${FBREF_PROXY_DAILY_BUDGET_MB:-3000}
+      - --max-lease-mb
+      - ${FBREF_PROXY_MAX_LEASE_MB:-2048}
+      - --max-lease-ttl-seconds
+      - ${FBREF_PROXY_MAX_LEASE_TTL_SECONDS:-7200}
+      - --dagrun-budget-bytes
+      - ${FBREF_PROXY_DAGRUN_BUDGET_BYTES:-2147483648}
+      - --url-budget-bytes
+      - ${FBREF_PROXY_URL_BUDGET_BYTES:-2147483648}
+      - --max-active-leases
+      - "1"
+      - --ledger
+      - /opt/airflow/logs/fbref/proxy_filter/paid_requests.jsonl
+      - --sofascore-allocation-ledger
+      - /opt/airflow/logs/fbref/proxy_filter/unused_sofascore_allocations.json
+      - --sofascore-allocation-wal
+      - /opt/airflow/logs/fbref/proxy_filter/unused_sofascore_claims.jsonl
+      - --sofascore-parent-envelope
+      - /opt/airflow/logs/fbref/proxy_filter/unused_sofascore_envelopes.json
+    environment:
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./configs/medallion:/opt/airflow/configs/medallion:ro
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    memswap_limit: 512M
+    cpu_shares: 2048
+
+  airflow-webserver:
+    build: !reset null
+    image: 127.0.0.1:5000/ws954/airflow-base@sha256:cc132eddb6d8bb89c5b3a28006f5dfaa35b6ac4e23dece726403733bb384324b
+    environment:
+      AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.session,airflow.api.auth.backend.basic_auth"
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    memswap_limit: 2G
+    cpu_shares: 1024
+
+  airflow-scheduler:
+    build: !reset null
+    image: 127.0.0.1:5000/ws954/airflow-scheduler@sha256:119a3f47593e8655877da8a235374c33f0ae4e03f0b391873ce11d8846a101e3
+    entrypoint:
+      - /usr/bin/dumb-init
+      - --
+      - /entrypoint
+    environment:
+      CONNECTION_CHECK_MAX_COUNT: "0"
+      FBREF_HISTORY_CONTROLLER_ENABLED: "1"
+      ICEBERG_WAREHOUSE: football
+      FBREF_RAW_STORE_URI: s3://football/raw/fbref
+      PYTHONPATH: /opt/airflow
+      FBREF_PERSISTENT_HTTP_SESSION: "1"
+      FBREF_BATCH_PERSIST: "1"
+    volumes:
+      - ${WHOSCORED_GEOIP_DB_PATH:-/root/whoscored-954-runtime/deploy-949/GeoLite2-City.mmdb}:/opt/legacy-scraper-venv/lib/python3.11/site-packages/camoufox/GeoLite2-City.mmdb:ro
+    deploy:
+      resources:
+        limits:
+          memory: 16G
+    memswap_limit: 16G
+    cpu_shares: 2048
