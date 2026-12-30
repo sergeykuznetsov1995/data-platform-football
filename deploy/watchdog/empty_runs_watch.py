@@ -42,8 +42,16 @@ TG_SEND = "/root/.claude/hooks/tg-send.sh"
 TRINO = "/root/.claude/bin/trino-ro.sh"
 STATE_PATH = Path("/root/watchdog/state/empty_runs_state.json")
 
-WS_DIR = Path("/root/whoscored_history_backfill")
-FBREF_STATUS = Path("/root/fbref_history_backfill/status.md")
+WS_DIR = (
+    Path("/var/lib/dpf/whoscored/history-backfill-legacy")
+    if Path("/var/lib/dpf/whoscored/history-backfill-legacy").is_dir()
+    else Path("/root/whoscored_history_backfill")
+)
+FBREF_STATUS = (
+    Path("/var/lib/dpf/fbref/history-backfill/status.md")
+    if Path("/var/lib/dpf/fbref/history-backfill/status.md").is_file()
+    else Path("/root/fbref_history_backfill/status.md")
+)
 
 # (метка, контейнер метабазы, ingest-даг, пульс-таблица bronze[, колонка времени])
 # #1389: TM пишет native v2 — пульс = манифест закрытого скоупа (iceberg.ops), не legacy.
