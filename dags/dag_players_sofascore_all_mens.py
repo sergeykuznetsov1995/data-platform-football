@@ -204,12 +204,11 @@ def _plan_players_batch(**context: Any) -> list[dict[str, str]]:
         if dag_run is not None and getattr(dag_run, "start_date", None)
         else None
     )
-    # Honor an explicit SOFASCORE_PLAYERS_BATCH_SIZE override as a hard queue cap.
-    slot_queue_size = (
-        PLAYERS_BATCH_SIZE
-        if os.environ.get("SOFASCORE_PLAYERS_BATCH_SIZE", "").strip()
-        else PLAYERS_SLOT_QUEUE_SIZE
-    )
+    # Keep the continuous slot queue decoupled from the legacy
+    # SOFASCORE_PLAYERS_BATCH_SIZE knob (airflow.compose.yaml always exports
+    # SOFASCORE_PLAYERS_BATCH_SIZE:-9); operators cap the queue via
+    # SOFASCORE_PLAYERS_SLOT_QUEUE_SIZE.
+    slot_queue_size = PLAYERS_SLOT_QUEUE_SIZE
     # No ``exclude_tournament_ids``: the denominator decides which tournaments
     # belong to the daily ingest and which queue tier the rest sit in.
     return state.plan_players_batch(

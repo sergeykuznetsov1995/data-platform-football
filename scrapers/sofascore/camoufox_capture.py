@@ -612,7 +612,6 @@ class SofascoreBrowserHost:
         self._pw_cm = None
         self._playwright = None
         self._entered = False
-        self._previous_stack: list[SofascoreBrowserHost] = []
 
     @classmethod
     def current(cls) -> Optional["SofascoreBrowserHost"]:
@@ -621,7 +620,15 @@ class SofascoreBrowserHost:
 
     def _ensure_display(self) -> Optional[str]:
         if self.display is not None:
-            return self.display
+            proc = getattr(self._virtual_display, "_proc", None)
+            if proc is None or proc.poll() is None:
+                return self.display
+            try:
+                self._virtual_display.close()
+            except Exception:  # noqa: BLE001 — dead Xvfb restart cleanup
+                pass
+            self._virtual_display = None
+            self.display = None
         if sys.platform.startswith("linux"):
             xvfb_path = shutil.which("Xvfb")
             if xvfb_path:
@@ -636,7 +643,11 @@ class SofascoreBrowserHost:
         from playwright.sync_api import sync_playwright
 
         self._pw_cm = sync_playwright()
-        self._playwright = self._pw_cm.__enter__()
+        try:
+            self._playwright = self._pw_cm.__enter__()
+        except BaseException:
+            self._reset_playwright()
+            raise
         return self._playwright
 
     def _reset_playwright(self) -> None:
@@ -824,13 +835,14 @@ class SofascoreCamoufoxCapture:
             # teardown the NEXT session in the same process dies with "Sync API
             # inside the asyncio loop" (#879, live-hit on ESP-2016/GER-2022).
             # Camoufox.__exit__ tolerates a browser that never opened.
-            if self._uses_shared_host and self._browser is not None:
-                try:
-                    self._browser.close()
-                except Exception:  # noqa: BLE001 — teardown is best-effort
-                    logger.warning("Shared-host browser teardown after failed start failed",
-                                   exc_info=True)
-                self._browser = None
+            if self._uses_shared_host:
+                if self._browser is not None:
+                    try:
+                        self._browser.close()
+                    except Exception:  # noqa: BLE001 — teardown is best-effort
+                        logger.warning("Shared-host browser teardown after failed start failed",
+                                       exc_info=True)
+                    self._browser = None
                 _clear_public_ip_cache()
             elif self._cm is not None:
                 try:

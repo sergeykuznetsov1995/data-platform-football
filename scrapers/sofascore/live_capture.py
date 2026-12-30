@@ -1382,6 +1382,7 @@ def capture_live_specs(
         raise ValueError("SofaScore live capture plan has duplicate manifest keys")
     captured_by_key: dict[Any, Any] = {}
     network_specs: list[Any] = []
+    prewarmed: dict[Any, tuple[str, Any]] = {}
     prewarm_specs = [
         spec
         for spec in ordered_specs
@@ -1394,33 +1395,41 @@ def capture_live_specs(
         from concurrent.futures import ThreadPoolExecutor
         from scrapers.sofascore.raw_store import RawPayloadNotFound
 
-        def _prewarm(spec: Any) -> None:
+        def _prewarm(spec: Any) -> tuple[str, Any]:
             try:
-                engine.raw_store.load_bytes(spec.raw_target)
+                _, raw = engine.raw_store.load_bytes(spec.raw_target)
             except RawPayloadNotFound:
-                return
-            except Exception:
+                return ("miss", None)
+            except Exception as exc:
                 # Re-raised deterministically during the sequential loop below.
-                return
+                return ("err", exc)
+            return ("ok", raw)
 
         with ThreadPoolExecutor(max_workers=min(8, len(prewarm_specs))) as pool:
-            list(pool.map(_prewarm, prewarm_specs))
+            for spec, outcome in zip(prewarm_specs, pool.map(_prewarm, prewarm_specs)):
+                prewarmed[spec.key] = outcome
     for spec in ordered_specs:
         existing = engine.manifest_store.get(spec.key)
         replayable = bool(existing and existing.is_terminal) or not spec.supported
         if not replayable:
-            try:
-                _, raw = engine.raw_store.load_bytes(spec.raw_target)
-            except Exception as exc:
-                # Only the store's explicit miss is a network requirement;
-                # corrupt/unreadable retained raw must fail rather than be paid
-                # for again and silently overwrite evidence.
-                from scrapers.sofascore.raw_store import RawPayloadNotFound
+            if spec.key in prewarmed:
+                state_tag, value = prewarmed[spec.key]
+                if state_tag == "err":
+                    raise value
+                raw = value if state_tag == "ok" else None
+            else:
+                try:
+                    _, raw = engine.raw_store.load_bytes(spec.raw_target)
+                except Exception as exc:
+                    # Only the store's explicit miss is a network requirement;
+                    # corrupt/unreadable retained raw must fail rather than be paid
+                    # for again and silently overwrite evidence.
+                    from scrapers.sofascore.raw_store import RawPayloadNotFound
 
-                if isinstance(exc, RawPayloadNotFound):
-                    raw = None
-                else:
-                    raise
+                    if isinstance(exc, RawPayloadNotFound):
+                        raw = None
+                    else:
+                        raise
             replayable = bool(raw and spec.raw_replays_offline(raw.http_status))
         if replayable:
             result = engine.capture(spec)

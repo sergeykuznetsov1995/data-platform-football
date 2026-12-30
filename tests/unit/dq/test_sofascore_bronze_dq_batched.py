@@ -290,7 +290,7 @@ def test_batched_equivalence_all_defect_classes():
         null_orphan["match_id"] = None
         model.add(f"iceberg_bronze_{child_tbl}", [orphan, null_orphan])
 
-    # 5. Global ops.sofascore_capture_manifest duplicates (both in-scope and out-of-scope)
+    # 5. Scoped ops.sofascore_capture_manifest duplicates (in-scope counted, out-of-scope ignored)
     #    plus schema_error quarantined (with bare NaN) vs unquarantined!
     in_scope_dup = {
         "source_tournament_id": str(shared.TOURNAMENT),

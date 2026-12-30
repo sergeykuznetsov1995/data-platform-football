@@ -230,8 +230,9 @@ def test_run_slot_stops_when_door_closed_or_near_deadline(tmp_path):
     assert rc == 0
     assert executed == ["c-1:10:100"]
 
-    # Near deadline: refuses to claim another scope.
-    near = now + timedelta(minutes=36)
+    # Near deadline (54 min left < 55 min headroom = 20m reserve + 35m min run):
+    # refuses to claim another scope.
+    near = now + timedelta(minutes=6)
     rc2 = players_worker.run_slot(
         checkpoint=cp,
         campaign_id="c-1",

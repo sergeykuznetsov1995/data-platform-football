@@ -321,7 +321,7 @@ def test_players_lane_knobs_come_from_env(monkeypatch):
     assert module.RESULT_DIR == "/tmp/lane/results"
     kwargs = _planner_kwargs(module, monkeypatch)
     assert kwargs["batch_size"] == 2
-    assert kwargs["slot_queue_size"] == 2
+    assert kwargs["slot_queue_size"] == module.PLAYERS_SLOT_QUEUE_SIZE == 90
     assert kwargs["players_slots"] == 2
     assert kwargs["max_scope_attempts"] == 5
     assert kwargs["result_dir"] == "/tmp/lane/results"

@@ -2977,3 +2977,41 @@ def test_abort_prepared_request_closes_boundary_when_local_budget_reserve_fails(
     assert factory.transport._prepared_boundary is None
     assert client.owner is None
     assert client.close_calls == 1
+
+
+def test_capture_live_specs_prewarm_calls_load_bytes_once_per_missing_spec(tmp_path):
+    from collections import Counter
+
+    runtime, _raw = _runtime(tmp_path)
+    calls = Counter()
+    original_load = runtime.engine.raw_store.load_bytes
+
+    def counting_load(target):
+        calls[target.endpoint] += 1
+        return original_load(target)
+
+    runtime.engine.raw_store.load_bytes = counting_load
+    specs = [_spec(101, "event"), _spec(101, "lineups"), _spec(101, "statistics")]
+    client = _SyntheticTailClient(amounts=(5, 5, 5), tails=(5, 5, 5))
+    pre_network_calls = {}
+
+    class _RecordingFactory(_TransportFactory):
+        def __call__(self, *args, **kwargs):
+            pre_network_calls.update(calls)
+            return super().__call__(*args, **kwargs)
+
+    factory = _RecordingFactory(
+        client,
+        _Capture([_record(b'{"event":{"id":101}}'), _record(b'{"home":{}}'), _record(b'{"statistics":[]}')]),
+    )
+
+    capture_live_specs(
+        runtime,
+        specs,
+        canonical_url="https://www.sofascore.com/event/101",
+        scope="match",
+        entity="match_capture",
+        transport_factory=factory,
+        tolerate_schema_error=True,
+    )
+    assert pre_network_calls == {"event": 1, "lineups": 1, "statistics": 1}
