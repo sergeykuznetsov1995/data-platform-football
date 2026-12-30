@@ -85,6 +85,8 @@ class TrinoManagerProtocol(Protocol):
         sql: str,
         fetch: bool = False,
         params: Optional[tuple] = None,
+        *,
+        replay_safe: bool = True,
     ): ...
 
     def insert_dataframe_atomic(

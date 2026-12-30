@@ -92,3 +92,29 @@ class TestSoFIFARawStore:
         assert len(entries_27) == 1
         assert entries_27[0].capture_ids == (r1.capture_id, r2.capture_id)
         assert len(store.list_replay_entries()) == 2
+
+    def test_save_uses_fsync_dir_for_blob_manifest_and_index(self, tmp_path, monkeypatch):
+        import scrapers.sofifa_v2.raw_store as raw_store_mod
+
+        bytes_calls: list[dict] = []
+        json_calls: list[dict] = []
+        orig_bytes = raw_store_mod.atomic_write_bytes
+        orig_json = raw_store_mod.atomic_write_json
+
+        def _bytes(path, data, **kwargs):
+            bytes_calls.append(kwargs)
+            return orig_bytes(path, data, **kwargs)
+
+        def _json(path, payload, **kwargs):
+            json_calls.append(kwargs)
+            return orig_json(path, payload, **kwargs)
+
+        monkeypatch.setattr(raw_store_mod, "atomic_write_bytes", _bytes)
+        monkeypatch.setattr(raw_store_mod, "atomic_write_json", _json)
+
+        store = SoFIFARawStore(tmp_path)
+        item = _item()
+        store.save(item, _resp())
+
+        assert len(bytes_calls) == 1 and bytes_calls[0].get("fsync_dir") is True
+        assert len(json_calls) == 2 and all(c.get("fsync_dir") is True for c in json_calls)

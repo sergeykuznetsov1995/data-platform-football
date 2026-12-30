@@ -1,10 +1,10 @@
 """Tests for strict (non-replay-safe) tombstone replace-MERGE execution.
 
-Covers the ESPN opt-in hook (``EspnTrinoTableManager._execute_replacement``)
-and the replay-safe default on ``TrinoTableManager``: an ambiguous connection
-loss raises ``TrinoAmbiguousWriteError`` without replaying the statement,
-genuine Iceberg commit conflicts still retry, and the atomic swap retains its
-stage on ambiguity while dropping it on success.
+Covers the strict default on ``TrinoTableManager._execute_replacement`` (and
+inherited/preserved behavior on ``EspnTrinoTableManager``): an ambiguous
+connection loss raises ``TrinoAmbiguousWriteError`` without replaying the
+statement, genuine Iceberg commit conflicts still retry, and the atomic swap
+retains its stage on final-MERGE ambiguity while dropping it on staging failure.
 """
 
 import os
@@ -80,15 +80,17 @@ class FakeConnection:
 
 
 class LegacyCommitManager(TrinoTableManager):
-    """Pre-hook subclass: only the old committing API, no replay_safe."""
+    """Subclass overriding _execute_committing with replay_safe forwarding."""
 
     def __init__(self):
         super().__init__()
         self.legacy_calls = []
 
-    def _execute_committing(self, sql):
-        self.legacy_calls.append((sql,))
-        return TrinoTableManager._execute_committing(self, sql)
+    def _execute_committing(self, sql, *, replay_safe=True):
+        self.legacy_calls.append((sql, replay_safe))
+        return TrinoTableManager._execute_committing(
+            self, sql, replay_safe=replay_safe
+        )
 
 
 class StrictReplacementTests(unittest.TestCase):
@@ -162,7 +164,7 @@ class StrictReplacementTests(unittest.TestCase):
 
 
 class DefaultReplacementHookTests(unittest.TestCase):
-    def test_default_path_replays_after_connection_reset(self):
+    def test_default_path_raises_ambiguous_without_replay_after_connection_reset(self):
         conn1 = FakeConnection(
             outcomes=[RuntimeError("Connection reset by peer")]
         )
@@ -172,14 +174,15 @@ class DefaultReplacementHookTests(unittest.TestCase):
         manager._create_connection = Mock(return_value=conn2)
         sql = "INSERT INTO iceberg.bronze.t VALUES (1)"
 
-        self.assertIsNone(manager._execute_replacement(sql))
+        with self.assertRaises(TrinoAmbiguousWriteError):
+            manager._execute_replacement(sql)
 
         self.assertEqual(conn1.executed, [sql])
         self.assertTrue(conn1.closed)
-        self.assertEqual(conn2.executed, ["SELECT 1", sql])
-        self.assertEqual(manager._create_connection.call_count, 1)
+        self.assertEqual(conn2.executed, [])
+        manager._create_connection.assert_not_called()
 
-    def test_legacy_committing_override_receives_no_new_kwarg(self):
+    def test_committing_override_receives_strict_replay_safe_false(self):
         conn = FakeConnection(outcomes=[[]])
         manager = LegacyCommitManager()
         manager._conn = conn
@@ -187,7 +190,7 @@ class DefaultReplacementHookTests(unittest.TestCase):
 
         self.assertIsNone(manager._execute_replacement(sql))
 
-        self.assertEqual(manager.legacy_calls, [(sql,)])
+        self.assertEqual(manager.legacy_calls, [(sql, False)])
         self.assertEqual(conn.executed, [sql])
 
 
@@ -356,6 +359,92 @@ class AtomicReplacementStageTests(unittest.TestCase):
         self.assertTrue(
             any(s.startswith("DROP TABLE") for s in conn.executed)
         )
+
+    def test_base_manager_ambiguous_final_merge_retains_stage(self):
+        conn = FakeConnection(
+            outcomes=[
+                [],
+                [],
+                [[2]],
+                [],
+                RuntimeError("Connection reset by peer"),
+            ]
+        )
+        manager = TrinoTableManager()
+        manager._conn = conn
+
+        with self.assertRaises(TrinoAmbiguousWriteError):
+            manager.insert_dataframe_atomic(
+                "bronze", "espn_stats", self.df, **self.replace_kwargs
+            )
+
+        merges = [s for s in conn.executed if s.startswith("MERGE INTO")]
+        self.assertEqual(len(merges), 1)
+        self.assertFalse(
+            [s for s in conn.executed if s.startswith("DROP TABLE")]
+        )
+
+    def test_base_manager_ambiguous_tombstone_stage_insert_retains_stage(self):
+        conn = FakeConnection(
+            outcomes=[
+                [],
+                [],
+                [[2]],
+                RuntimeError("Connection reset by peer"),
+            ]
+        )
+        manager = TrinoTableManager()
+        manager._conn = conn
+
+        with self.assertRaises(TrinoAmbiguousWriteError):
+            manager.insert_dataframe_atomic(
+                "bronze", "espn_stats", self.df, **self.replace_kwargs
+            )
+
+        tombstones = [
+            s for s in conn.executed if "'delete' FROM iceberg.bronze." in s
+        ]
+        self.assertEqual(len(tombstones), 1)
+        self.assertFalse(
+            [s for s in conn.executed if s.startswith("MERGE INTO")]
+        )
+        self.assertFalse(
+            [s for s in conn.executed if s.startswith("DROP TABLE")]
+        )
+
+
+class ReplaySafeSubclassCompatibilityTests(unittest.TestCase):
+    def test_fbref_counting_subclasses_forward_replay_safe_false(self):
+        from dags.utils.fbref_bronze_acceptance_tasks import (
+            _acceptance_replay_manager_cls,
+        )
+        from scripts.research.bench_fbref_persistence import (
+            CountingTrinoTableManager,
+        )
+
+        for cls in (
+            _acceptance_replay_manager_cls(),
+            CountingTrinoTableManager,
+        ):
+            conn = FakeConnection(outcomes=[[], []])
+            manager = cls()
+            manager._conn = conn
+            manager._execute(
+                "INSERT INTO iceberg.bronze.t VALUES (1)", replay_safe=False
+            )
+            manager._execute_committing(
+                "MERGE INTO iceberg.bronze.t USING iceberg.bronze.stg",
+                replay_safe=False,
+            )
+            counts = manager.statement_counts()
+            exec_count = counts.execute if hasattr(counts, "execute") else counts["execute"]
+            commit_count = (
+                counts.execute_committing
+                if hasattr(counts, "execute_committing")
+                else counts["execute_committing"]
+            )
+            self.assertEqual(exec_count, 2)
+            self.assertEqual(commit_count, 1)
 
 
 if __name__ == "__main__":

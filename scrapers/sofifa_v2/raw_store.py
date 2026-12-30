@@ -160,7 +160,7 @@ class SoFIFARawStore:
 
         if not blob_path.exists():
             compressed = gzip.compress(response.body, compresslevel=6, mtime=0)
-            atomic_write_bytes(blob_path, compressed)
+            atomic_write_bytes(blob_path, compressed, fsync_dir=True)
 
         manifest_payload = {
             "capture_id": capture_id,
@@ -180,7 +180,7 @@ class SoFIFARawStore:
             "metadata": dict(item.metadata),
         }
         if not manifest_path.exists():
-            atomic_write_json(manifest_path, manifest_payload)
+            atomic_write_json(manifest_path, manifest_payload, fsync_dir=True)
 
         index_payload = {
             "capture_id": capture_id,
@@ -192,7 +192,7 @@ class SoFIFARawStore:
             "body_sha256": body_hash,
             "fetched_at": response.fetched_at,
         }
-        atomic_write_json(index_path, index_payload)
+        atomic_write_json(index_path, index_payload, fsync_dir=True)
 
         return RawRecord(
             capture_id=capture_id,

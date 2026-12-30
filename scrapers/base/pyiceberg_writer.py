@@ -1446,6 +1446,24 @@ class PyIcebergBronzeWriter:
                         f"does not match scope_filter={exp_val!r}"
                     )
 
+    @staticmethod
+    def _count_scope_rows(
+        target,
+        expr,
+        *,
+        natural_key: Sequence[str] = (),
+    ) -> int:
+        fields = tuple(field.name for field in target.schema().fields)
+        if not fields:
+            raise ValueError("Cannot count rows on a table with an empty schema")
+        field_set = frozenset(fields)
+        count_col = next((col for col in natural_key if col in field_set), fields[0])
+        reader = target.scan(
+            row_filter=expr,
+            selected_fields=(count_col,),
+        ).to_arrow_batch_reader()
+        return sum(batch.num_rows for batch in reader)
+
     def _commit_replace_scope(
         self,
         deduped: list[dict[str, Any]],
@@ -1463,8 +1481,9 @@ class PyIcebergBronzeWriter:
 
         target = self.load_table(spec.database, spec.table)
         expr = scope_filter_expression(spec.scope_filter)
-        existing_arrow = target.scan(row_filter=expr).to_arrow()
-        existing_count = existing_arrow.num_rows
+        existing_count = self._count_scope_rows(
+            target, expr, natural_key=spec.natural_key
+        )
 
         if rows_deduped == 0:
             if not spec.allow_empty_replace:
@@ -1494,6 +1513,7 @@ class PyIcebergBronzeWriter:
         aligned_arrow = rows_to_aligned_arrow(deduped, target_pa_schema)
 
         if existing_count == rows_deduped and existing_count > 0:
+            existing_arrow = target.scan(row_filter=expr).to_arrow()
             existing_canon = _canonical_arrow_rows(
                 existing_arrow, ignore_columns=spec.compare_ignore_columns
             )
@@ -1579,10 +1599,8 @@ class PyIcebergBronzeWriter:
             )
 
         if rows_deduped == 0:
-            existing_count = (
-                target.scan(row_filter=expr, selected_fields=spec.natural_key)
-                .to_arrow()
-                .num_rows
+            existing_count = self._count_scope_rows(
+                target, expr, natural_key=spec.natural_key
             )
             return WriteResult(
                 table_fqn=table_fqn,

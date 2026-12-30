@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import subprocess
 import time
 from unittest.mock import Mock
 
@@ -10,14 +11,30 @@ import pytest
 
 from deploy.shared_writer import release as r
 
+RELEASE_AFTER_BLOB = "622a799487422e3b56ae048e094f692da5742e66"
+
+
+def _historical_release_writer_bytes(repo_root: Path) -> bytes:
+    got = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "blob", RELEASE_AFTER_BLOB],
+        capture_output=True,
+    )
+    if got.returncode != 0:
+        pytest.skip(
+            f"blob {RELEASE_AFTER_BLOB[:8]} unavailable in shallow clone"
+        )
+    return got.stdout
+
 
 @pytest.fixture
 def prepared(tmp_path, monkeypatch):
     root = tmp_path / "runtime"
     for directory in ("scrapers/base", "dags", "scripts"):
         (root / directory).mkdir(parents=True)
-    source = Path(__file__).resolve().parents[3] / r.WRITER
-    old = source.read_bytes().replace(b'"dpf.operation":', b'"operation":')
+    repo_root = Path(__file__).resolve().parents[3]
+    old = _historical_release_writer_bytes(repo_root).replace(
+        b'"dpf.operation":', b'"operation":'
+    )
     new = old.replace(b'"operation": "replace-identity-partition-batch"',
                       b'"dpf.operation": "replace-identity-partition-batch"')
     assert r.digest(old) == r.BEFORE and r.digest(new) == r.AFTER

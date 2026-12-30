@@ -199,7 +199,7 @@ class LocalRawStore:
 
         compressed = gzip.compress(response.body, compresslevel=6, mtime=0)
         if not blob_path.exists():
-            atomic_write_bytes(blob_path, compressed)
+            atomic_write_bytes(blob_path, compressed, fsync_dir=True)
 
         manifest_payload = {
             "capture_id": capture_id,
@@ -213,7 +213,7 @@ class LocalRawStore:
             "content_type": response.content_type,
         }
         if not manifest_path.exists():
-            atomic_write_json(manifest_path, manifest_payload)
+            atomic_write_json(manifest_path, manifest_payload, fsync_dir=True)
 
         return RawRecord(
             capture_id=capture_id,

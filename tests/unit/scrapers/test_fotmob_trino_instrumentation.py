@@ -738,3 +738,22 @@ def test_repository_boundary_loss_irrevocably_revokes_manager(monkeypatch, failu
     with pytest.raises(WriterLockLost):
         manager._execute('SELECT 1', fetch=True)
     assert calls == []
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+def test_non_replay_safe_connection_reset_raises_ambiguous_without_replay(monkeypatch, guarded):
+    from scrapers.base.trino_manager import TrinoAmbiguousWriteError
+
+    sql = "INSERT INTO iceberg.bronze.fotmob_t VALUES (1)"
+
+    def failure(statement):
+        if statement == sql:
+            raise OSError("Connection reset by peer")
+
+    manager, _, calls = _guarded_manager(monkeypatch, failure)
+    if not guarded:
+        manager.set_write_authority(None)
+        manager._authority_required = False
+    with pytest.raises(TrinoAmbiguousWriteError):
+        manager._execute(sql, replay_safe=False)
+    assert calls == [sql]

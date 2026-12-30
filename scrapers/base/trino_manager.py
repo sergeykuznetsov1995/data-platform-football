@@ -395,9 +395,9 @@ class TrinoTableManager:
         the connection dropped, and re-executing could duplicate the write —
         a classified connection error then raises
         TrinoAmbiguousWriteError instead of replaying. The tombstone
-        replace-MERGE is NOT universally idempotent, so this protection is
-        opt-in per source: only ESPN (via ``_execute_replacement``) runs it
-        strict; every other caller keeps the default replay-safe semantics.
+        replace-MERGE is NOT idempotent, so ``_execute_replacement`` runs it
+        with ``replay_safe=False`` by default; subclasses may still override
+        ``_execute_replacement`` if needed.
         In strict mode the conflict retry below is likewise narrowed: only
         a definite rejected commit — a cause carrying the structured
         ICEBERG_COMMIT_ERROR name whose own message says "Found conflicting
@@ -440,15 +440,12 @@ class TrinoTableManager:
     def _execute_replacement(self, sql: str) -> None:
         """Execute the final tombstone replace-MERGE of an atomic swap.
 
-        The default delegates to ``_execute_committing`` unchanged
-        (replay-safe retry semantics), so subclass overrides of
-        ``_execute``/``_execute_committing`` keep their behavior and
-        instrumentation. The tombstone MERGE is not universally idempotent,
-        so strict ``replay_safe=False`` protection is opt-in per source:
-        only subclasses that can tolerate no-replay (ESPN) override this
-        hook to pass it.
+        The tombstone MERGE is NOT idempotent: replaying it after an ambiguous
+        connection drop can duplicate every newly inserted row. Run it in strict
+        ``replay_safe=False`` mode by default so callers surface
+        ``TrinoAmbiguousWriteError`` instead of replaying.
         """
-        return self._execute_committing(sql)
+        return self._execute_committing(sql, replay_safe=False)
 
     def create_schema(self, schema: str) -> None:
         """
@@ -889,7 +886,7 @@ WITH (
             if not pending_rows:
                 return
             batch_num += 1
-            self._execute(header + ",\n".join(pending_rows))
+            self._execute(header + ",\n".join(pending_rows), replay_safe=False)
             total_inserted += len(pending_rows)
             logger.debug(
                 f"Inserted batch {batch_num}: {len(pending_rows)} rows "
@@ -966,7 +963,7 @@ WITH (
                 return None
             rendered.append(row_sql)
 
-        self._execute(header + ",\n".join(rendered))
+        self._execute(header + ",\n".join(rendered), replay_safe=False)
         return len(rendered)
 
     def insert_dataframe_atomic(
@@ -1290,7 +1287,8 @@ WITH (
                 self._execute(
                     f"INSERT INTO {qualified_stage} ({quoted_cols}, "
                     f"\"{replace_op}\") SELECT DISTINCT {quoted_cols}, "
-                    f"'delete' FROM {qualified_target} WHERE {delete_filter}"
+                    f"'delete' FROM {qualified_target} WHERE {delete_filter}",
+                    replay_safe=False,
                 )
                 equality = " AND ".join(
                     f't.\"{column}\" IS NOT DISTINCT FROM s.\"{column}\"'
@@ -1299,11 +1297,9 @@ WITH (
                 values = ", ".join(
                     f's.\"{column}\"' for column in df.columns
                 )
-                # The tombstone MERGE is not universally idempotent, so the
-                # strict replay protection is opt-in per source:
-                # ``_execute_replacement`` defaults to the replay-safe
-                # commit path; only opted-in subclasses (ESPN) run this
-                # with replay_safe=False.
+                # The tombstone MERGE is NOT idempotent, so
+                # ``_execute_replacement`` runs it with replay_safe=False by
+                # default to avoid duplicating rows after an ambiguous drop.
                 self._execute_replacement(
                     f"MERGE INTO {qualified_target} t USING {qualified_stage} s "
                     f"ON s.\"{replace_op}\" = 'delete' AND ({equality}) "
@@ -1319,7 +1315,8 @@ WITH (
                     )
                 self._execute(
                     f"INSERT INTO {qualified_target} ({cols}) "
-                    f"SELECT {cols} FROM {qualified_stage}"
+                    f"SELECT {cols} FROM {qualified_stage}",
+                    replay_safe=False,
                 )
         except Exception:
             # The stage is retained for inspection/recovery. For the legacy

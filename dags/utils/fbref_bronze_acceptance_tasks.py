@@ -118,13 +118,19 @@ def _acceptance_replay_manager_cls() -> type:
             sql: str,
             fetch: bool = False,
             params: tuple | None = None,
+            *,
+            replay_safe: bool = True,
         ) -> Any:
             self._acceptance_execute_count += 1
-            return super()._execute(sql, fetch=fetch, params=params)
+            return super()._execute(
+                sql, fetch=fetch, params=params, replay_safe=replay_safe
+            )
 
-        def _execute_committing(self, sql: str) -> None:
+        def _execute_committing(
+            self, sql: str, *, replay_safe: bool = True
+        ) -> None:
             self._acceptance_committing_count += 1
-            return super()._execute_committing(sql)
+            return super()._execute_committing(sql, replay_safe=replay_safe)
 
         def statement_counts(self) -> dict[str, int]:
             return {

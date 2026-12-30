@@ -419,6 +419,7 @@ class IcebergWriter:
                 df,
                 delete_filter=delete_filter,
                 merge_keys=merge_keys,
+                **({"single_statement_replace": True} if delete_filter else {}),
             )
         logger.info(f"Inserted {rows_inserted} rows into {full_table}")
 
@@ -454,7 +455,13 @@ class IcebergWriter:
             if column is None:
                 column = pa.nulls(len(arrow_table), type=field.type)
             elif column.type != field.type:
-                column = column.cast(field.type, safe=False)
+                try:
+                    column = column.cast(field.type, safe=True)
+                except (pa.ArrowInvalid, pa.ArrowTypeError) as exc:
+                    raise ValueError(
+                        f"Unsafe Arrow cast for column {field.name!r} "
+                        f"from {column.type} to {field.type}: {exc}"
+                    ) from exc
             arrays.append(column)
         return pa.Table.from_arrays(arrays, schema=target_schema)
 
