@@ -171,6 +171,9 @@ class _Repository:
     def ensure_schema(self):
         self.ensure_schema_calls += 1
 
+    def list_profile_candidates(self, *, scopes, limit=500, once=False):
+        return list(self.profile_candidate_ids)[: int(limit)]
+
     def list_catalog_scopes(self, *, active_only, include_quarantined=False):
         self.catalog_calls.append((active_only, include_quarantined))
         return list(self.catalog._scopes.values())
@@ -2806,3 +2809,76 @@ def test_daily_clears_frozen_set_when_all_selected_scopes_are_frozen():
         ("previews", "ENG-Premier League=2526"),
     ]
     assert report["scopes"][0]["status"] == "success"
+
+
+@pytest.mark.unit
+def test_weekly_profiles_daily_part_and_history_include_profiles_flag(
+    monkeypatch, tmp_path
+):
+    from scrapers.whoscored import history, history_state
+
+    # 1. CLI history defaults to include_profiles=False; --include-profiles enables it.
+    seen_flags = []
+
+    def fake_chunk(**kwargs):
+        seen_flags.append(kwargs.get("include_profiles", True))
+        return {"reason": "idle", "attempted": 0}
+
+    monkeypatch.setattr(history, "run_chunk", fake_chunk)
+    monkeypatch.setattr(history_state, "HistoryState", lambda _path: object())
+    rc, _, _, _ = _run(
+        monkeypatch,
+        tmp_path,
+        ["history", "--split-lanes", "true", "--transport-policy", "direct_only"],
+    )
+    assert rc == 0
+    rc, _, _, _ = _run(
+        monkeypatch,
+        tmp_path,
+        [
+            "history",
+            "--split-lanes",
+            "true",
+            "--include-profiles",
+            "--transport-policy",
+            "direct_only",
+        ],
+    )
+    assert rc == 0
+    assert seen_flags == [False, True]
+
+    # 2. Weekly gate closed short-circuits daily --daily-part profiles with 0 work.
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        [
+            "daily",
+            "--daily-part",
+            "profiles",
+            "--profiles-limit",
+            "500",
+            "--weekly-gate",
+            "2026-12-29T10:00:00+00:00",
+        ],
+    )
+    assert rc == 0
+    assert service_cls.instances == []
+    assert report["rows"] == 0
+
+    # 3. Weekly gate open runs list_profile_candidates + sync_profiles across scopes.
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        [
+            "daily",
+            "--daily-part",
+            "profiles",
+            "--profiles-limit",
+            "500",
+            "--weekly-gate",
+            "2026-12-28T10:00:00+00:00",
+        ],
+    )
+    assert rc == 0
+    assert report["profile_candidates"]["limit"] == 500
+    assert len(service_cls.instances) <= 1

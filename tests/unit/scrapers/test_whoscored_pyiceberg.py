@@ -3062,3 +3062,164 @@ def test_iter_stage_xg_rows_pyiceberg_streams_chunks_and_frozen_daily_scopes(
         daily_part="stages",
         as_of=date(2026, 12, 30),
     ) == set()
+
+
+@pytest.mark.unit
+def test_pyiceberg_cleans_superseded_scope_and_catalog_batches_safely(tmp_path):
+    """Wave 3: CoW cleanup purges displaced batches while protecting siblings, NULL legacy, and catalog parent."""
+    import json
+    from datetime import date
+
+    from scrapers.whoscored.catalog import WhoScoredCatalog
+    from scrapers.whoscored.repository import (
+        CATALOG_MANIFEST_TABLE,
+        catalog_payload_sha256,
+        catalog_raw_provenance_sha256,
+    )
+
+    repo = _make_repo(tmp_path)
+    repo.ensure_schema()
+    league, season = "ENG-Premier League", "2526"
+
+    # 1. Seed NULL legacy schedule row + unpublished orphan batch (neither may be deleted)
+    base_sched = {
+        "league": league,
+        "season": season,
+        "game_id": 1001,
+        "game": "A-B",
+        "date": datetime(2026, 8, 15, 14, 0),
+        "status": 6,
+        "is_lineup_confirmed": True,
+        "match_is_opta": True,
+        "stage_id": 10,
+    }
+    repo._write_pyiceberg_table(
+        "whoscored_schedule",
+        pd.DataFrame(
+            [
+                {**base_sched, "game_id": 9001, "_scope_batch_id": None},
+                {**base_sched, "game_id": 9002, "_scope_batch_id": "wss2-orphan"},
+            ]
+        ),
+        mode="append",
+    )
+
+    # 2. Commit schedule generation 1 under entity_group="schedule" and sibling group="season"
+    b_sched_1 = repo.commit_scope_bundle(
+        league=league,
+        season=season,
+        entity_group="schedule",
+        datasets={"whoscored_schedule": [base_sched]},
+        distinct_keys={"whoscored_schedule": "game_id"},
+        payload_sha256="1" * 64,
+        raw_uris=["s3://raw/sched-1.json.gz"],
+    )
+    sibling_row = {**base_sched, "game_id": 2001}
+    b_season_sibling = repo.commit_scope_bundle(
+        league=league,
+        season=season,
+        entity_group="season",
+        datasets={"whoscored_schedule": [sibling_row]},
+        distinct_keys={"whoscored_schedule": "game_id"},
+        payload_sha256="2" * 64,
+        raw_uris=["s3://raw/season-sib.json.gz"],
+    )
+    # 3. Commit schedule generation 2 under entity_group="schedule" -> must purge b_sched_1 ONLY
+    sched_2 = [base_sched, {**base_sched, "game_id": 1002}]
+    b_sched_2 = repo.commit_scope_bundle(
+        league=league,
+        season=season,
+        entity_group="schedule",
+        datasets={"whoscored_schedule": sched_2},
+        distinct_keys={"whoscored_schedule": "game_id"},
+        payload_sha256="3" * 64,
+        raw_uris=["s3://raw/sched-2.json.gz"],
+    )
+    sched_tbl = repo.pyiceberg_writer.scan_table("bronze", "whoscored_schedule")
+    batch_col = sched_tbl["_scope_batch_id"].to_pylist()
+    assert b_sched_1 not in batch_col
+    assert batch_col.count(b_sched_2) == 2
+    assert batch_col.count(b_season_sibling) == 1
+    assert batch_col.count("wss2-orphan") == 1
+    assert batch_col.count(None) == 1
+
+    # 4. Catalog cleanup: 3 generations -> gen 3 keeps gen 3 + parent gen 2, purges gen 1 rows, keeps all 3 manifests
+    comp_row = {
+        "competition_id": "ENG-Premier League",
+        "region_id": 252,
+        "region_name": "England",
+        "tournament_id": 2,
+        "tournament_name": "Premier League",
+        "eligibility": "included",
+        "classification_reason": "senior_men",
+        "classifier_version": "senior-men-v3",
+    }
+
+    def _commit_cat(gen_idx: int, src_season_id: int, parent=None):
+        season_row = {
+            "competition_id": "ENG-Premier League",
+            "region_id": 252,
+            "tournament_id": 2,
+            "season_id": "2526",
+            "source_season_id": src_season_id,
+            "season_format": "split_year",
+            "is_active": True,
+            "eligibility": "included",
+            "classification_reason": "inherited_from_tournament",
+        }
+        stage_row = {
+            "competition_id": "ENG-Premier League",
+            "league": "ENG-Premier League",
+            "season": "2526",
+            "region_id": 252,
+            "tournament_id": 2,
+            "source_season_id": src_season_id,
+            "stage_id": 20000 + gen_idx,
+            "stage": "Premier League",
+            "eligibility": "included",
+            "classification_reason": "inherited_from_tournament",
+        }
+        cat = WhoScoredCatalog.from_discovery_rows(
+            [comp_row], [season_row], [stage_row]
+        )
+        as_of = date(2026, 10, gen_idx)
+        inputs = [
+            {
+                "target_id": f"whoscored:catalog:g{gen_idx}",
+                "url": "https://www.whoscored.com/",
+                "raw_uri": f"s3://raw/cat{gen_idx}.html.gz",
+                "sha256": str(gen_idx) * 64,
+                "as_of_date": as_of.isoformat(),
+            }
+        ]
+        prov = catalog_raw_provenance_sha256(inputs)
+        payload = catalog_payload_sha256(cat.to_rows())
+        bid = repo.persist_discovered_catalog(
+            cat,
+            discovery_batch_id=f"wscat-clean-{gen_idx}",
+            raw_uri=f"s3://raw/cat{gen_idx}.html.gz",
+            payload_sha256=payload,
+            raw_inputs=inputs,
+            raw_provenance_sha256=prov,
+            discovery_mode="full_history" if parent is None else "incremental",
+            as_of_date=as_of,
+            parent_catalog_batch_id=None if parent is None else parent[0],
+            parent_catalog_payload_sha256=None if parent is None else parent[1],
+            parent_catalog_raw_provenance_sha256=None if parent is None else parent[2],
+        )
+        return (bid, payload, prov)
+
+    g1 = _commit_cat(1, 9101)
+    g2 = _commit_cat(2, 9102, parent=g1)
+    g3 = _commit_cat(3, 9103, parent=g2)
+
+    stages_tbl = repo.pyiceberg_writer.scan_table("bronze", "whoscored_stages")
+    stage_batches = set(stages_tbl["_catalog_batch_id"].to_pylist())
+    assert stage_batches == {g2[0], g3[0]}
+    assert (
+        repo.pyiceberg_writer.scan_table("bronze", CATALOG_MANIFEST_TABLE).num_rows
+        == 3
+    )
+    # Full lineage validation to genesis still succeeds!
+    loaded_gen, _ = repo.load_catalog_generation_snapshot(batch_id=g3[0])
+    assert loaded_gen["catalog_batch_id"] == g3[0]

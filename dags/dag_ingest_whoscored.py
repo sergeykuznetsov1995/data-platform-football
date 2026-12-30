@@ -23,6 +23,8 @@ import json
 import logging
 import os
 import shlex
+import subprocess
+import sys
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -45,6 +47,8 @@ RUNNER = "dags/scripts/run_whoscored_scraper.py"
 DISCOVERY_PATH = "/tmp/whoscored_discovery_{{ ts_nodash }}.json"
 RESULT_PATH = "/tmp/whoscored_result_{{ ts_nodash }}.json"
 STAGES_RESULT_PATH = "/tmp/whoscored_stages_result_{{ ts_nodash }}.json"
+PROFILES_RESULT_PATH = "/tmp/whoscored_profiles_result_{{ ts_nodash }}.json"
+WEEKLY_PROFILES_LIMIT = 1500
 # Two runs a day (#1474).  Set here, not in dags/utils/config.py (locked).
 SCHEDULE = "0 10,22 * * *"
 # Tree the Bash tasks run from; the isolated WhoScored stack mounts it outside
@@ -423,6 +427,53 @@ def validate_bronze_freshness(**context: Any) -> None:
         )
 
 
+def ingest_weekly_profiles(**context: Any) -> dict[str, Any]:
+    """Run the weekly player profile batch via argv subprocess (no shell)."""
+    result_path = Path(
+        context["templates_dict"]["result_path"]
+        if context.get("templates_dict")
+        else f"/tmp/whoscored_profiles_result_{context.get('ts_nodash') or 'manual'}.json"
+    )
+    result_path.unlink(missing_ok=True)
+    data_interval_end = context["data_interval_end"]
+    weekly_gate = (
+        data_interval_end.isoformat()
+        if hasattr(data_interval_end, "isoformat")
+        else str(data_interval_end)
+    )
+    cmd = [
+        sys.executable,
+        os.path.join(RUNTIME_ROOT, RUNNER),
+        "daily",
+        "--daily-part",
+        "profiles",
+        "--profiles-limit",
+        str(WEEKLY_PROFILES_LIMIT),
+        "--weekly-gate",
+        weekly_gate,
+        "--transport-policy",
+        "direct_only",
+        "--output",
+        str(result_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=RUNTIME_ROOT,
+        env={**os.environ, **_TASK_ENV},
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AirflowException(
+            f"WhoScored weekly profiles exited {proc.returncode}"
+        )
+    if result_path.is_file() and result_path.stat().st_size > 0:
+        try:
+            return json.loads(result_path.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+    return {"status": "success"}
+
+
 # Current collection shares the single ingest pool slot with history (#1481):
 # when the slot frees, the scheduler hands it to these tasks first.
 CURRENT_FIRST = {"priority_weight": 100, "weight_rule": "absolute"}
@@ -533,9 +584,18 @@ with DAG(
         trigger_rule="all_done",
     )
 
+    ingest_profiles = PythonOperator(
+        task_id="ingest_profiles",
+        **CURRENT_FIRST,
+        python_callable=ingest_weekly_profiles,
+        templates_dict={"result_path": PROFILES_RESULT_PATH},
+        execution_timeout=timedelta(hours=8),
+        trigger_rule="all_done",
+    )
+
     # bronze_freshness stays useful on a red run (all_done), but it must not
     # be the sole leaf that colours the run green while validate_data is
     # upstream_failed (#1053) — the gate is a leaf of its own now.
     discover_catalog >> ingest_matches >> validate
     ingest_matches >> bronze_freshness
-    ingest_matches >> ingest_stages
+    ingest_matches >> ingest_stages >> ingest_profiles

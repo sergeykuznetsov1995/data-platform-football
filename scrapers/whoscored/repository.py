@@ -4422,6 +4422,12 @@ class WhoScoredRepository:
                         f"catalog {kind} batch {discovery_batch_id}: "
                         f"physical={physical}, manifest={count}"
                     )
+            if self.uses_pyiceberg:
+                self._cleanup_superseded_catalog_batches_pyiceberg(
+                    discovery_batch_id=discovery_batch_id,
+                    parent_catalog_batch_id=parent_catalog_batch_id,
+                    expected=expected,
+                )
             return discovery_batch_id
 
         if self.uses_pyiceberg:
@@ -4564,6 +4570,11 @@ class WhoScoredRepository:
                 scope_filter={"batch_id": discovery_batch_id},
                 batch_id=discovery_batch_id,
             )
+            self._cleanup_superseded_catalog_batches_pyiceberg(
+                discovery_batch_id=discovery_batch_id,
+                parent_catalog_batch_id=parent_catalog_batch_id,
+                expected=expected,
+            )
         else:
             self.writer.write_dataframe(
                 manifest_df,
@@ -4572,6 +4583,88 @@ class WhoScoredRepository:
                 source="whoscored",
             )
         return discovery_batch_id
+
+    def _cleanup_superseded_catalog_batches_pyiceberg(
+        self,
+        *,
+        discovery_batch_id: str,
+        parent_catalog_batch_id: Optional[str],
+        expected: Mapping[str, int],
+    ) -> None:
+        """Delete catalog rows displaced by this generation, keeping its parent.
+
+        ``CATALOG_MANIFEST_TABLE`` itself is never deleted from so full lineage
+        validation back to genesis stays intact.
+        """
+        if not self.uses_pyiceberg:
+            return
+        from pyiceberg.expressions import EqualTo, In
+
+        manifest_rows = self._scan_projected(
+            CATALOG_MANIFEST_TABLE,
+            ("batch_id", "completed_at", "_ingested_at"),
+            scope_filter={"state": "success"},
+        )
+        if not manifest_rows:
+            return
+        latest = max(
+            manifest_rows,
+            key=lambda r: (
+                _nl(r.get("completed_at")),
+                _nl(r.get("_ingested_at")),
+                _nl(r.get("batch_id")),
+            ),
+        )
+        if str(latest.get("batch_id") or "") != discovery_batch_id:
+            return
+        keep_batches = {discovery_batch_id}
+        if parent_catalog_batch_id:
+            keep_batches.add(str(parent_catalog_batch_id))
+        superseded = sorted(
+            {
+                str(r["batch_id"])
+                for r in manifest_rows
+                if r.get("batch_id") and str(r["batch_id"]) not in keep_batches
+            }
+        )
+        if not superseded:
+            return
+        for kind in ("competitions", "seasons", "stages"):
+            table = f"whoscored_{kind}"
+            delete_expr = In("_catalog_batch_id", superseded)
+            if (
+                self._count_pyiceberg_rows_streaming(
+                    table,
+                    delete_expr,
+                    field="_catalog_batch_id",
+                    stop_after_one=True,
+                )
+                <= 0
+            ):
+                continue
+            expected_count = int(expected[kind])
+            keep_expr = EqualTo("_catalog_batch_id", discovery_batch_id)
+            kept = self._count_pyiceberg_rows_streaming(
+                table,
+                keep_expr,
+                field="_catalog_batch_id",
+            )
+            if kept != expected_count:
+                raise BatchConflict(
+                    f"catalog {kind} batch {discovery_batch_id}: "
+                    f"kept={kept}, expected={expected_count}"
+                )
+            self._delete_pyiceberg_rows(table, delete_expr)
+            kept_after = self._count_pyiceberg_rows_streaming(
+                table,
+                keep_expr,
+                field="_catalog_batch_id",
+            )
+            if kept_after != expected_count:
+                raise BatchConflict(
+                    f"catalog {kind} batch {discovery_batch_id}: "
+                    f"cleanup kept={kept_after}, expected={expected_count}"
+                )
 
     def load_discovered_catalog(
         self,
@@ -8744,6 +8837,144 @@ class WhoScoredRepository:
                             self.trino._execute(maintenance_sql)
             return summary
 
+    def _scope_winning_batch_counts(
+        self,
+        *,
+        table: str,
+        league: str,
+        season: str,
+        batch_id: str,
+        expected: int,
+    ) -> Optional[dict[str, int]]:
+        if table in SCOPE_STAGE_FEED_TABLES:
+            latest_manifest = self._latest_scope_table_manifest(
+                league, season, table
+            )
+            if (
+                not latest_manifest
+                or str(latest_manifest.get("batch_id") or "") != batch_id
+            ):
+                return None
+            return {batch_id: expected}
+        by_group = self._latest_scope_batches_by_group(league, season)
+        keep_expected: dict[str, int] = {}
+        for manifest in by_group.values():
+            bid = str(manifest.get("batch_id") or "")
+            if not bid or not _json_has_key(
+                manifest.get("entity_counts_json"), table
+            ):
+                continue
+            if bid == batch_id:
+                keep_expected[bid] = expected
+            else:
+                try:
+                    raw_counts = json.loads(
+                        str(manifest.get("entity_counts_json") or "{}")
+                    )
+                    keep_expected[bid] = int(raw_counts.get(table, 0))
+                except (TypeError, ValueError):
+                    keep_expected[bid] = 0
+        if batch_id not in keep_expected:
+            return None
+        return keep_expected
+
+    def _cleanup_superseded_scope_batches_pyiceberg(
+        self,
+        *,
+        table: str,
+        league: str,
+        season: str,
+        batch_id: str,
+        expected: int,
+    ) -> None:
+        """Delete only committed scope batches displaced by current winners.
+
+        Preserves legacy NULL ``_scope_batch_id`` rows, unpublished concurrent
+        attempts, and sibling winning ``entity_group`` batches referenced by
+        ``{table}_current``.
+        """
+        if not self.uses_pyiceberg:
+            return
+        from pyiceberg.expressions import And, EqualTo, In
+
+        keep_expected = self._scope_winning_batch_counts(
+            table=table,
+            league=league,
+            season=season,
+            batch_id=batch_id,
+            expected=expected,
+        )
+        if not keep_expected:
+            return
+        kept = self._scope_batch_count(
+            table, league=league, season=season, batch_id=batch_id
+        )
+        if kept != expected:
+            raise BatchConflict(
+                f"scope batch {batch_id}/{table}: kept={kept}, expected={expected}"
+            )
+        manifest_rows = self._scan_projected(
+            SCOPE_MANIFEST_TABLE,
+            ("batch_id", "entity_counts_json"),
+            scope_filter={
+                "league": league,
+                "season": season,
+                "state": "success",
+            },
+        )
+        superseded_batches = sorted(
+            {
+                str(r["batch_id"])
+                for r in manifest_rows
+                if r.get("batch_id")
+                and str(r["batch_id"]) not in keep_expected
+                and _json_has_key(r.get("entity_counts_json"), table)
+            }
+        )
+        if not superseded_batches:
+            return
+        keep_now = self._scope_winning_batch_counts(
+            table=table,
+            league=league,
+            season=season,
+            batch_id=batch_id,
+            expected=expected,
+        )
+        if not keep_now:
+            return
+        # Protect any sibling winner that rotated in between scans.
+        protected_now = set(keep_now)
+        superseded_batches = [
+            bid for bid in superseded_batches if bid not in protected_now
+        ]
+        if not superseded_batches:
+            return
+        delete_expr = And(
+            EqualTo("league", league),
+            EqualTo("season", season),
+            In("_scope_batch_id", superseded_batches),
+        )
+        if (
+            self._count_pyiceberg_rows_streaming(
+                table,
+                delete_expr,
+                field="_scope_batch_id",
+                stop_after_one=True,
+            )
+            <= 0
+        ):
+            return
+        self._delete_pyiceberg_rows(table, delete_expr)
+        for keep_bid, keep_exp in keep_now.items():
+            actual_kept = self._scope_batch_count(
+                table, league=league, season=season, batch_id=keep_bid
+            )
+            if actual_kept != keep_exp:
+                raise BatchConflict(
+                    f"scope batch {keep_bid}/{table}: cleanup kept={actual_kept}, "
+                    f"expected={keep_exp}"
+                )
+
     def _cleanup_superseded_player_stage_batches(
         self, *, league: str, season: str, batch_id: str, expected: int
     ) -> None:
@@ -8754,74 +8985,13 @@ class WhoScoredRepository:
         """
         table = "whoscored_player_stage_stats"
         if self.uses_pyiceberg:
-            from pyiceberg.expressions import And, EqualTo, In
-
-            latest_manifest = self._latest_scope_table_manifest(
-                league, season, table
+            self._cleanup_superseded_scope_batches_pyiceberg(
+                table=table,
+                league=league,
+                season=season,
+                batch_id=batch_id,
+                expected=expected,
             )
-            if (
-                not latest_manifest
-                or str(latest_manifest.get("batch_id") or "") != batch_id
-            ):
-                return
-            kept = self._scope_batch_count(
-                table, league=league, season=season, batch_id=batch_id
-            )
-            if kept != expected:
-                raise BatchConflict(
-                    f"scope batch {batch_id}/{table}: kept={kept}, expected={expected}"
-                )
-            manifest_rows = self._scan_projected(
-                SCOPE_MANIFEST_TABLE,
-                ("batch_id", "entity_counts_json"),
-                scope_filter={
-                    "league": league,
-                    "season": season,
-                    "state": "success",
-                },
-            )
-            superseded_batches = sorted(
-                {
-                    str(r["batch_id"])
-                    for r in manifest_rows
-                    if r.get("batch_id")
-                    and str(r["batch_id"]) != batch_id
-                    and _json_has_key(r.get("entity_counts_json"), table)
-                }
-            )
-            deleted_any = False
-            if superseded_batches:
-                latest_now = self._latest_scope_table_manifest(
-                    league, season, table
-                )
-                if (
-                    latest_now
-                    and str(latest_now.get("batch_id") or "") == batch_id
-                ):
-                    delete_expr = And(
-                        EqualTo("league", league),
-                        EqualTo("season", season),
-                        In("_scope_batch_id", superseded_batches),
-                    )
-                    if (
-                        self._count_pyiceberg_rows_streaming(
-                            table,
-                            delete_expr,
-                            field="_scope_batch_id",
-                            stop_after_one=True,
-                        )
-                        > 0
-                    ):
-                        self._delete_pyiceberg_rows(table, delete_expr)
-                        deleted_any = True
-            if deleted_any:
-                kept = self._scope_batch_count(
-                    table, league=league, season=season, batch_id=batch_id
-                )
-                if kept != expected:
-                    raise BatchConflict(
-                        f"scope batch {batch_id}/{table}: cleanup kept={kept}, expected={expected}"
-                    )
             return
 
         latest_sql = (
@@ -9287,10 +9457,11 @@ class WhoScoredRepository:
                         f"scope batch {batch_id}/{table}: physical={physical}, "
                         f"manifest={expected}"
                     )
-            if (
+            player_xg_cleaned = (
                 feed_policy == STAGE_XG_FEED_POLICY
                 and "whoscored_player_stage_stats" in counts
-            ):
+            )
+            if player_xg_cleaned:
                 with self._commit_locks(("scope-table:whoscored_player_stage_stats",)):
                     self._cleanup_superseded_player_stage_batches(
                         league=league,
@@ -9298,6 +9469,18 @@ class WhoScoredRepository:
                         batch_id=batch_id,
                         expected=counts["whoscored_player_stage_stats"],
                     )
+            if self.uses_pyiceberg:
+                for tbl, exp_cnt in counts.items():
+                    if player_xg_cleaned and tbl == "whoscored_player_stage_stats":
+                        continue
+                    with self._commit_locks((f"scope-table:{tbl}",)):
+                        self._cleanup_superseded_scope_batches_pyiceberg(
+                            table=tbl,
+                            league=league,
+                            season=season,
+                            batch_id=batch_id,
+                            expected=exp_cnt,
+                        )
             return batch_id
 
         if expected_previous_stage_batch_id is not None:
@@ -9666,16 +9849,29 @@ class WhoScoredRepository:
                     partition_spec=[("league", "identity"), ("season", "identity")],
                     source="whoscored",
                 )
-            if (
+            player_xg_cleaned = (
                 feed_policy == STAGE_XG_FEED_POLICY
                 and "whoscored_player_stage_stats" in counts
-            ):
+            )
+            if player_xg_cleaned:
                 self._cleanup_superseded_player_stage_batches(
                     league=league,
                     season=season,
                     batch_id=batch_id,
                     expected=counts["whoscored_player_stage_stats"],
                 )
+        if self.uses_pyiceberg:
+            for tbl, exp_cnt in counts.items():
+                if player_xg_cleaned and tbl == "whoscored_player_stage_stats":
+                    continue
+                with self._commit_locks((f"scope-table:{tbl}",)):
+                    self._cleanup_superseded_scope_batches_pyiceberg(
+                        table=tbl,
+                        league=league,
+                        season=season,
+                        batch_id=batch_id,
+                        expected=exp_cnt,
+                    )
         return batch_id
 
     def load_published_scope_incidents(

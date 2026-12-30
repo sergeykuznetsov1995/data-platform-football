@@ -5965,3 +5965,47 @@ def test_target_raw_cache_passes_prefetched_record_and_service_respects_owns_tra
     service._owns_transport = False
     service.close()
     assert closed == []
+
+
+def test_sync_profiles_chunks_large_commit_batches(tmp_path, monkeypatch):
+    import scrapers.whoscored.service as svc_mod
+    from scrapers.whoscored.repository import ProfileCommit
+
+    service, repo, _ = _service(tmp_path)
+    monkeypatch.setattr(svc_mod, "PROFILE_COMMIT_CHUNK_SIZE", 2)
+
+    def fake_collect(player_ids, pending_commits, *_args):
+        for pid in player_ids:
+            pending_commits.append(
+                ProfileCommit(
+                    player_id=pid,
+                    profile={"player_id": pid, "name": f"P{pid}"},
+                    participations=[{"stage_id": 1}] if pid % 2 else [],
+                    participations_status="available" if pid % 2 else "empty",
+                    characteristics=[{"name": "Finishing"}],
+                    payload_sha256=f"{pid:064x}",
+                    raw_uri=f"s3://raw/p{pid}.html.gz",
+                    transport_mode="direct_http",
+                    parser_version=PARSER_VERSION,
+                )
+            )
+
+    commit_sizes = []
+
+    def fake_commit_profiles(commits):
+        commit_sizes.append(len(commits))
+        return tuple(c.batch_id for c in commits)
+
+    monkeypatch.setattr(service, "_collect_profile_pages", fake_collect)
+    monkeypatch.setattr(repo, "commit_profiles", fake_commit_profiles)
+
+    res = service.sync_profiles(limit=5, player_ids=[1, 2, 3, 4, 5])
+    assert commit_sizes == [2, 2, 1]
+    assert res.succeeded == 5
+    assert res.counts == {
+        "player_profile_versions": 5,
+        "player_stage_participations": 3,
+        "player_characteristics": 5,
+    }
+    assert len(res.committed_batches["profile"]) == 5
+    assert res.errors == []
