@@ -154,9 +154,14 @@ def _phase_report(path: Path) -> dict[str, Any]:
         "planned_endpoints", "terminal_endpoints", "endpoint_completeness",
         "matches_total", "matches_skipped_existing", "matches_complete",
         "fallback", "fallback_reason", "season_field_guard_rejects",
+        "source_incomplete",
     ):
         if field in payload:
             report[field] = payload[field]
+    if "player_universe_gaps" not in report and isinstance(
+        payload.get("player_universe_gaps"), list
+    ):
+        report["player_universe_gaps"] = len(payload["player_universe_gaps"])
     return report
 
 

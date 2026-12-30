@@ -1065,8 +1065,7 @@ def test_empty_participants_cannot_prove_player_universe(tmp_path):
         "participants returned no teams; squad universe is unproven",
     )
     assert plan.complete is False
-    with pytest.raises(SeasonPlanningError, match="evidence is incomplete"):
-        squad_player_ids(raw_store, plan)
+    assert squad_player_ids(raw_store, plan) == ()
 
 
 @pytest.mark.unit
@@ -1892,7 +1891,7 @@ def test_runner_signed_season_with_player_universe_gap_publishes_at_zero_traffic
     assert payload["traffic"]["player_universe_gaps"] == 1
     committed = plan_season_partition(raw_store, manifest, **_common())
     assert committed.match_phase_ready is True
-    assert committed.player_universe_ready is False
+    assert committed.player_universe_ready is True
 
 
 @pytest.mark.unit
@@ -3822,16 +3821,16 @@ def test_a_missing_squad_still_blocks_the_player_universe():
 
 
 @pytest.mark.unit
-def test_player_universe_stays_closed_while_evidence_gaps_remain():
-    """`player_universe_evidence_gaps` is a different signal from raw keys and
-    must keep blocking the PLAYER phase regardless of which endpoints are
-    pending — and only that phase (#1351, решение 8)."""
+def test_player_universe_stays_open_with_evidence_gaps_recorded():
+    """`player_universe_evidence_gaps` stays recorded as an explicit marker
+    while allowing the player phase to collect available players."""
     plan = replace(
         _plan_with_missing("referee_profile"),
         player_universe_evidence_gaps=("participants omitted team 42",),
     )
     assert plan.match_phase_ready is True
-    assert plan.player_universe_ready is False
+    assert plan.player_universe_ready is True
+    assert plan.player_universe_evidence_gaps == ("participants omitted team 42",)
 
 
 @pytest.mark.unit
@@ -4117,7 +4116,7 @@ def test_player_universe_gap_does_not_block_the_season_or_match_phase(tmp_path):
     assert committed.pending_keys == ()
     assert committed.complete is True
     assert committed.match_phase_ready is True
-    assert committed.player_universe_ready is False
+    assert committed.player_universe_ready is True
     materialized = replay_season_partition(
         engine,
         committed,
@@ -4126,8 +4125,7 @@ def test_player_universe_gap_does_not_block_the_season_or_match_phase(tmp_path):
     )
     assert materialized.schedule_rows
     assert transport.calls == 0
-    with pytest.raises(SeasonPlanningError, match="evidence is incomplete"):
-        squad_player_ids(raw_store, committed)
+    assert squad_player_ids(raw_store, committed)
 
 
 @pytest.mark.unit

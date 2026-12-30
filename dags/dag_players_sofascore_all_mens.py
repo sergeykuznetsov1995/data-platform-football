@@ -1,6 +1,6 @@
 """Player profiles of every closed adult-men SofaScore scope (lane P, #1374).
 
-Seven times a day the lane takes tournament-seasons the history lane has
+Every scheduled run the lane takes tournament-seasons the history lane has
 already CLOSED — every match committed to Bronze, which is exactly what the
 players phase of the scope cycle demands — and buys their player profiles on
 the lane's own gateway (``sofascore_gw_players``) and its own Airflow pool
@@ -14,13 +14,11 @@ denominator (#1353) decides — a ``queue_priority 0`` tournament is never
 planned and every core scope of every year ranks before any disputed one
 (``state.plan_players_batch``).
 
-The cadence runs during 06:05-17:05 UTC (avoiding Sunday 05:00-06:00 UTC
-manifest maintenance, the 01:20-02:55 UTC night Trino crunch, 03:00 UTC
-compaction, and the 20:10-21:30 UTC backup/restore window).  Delivery stays
-dynamic and outside this DAG — the overnight quiet interval after 17:05 UTC
-leaves >=5 h of clear air for ``auto_deliver.sh`` under both current and
-deconflicted refresh schedules.  ``max_active_runs=1`` and ``catchup=False``
-prevent overlapping runs if a slow batch hits retries.
+The cadence runs 17 times/day across nearly 24 h (avoiding 01:00-03:59 UTC
+night Trino crunch/compaction, Sunday 05:00-06:00 UTC manifest maintenance,
+and the 20:00-21:59 UTC backup/restore window).  Manual/rare-window delivery
+replaces the former 13 h overnight idle gap.  ``max_active_runs=1`` and
+``catchup=False`` prevent overlapping runs if a slow batch hits retries.
 """
 
 from __future__ import annotations
@@ -69,17 +67,16 @@ WORKLOAD_ARTIFACT = os.environ.get(
     "/opt/airflow/runtime/sofascore/proxy_budget_canary.json",
 )
 
-# The lane's own timings.  Seven runs/day (06:05, 07:05, 09:05, 11:05, 13:05,
-# 15:05, 17:05 UTC) raise throughput from 12 to up to 21 scopes/day (+75%,
-# adding only ~27 bronze.sofascore_schedule reads/day well within the 1,440/day
-# Trino load-meter limit #2127) while staying strictly clear of Sunday
-# 05:00-06:00 UTC manifest maintenance, 01:20-02:55 UTC Trino crunch, 03:00 UTC
-# compaction, and 20:10-21:30 UTC backup/restore drill (even at p90=111 min or
-# an isolated 145 min max run, the final 17:05 batch finishes by <=19:30 UTC,
-# leaving >=300 min overnight clear air for dynamic auto_deliver.sh).
+# Stage 1 speedup: 17 runs/day (eliminates the former 13 h overnight idle gap)
+# while staying clear of 01:00-03:59 UTC Trino crunch/compaction, Sunday
+# 05:00-06:00 UTC manifest maintenance, and 20:00-21:59 UTC backup/restore.
+# Overridable via SOFASCORE_PLAYERS_SCHEDULE.
 # ``max_active_runs=1`` + ``catchup=False`` prevent overlap, and the 4.5 h
 # dagrun_timeout still holds the full worst-case batch plus booking reserve.
-PLAYERS_SCHEDULE = "5 6,7,9,11,13,15,17 * * *"
+PLAYERS_SCHEDULE = os.environ.get(
+    "SOFASCORE_PLAYERS_SCHEDULE",
+    "5 0,4,6,7,8,9,10,11,12,13,14,15,16,17,18,22,23 * * *",
+)
 PLAYERS_DAGRUN_TIMEOUT = timedelta(hours=4, minutes=30)
 # Scopes run in parallel waves of ``PLAYERS_MAX_ACTIVE_TASKS`` (default 3), and a
 # scope may be attempted twice (``retries=1``), so the window has to hold BOTH

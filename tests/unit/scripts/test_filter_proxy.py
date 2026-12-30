@@ -473,11 +473,11 @@ def test_sofascore_has_a_dedicated_production_metered_proxy_service():
         # Каждая полоса арендует прокси у СВОЕГО шлюза: общий lease-url свёл бы
         # три полосы обратно в один слот аренды — дефект, который чинит #1244.
         assert command[command.index("--lease-proxy-url") + 1] == f"http://{name}:8900", name
-        # Wave A lease concurrency ceilings by lane (#1365).
+        # Stage 1 lease concurrency ceilings by lane (players + heatmaps = 5).
         expected_leases = {
             "sofascore_proxy_filter": ":-2}",
             "sofascore_gw_history": ":-3}",
-            "sofascore_gw_players": ":-3}",
+            "sofascore_gw_players": ":-5}",
         }[name]
         assert command[command.index("--max-active-leases") + 1].endswith(expected_leases), name
         # Isolation contract: the contour's own EXTERNAL network (the isolated

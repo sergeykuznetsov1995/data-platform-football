@@ -302,8 +302,8 @@ def test_deploy_passes_the_new_release_to_compose_even_with_a_stale_shell_enviro
     assert [a.split()[5] for a in restored] == [
         "ingest_scraper_pool", "sofascore_history_pool", "sofascore_players_pool"
     ], pools
-    # Wave A defaults: актуалка=2, история=3, игроки=3.
-    assert [a.split()[6] for a in restored] == ["2", "3", "3"], pools
+    # Stage 1 defaults: актуалка=2, история=3, игроки+карты=4.
+    assert [a.split()[6] for a in restored] == ["2", "3", "4"], pools
     assert min(args.index(a) for a in restored) > last_compose
     preflights = [
         line for line in (state_dir / "host-python.log").read_text(encoding="utf-8").splitlines()
@@ -530,9 +530,9 @@ def test_deploy_restores_refresh_and_names_the_step_when_a_late_step_fails(
         if a.startswith("exec sofascore-airflow-scheduler airflow pools set ")
     ]
     assert pools[0] == ["sofascore_history_pool", "0"], pools
-    assert pools[-2:] == [["sofascore_history_pool", "3"], ["sofascore_players_pool", "3"]], pools
+    assert pools[-2:] == [["sofascore_history_pool", "3"], ["sofascore_players_pool", "4"]], pools
     assert f"sofascore_history_pool restored to 3 slots" in log
-    assert f"sofascore_players_pool restored to 3 slots" in log
+    assert f"sofascore_players_pool restored to 4 slots" in log
 
 
 @pytest.mark.unit
@@ -728,7 +728,7 @@ def test_deploy_gives_up_honestly_when_the_contour_never_goes_idle(tmp_path: Pat
     ]
     assert pools == [
         ["sofascore_history_pool", "0"], ["sofascore_players_pool", "0"],
-        ["sofascore_history_pool", "3"], ["sofascore_players_pool", "3"],
+        ["sofascore_history_pool", "3"], ["sofascore_players_pool", "4"],
     ], pools
     # Контур занят — значит НИЧЕГО не изменилось: обе кампании работают дальше.
     assert (r.state_dir / f"paused_{REFRESH}").read_text().strip() == "f"
@@ -984,7 +984,7 @@ def test_a_running_players_lane_holds_the_deploy_without_the_breaker(tmp_path: P
     ]
     assert pools == [
         ["sofascore_history_pool", "0"], ["sofascore_players_pool", "0"],
-        ["sofascore_history_pool", "3"], ["sofascore_players_pool", "3"],
+        ["sofascore_history_pool", "3"], ["sofascore_players_pool", "4"],
     ], pools
     assert not (r.state_dir / f"paused_{PLAYERS}").exists(), "полоса не паузится"
 
@@ -1011,7 +1011,7 @@ def test_a_parked_players_retry_blocks_the_drain_and_is_never_broken(tmp_path: P
     ]
     assert pools == [
         ["sofascore_history_pool", "0"], ["sofascore_players_pool", "0"],
-        ["sofascore_history_pool", "3"], ["sofascore_players_pool", "3"],
+        ["sofascore_history_pool", "3"], ["sofascore_players_pool", "4"],
     ], pools
 
 
@@ -1029,7 +1029,7 @@ def test_a_green_deploy_drains_the_players_pool_and_never_touches_its_pause(tmp_
     assert pools == [
         ["sofascore_history_pool", "0"], ["sofascore_players_pool", "0"],
         ["ingest_scraper_pool", "2"], ["sofascore_history_pool", "3"],
-        ["sofascore_players_pool", "3"],
+        ["sofascore_players_pool", "4"],
     ], pools
     assert not [a for a in r.args if f"airflow dags " in a and PLAYERS in a], r.args
     assert not (r.state_dir / f"paused_{PLAYERS}").exists()
@@ -1048,17 +1048,19 @@ def test_a_failed_players_drain_still_restores_the_history_pool(tmp_path: Path) 
     assert "sofascore_history_pool restored to 3 slots" in r.log
     assert (
         "MANUAL ACTION REQUIRED: sofascore_players_pool left drained — "
-        "airflow pools set sofascore_players_pool 3 'SofaScore players lane'" in r.log
+        "airflow pools set sofascore_players_pool 4 'SofaScore players lane'" in r.log
     ), r.log
 
 
 @pytest.mark.unit
-def test_the_recipe_waits_for_the_players_lane_but_never_pauses_it() -> None:
-    """Текст рецепта: полоса игроков в строке опроса (задачи и припаркованный повтор),
-    в осушении — рядом с историей, но не в паузах, не в ломателе и не в wait_idle."""
+def test_the_recipe_waits_for_the_players_and_heatmaps_lanes() -> None:
+    """Текст рецепта: полосы игроков и тепловых карт в строке опроса (DRAIN_ROW),
+    тепловые карты ставятся на паузу и восстанавливаются, полоса игроков паузится
+    только при отсутствии активного DagRun (не обрывая validate/finalize)."""
     text = (DEPLOY / "deploy.sh").read_text(encoding="utf-8")
     assert 'set_pool "$PLAYERS_POOL" 0' in text
     assert "PLAYERS_POOL=sofascore_players_pool" in text
+    assert "HEATMAPS=dag_heatmaps_sofascore_all_mens" in text
     drain_row = text.split('DRAIN_ROW=$($PSQL "', 1)[1]
     counted = re.search(
         r"count\(\*\) FROM task_instance WHERE dag_id IN \(([^)]+)\)"
@@ -1066,13 +1068,37 @@ def test_the_recipe_waits_for_the_players_lane_but_never_pauses_it() -> None:
         drain_row,
     )
     assert set(counted.group(1).split(",")) == {
-        "'$DAILY'", "'$REFRESH'", "'$MAINT'", "'$COMPACT'", "'$PLAYERS'"
+        "'$DAILY'", "'$REFRESH'", "'$MAINT'", "'$COMPACT'", "'$PLAYERS'", "'$HEATMAPS'"
     }, counted.group(1)
     assert '"0|0|0|0|0|0"' in text
     wait_idle = text.split("wait_idle() {", 1)[1].split("\n}\n", 1)[0]
     assert "$PLAYERS" not in wait_idle
     restore = text.split('STEP="restore-pause"', 1)[1]
-    assert "$PLAYERS" not in restore
+    assert "restore_heatmaps_pause" in restore
+    assert "restore_players_pause" in restore
+
+
+@pytest.mark.unit
+def test_deploy_pauses_and_restores_heatmaps_and_idle_players(tmp_path: Path) -> None:
+    """Ручной выкат паузит тепловые карты и простаивающих игроков до ожидания и возвращает
+    оба DAG после него; релиз с dag_heatmaps_sofascore_all_mens требует 5 активных core DAG."""
+    heatmaps = "dag_heatmaps_sofascore_all_mens"
+    def _pre(rt: Path) -> None:
+        st = rt.parent / "stub-state"
+        (st / f"paused_{heatmaps}").write_text("f\n")
+        (st / f"paused_{PLAYERS}").write_text("f\n")
+        (st / "active_count").write_text("5\n")
+        rel = next((rt.parent / "releases").glob("release-*"))
+        _write(rel / "dags" / f"{heatmaps}.py", "# stub\n")
+
+    r = _deploy(tmp_path, idle_wait="600", world=dict(scope_state="scheduled", scope_try=1), pre=_pre)
+    assert r.proc.returncode == 0, r.out
+    assert (r.state_dir / f"paused_{heatmaps}").read_text().strip() == "f"
+    assert (r.state_dir / f"paused_{PLAYERS}").read_text().strip() == "f"
+    pause_hm = r.args.index(f"exec sofascore-airflow-scheduler airflow dags pause {heatmaps}")
+    pause_pl = r.args.index(f"exec sofascore-airflow-scheduler airflow dags pause {PLAYERS}")
+    first_poll = next(i for i, a in enumerate(r.args) if "state IN ('scheduled','up_for_retry')" in a)
+    assert pause_hm < first_poll and pause_pl < first_poll, r.args
 
 
 @pytest.mark.unit
@@ -1087,7 +1113,8 @@ def test_the_core_dag_count_is_derived_from_the_list_in_both_recipes() -> None:
     postdeploy = (DEPLOY / "postdeploy_checks.sh").read_text(encoding="utf-8")
     contour = re.search(r"^CONTOUR_DAGS=\((.*)\)$", postdeploy, re.M).group(1)
     assert contour.split() == [
-        "dag_ingest_sofascore", HIST, REFRESH, PLAYERS, MAINT, COMPACT,
+        "dag_ingest_sofascore", HIST, REFRESH, PLAYERS,
+        "dag_heatmaps_sofascore_all_mens", MAINT, COMPACT,
         "dag_replay_sofascore_raw",
     ], contour
     assert '"$CONTOUR_DAGS_N DAG контура активны"' in postdeploy
@@ -1678,7 +1705,7 @@ def _postdeploy_stub(bin_dir: Path, mounts_file: Path) -> None:
               done
               echo "$n" ;;
             *"pool='sofascore_history_pool'"*) echo 3 ;;
-            *"pool='sofascore_players_pool'"*) echo 3 ;;
+            *"pool='sofascore_players_pool'"*) echo 4 ;;
             *"pool='ingest_scraper_pool'"*) echo 2 ;;
             *slot_pool*) echo 1 ;;
             *) echo "dag|f|t" ;;
@@ -1720,6 +1747,7 @@ ACTIVE_DAG_ROSTER = (
     "dag_refresh_sofascore_all_mens",
     "dag_ingest_sofascore",
     "dag_players_sofascore_all_mens",
+    "dag_heatmaps_sofascore_all_mens",
     "dag_replay_sofascore_raw",
     "dag_sofascore_manifest_maintenance",
     "dag_sofascore_schedule_maintenance",
@@ -1844,7 +1872,7 @@ def test_postdeploy_passes_only_when_every_mount_pair_matches(tmp_path: Path) ->
     proc = _run_postdeploy(tmp_path, scheduler, gateways)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "ПРИЁМКА: ок" in proc.stdout
-    assert "✓ 7 DAG контура активны" in proc.stdout, proc.stdout
+    assert "✓ 8 DAG контура активны" in proc.stdout, proc.stdout
     # Три полосы проверяются целиком: health, пулы, сторожа.
     for container in GATEWAY_CONTAINERS:
         assert f"✓ {container} healthy" in proc.stdout, proc.stdout
@@ -1859,12 +1887,13 @@ def test_postdeploy_passes_only_when_every_mount_pair_matches(tmp_path: Path) ->
         assert f"✓ {unit} active" in proc.stdout, proc.stdout
         assert f"✓ {unit} --container {container}" in proc.stdout, proc.stdout
     for pool, slots in (
-        ("ingest_scraper_pool", 2), ("sofascore_history_pool", 3), ("sofascore_players_pool", 3)
+        ("ingest_scraper_pool", 2), ("sofascore_history_pool", 3), ("sofascore_players_pool", 4)
     ):
         assert f"✓ пул {pool} slots={slots}" in proc.stdout, proc.stdout
-    # #1374: контур — семь DAG, полоса игроков в их числе; её состояния ещё может
-    # не быть (прогонов не было) — это диагностика, а не провал выката.
-    assert "✓ 7 DAG контура активны" in proc.stdout, proc.stdout
+    # #1374/#1373: контур — восемь DAG (полосы игроков и тепловых карт в их числе);
+    # их состояния ещё может не быть (прогонов не было) — это диагностика, а не провал.
+    assert "✓ 8 DAG контура активны" in proc.stdout, proc.stdout
+    assert "heatmaps-checkpoint.json ещё нет — прогонов полосы не было" in proc.stdout, proc.stdout
     assert "players-state.json ещё нет — прогонов полосы не было" in proc.stdout, proc.stdout
     assert "players-results файлов: 0" in proc.stdout, proc.stdout
 

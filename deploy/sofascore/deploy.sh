@@ -2,15 +2,17 @@
 # Выкат замороженного дерева на контур SofaScore (проекты sofascore-airflow / sofascore-gw).
 # Использование: bash deploy/sofascore/deploy.sh <release-root> [old-release-root]
 # Предпосылки: окно вне 13:55–15:35 UTC; свободный замок выката (SOFASCORE_DEPLOY_LOCK);
-#   шаг drain осушает пулы истории и полосы игроков (#1374), паузит актуалку и обслуживание
-#   манифеста и ждёт завершения того прогона истории, который НАЧАЛ платную работу (история
-#   при этом остаётся распаущенной — иначе не отработает validate_historical_scope и
-#   оплаченный скоуп не будет засчитан); припарковавшийся в осушённом пуле повтор скоупа шаг
-#   переводит в failed сам (drain_breaker.py) — иначе прогон висит вечно и выкат ждёт сам
-#   себя; полосу игроков не паузим и её скоупы не ломаем: активный DagRun или
+#   шаг drain осушает пулы истории и полосы игроков (#1374), паузит актуалку, тепловые карты
+#   (#1373) и обслуживание манифеста и ждёт завершения того прогона истории, который НАЧАЛ
+#   платную работу (история при этом остаётся распаущенной — иначе не отработает
+#   validate_historical_scope и оплаченный скоуп не будет засчитан); припарковавшийся в
+#   осушённом пуле повтор скоупа шаг переводит в failed сам (drain_breaker.py) — иначе прогон
+#   висит вечно и выкат ждёт сам себя; активный DagRun полосы игроков не паузим на лету
+#   (чтобы доигрались validate/finalize), а паузим его сразу при отсутствии активного прогона;
 #   припаркованный повтор безопасно блокирует выкат до восстановления пула;
-#   актуалка после выката возвращается в прежнее состояние, обслуживание манифеста —
-#   при ручном запуске (из автомата ночной доставки паузу снимает сам автомат).
+#   актуалка после выката возвращается в прежнее состояние, обслуживание манифеста,
+#   компакция, тепловые карты и (если паузили) полоса игроков — при ручном запуске
+#   (из автомата ночной доставки паузу снимает сам автомат).
 # Переменные — из $SOFASCORE_ENV_FILE (по умолчанию /etc/data-platform/sofascore.env);
 #   скрипт сам переписывает в нём SOFASCORE_RELEASE_ROOT / _PROXY_BUDGET_ARTIFACT_HOST / _ID —
 #   этот файл и есть единственный источник «какое дерево в бою» (compose, сторож, приёмка).
@@ -59,12 +61,14 @@ HIST=dag_backfill_sofascore_all_mens
 REFRESH=dag_refresh_sofascore_all_mens
 DAILY=dag_ingest_sofascore
 PLAYERS=dag_players_sofascore_all_mens
+HEATMAPS=dag_heatmaps_sofascore_all_mens
 MAINT=dag_sofascore_manifest_maintenance
 COMPACT=dag_sofascore_schedule_maintenance
-# Ядро контура (#1374): счёт для сверки здоровья планировщика ниже выводится ИЗ списка —
-# литерал рядом разъехался бы молча, и каждое свежее дерево встречало бы «expected N active
-# core DAGs» всю ночь.
+# Ядро контура (#1374, #1373): счёт для сверки здоровья планировщика ниже выводится ИЗ
+# списка — литерал рядом разъехался бы молча. Тепловые карты добавляются только для
+# релизов, которые везут dag_heatmaps_sofascore_all_mens.py (обратная совместимость).
 CORE_DAGS="$DAILY $HIST $REFRESH $PLAYERS"
+[ -f "$RELEASE/dags/$HEATMAPS.py" ] && CORE_DAGS="$CORE_DAGS $HEATMAPS"
 CORE_DAGS_SQL=$(for d in $CORE_DAGS; do printf "'%s'," "$d"; done); CORE_DAGS_SQL=${CORE_DAGS_SQL%,}
 CORE_DAGS_N=$(set -- $CORE_DAGS; echo $#)
 # Один источник имени пула на set_pool, предикат ожидания и ломатель: разъехавшись, они
@@ -95,7 +99,7 @@ set_pool() {  # set_pool <name> <slots> <description>
 # гонку с ручным выкатом (второй выкат прочитал бы осушённый 0 и «восстановил» пул в 0).
 REFRESH_SLOTS="${SOFASCORE_REFRESH_POOL_SLOTS:-2}"
 HISTORY_SLOTS="${SOFASCORE_HISTORY_POOL_SLOTS:-3}"
-PLAYERS_SLOTS="${SOFASCORE_PLAYERS_POOL_SLOTS:-3}"
+PLAYERS_SLOTS="${SOFASCORE_PLAYERS_POOL_SLOTS:-4}"
 wait_idle() {  # wait_idle <секунд>; 0 — контур свободен, 1 — потолок исчерпан
   # Потолок держится по ЧАСАМ, а не по сумме sleep: каждая итерация делает два запроса к
   # метабазе с таймаутом до SOFASCORE_DEPLOY_METADB_TIMEOUT секунд каждый, и на недоступной
@@ -281,7 +285,15 @@ wait_drained() {  # wait_drained <секунд>; 0 — контур осушён
     # полосы игроков. Одним, а не шестью: рваное чтение показало бы контур свободным по
     # числам из разных моментов. Пустой ответ (метабаза недоступна / timeout) — это «не
     # знаю», а не «свободно».
-    DRAIN_ROW=$($PSQL "SELECT (SELECT count(*) FROM dag_run WHERE dag_id IN ('$DAILY','$PLAYERS') AND state IN ('queued','running')), (SELECT count(*) FROM task_instance WHERE dag_id IN ('$DAILY','$REFRESH','$MAINT','$COMPACT','$PLAYERS') AND state IN ('queued','running')), (SELECT count(*) FROM dag_run WHERE dag_id='$HIST' AND run_id='$HIST_RUN' AND state IN ('queued','running')), (SELECT count(*) FROM task_instance WHERE dag_id='$HIST' AND state IN ('queued','running')), (SELECT count(*) FROM task_instance WHERE dag_id='$HIST' AND run_id='$HIST_RUN' AND task_id='run_historical_scope' AND map_index>=0 AND pool='$HIST_POOL' AND state IN ('scheduled','up_for_retry')), (SELECT count(*) FROM task_instance ti JOIN dag_run dr ON ti.dag_id=dr.dag_id AND ti.run_id=dr.run_id WHERE ti.dag_id='$PLAYERS' AND dr.state IN ('queued','running') AND ti.pool='$PLAYERS_POOL' AND ti.state IN ('scheduled','up_for_retry'));" || true)
+    DRAIN_ROW=$($PSQL "SELECT (SELECT count(*) FROM dag_run WHERE dag_id IN ('$DAILY','$PLAYERS') AND state IN ('queued','running')), (SELECT count(*) FROM task_instance WHERE dag_id IN ('$DAILY','$REFRESH','$MAINT','$COMPACT','$PLAYERS','$HEATMAPS') AND state IN ('queued','running')), (SELECT count(*) FROM dag_run WHERE dag_id='$HIST' AND run_id='$HIST_RUN' AND state IN ('queued','running')), (SELECT count(*) FROM task_instance WHERE dag_id='$HIST' AND state IN ('queued','running')), (SELECT count(*) FROM task_instance WHERE dag_id='$HIST' AND run_id='$HIST_RUN' AND task_id='run_historical_scope' AND map_index>=0 AND pool='$HIST_POOL' AND state IN ('scheduled','up_for_retry')), (SELECT count(*) FROM task_instance ti JOIN dag_run dr ON ti.dag_id=dr.dag_id AND ti.run_id=dr.run_id WHERE ti.dag_id='$PLAYERS' AND dr.state IN ('queued','running') AND ti.pool='$PLAYERS_POOL' AND ti.state IN ('scheduled','up_for_retry'));" || true)
+    if [ "$PLAYERS_WAS_PAUSED" = "f" ] && [ -z "$PLAYERS_PAUSED_BY_DEPLOY" ] && [ -n "$DRAIN_ROW" ]; then
+      local p_runs
+      p_runs=$(printf '%s' "$DRAIN_ROW" | cut -d'|' -f1)
+      if [ "$p_runs" = "0" ]; then
+        PLAYERS_PAUSED_BY_DEPLOY=1
+        pause_dag "$PLAYERS"
+      fi
+    fi
     [ "${DRAIN_ROW:-x}" = "0|0|0|0|0|0" ] && return 0
     parked=$(printf '%s' "$DRAIN_ROW" | cut -d'|' -f5)
     case "$parked" in ''|*[!0-9]*) parked=0 ;; esac
@@ -425,7 +437,8 @@ pause_dag() {
 }
 # Любой аварийный выход после паузы: вернуть актуалку в прежнее состояние и сказать,
 # на каком шаге встали (история остаётся на паузе, как и при штатном выкате).
-REFRESH_WAS_PAUSED=""; HIST_WAS_PAUSED=""; MAINT_WAS_PAUSED=""; COMPACT_WAS_PAUSED=""; POOL_DRAINED=""
+REFRESH_WAS_PAUSED=""; HIST_WAS_PAUSED=""; MAINT_WAS_PAUSED=""; COMPACT_WAS_PAUSED=""
+HEATMAPS_WAS_PAUSED=""; PLAYERS_WAS_PAUSED=""; PLAYERS_PAUSED_BY_DEPLOY=""; POOL_DRAINED=""
 # Паузу обслуживания манифеста возвращает тот, кто снял снимок: ручной запуск — здесь,
 # запуск из автомата (задан SOFASCORE_DEPLOY_LOCK_FD) — сам автомат, после приёмки или
 # отката. Иначе на разрушительном пути (откат вторым тиком) обслуживание оказалось бы
@@ -462,6 +475,34 @@ restore_compact_pause() {
   log "MANUAL ACTION REQUIRED: $COMPACT is still paused — unpause it by hand"
   return 1
 }
+restore_heatmaps_pause() {
+  [ "$HEATMAPS_WAS_PAUSED" = "f" ] || return 0
+  if [ -n "${SOFASCORE_DEPLOY_LOCK_FD:-}" ]; then
+    log "$HEATMAPS остаётся на паузе — её вернёт автомат ночной доставки (was paused=$HEATMAPS_WAS_PAUSED)"
+    return 0
+  fi
+  docker exec sofascore-airflow-scheduler airflow dags unpause "$HEATMAPS" >> "$LOG" 2>&1
+  if [ "$(is_paused "$HEATMAPS")" = "f" ]; then
+    log "$HEATMAPS unpaused back"
+    return 0
+  fi
+  log "MANUAL ACTION REQUIRED: $HEATMAPS is still paused — unpause it by hand"
+  return 1
+}
+restore_players_pause() {
+  [ -n "$PLAYERS_PAUSED_BY_DEPLOY" ] && [ "$PLAYERS_WAS_PAUSED" = "f" ] || return 0
+  if [ -n "${SOFASCORE_DEPLOY_LOCK_FD:-}" ]; then
+    log "$PLAYERS остаётся на паузе — её вернёт автомат ночной доставки (was paused=$PLAYERS_WAS_PAUSED)"
+    return 0
+  fi
+  docker exec sofascore-airflow-scheduler airflow dags unpause "$PLAYERS" >> "$LOG" 2>&1
+  if [ "$(is_paused "$PLAYERS")" = "f" ]; then
+    log "$PLAYERS unpaused back"
+    return 0
+  fi
+  log "MANUAL ACTION REQUIRED: $PLAYERS is still paused — unpause it by hand"
+  return 1
+}
 STEP="start"
 on_exit() {
   local rc=$? state
@@ -494,6 +535,8 @@ on_exit() {
   fi
   restore_maint_pause
   restore_compact_pause
+  restore_heatmaps_pause
+  restore_players_pause
   if [ "$REFRESH_WAS_PAUSED" = "f" ]; then
     # Сначала штатно через scheduler; если он сам лежит (упал recreate/health) —
     # напрямую в метабазе контура одной строкой (то же, что делает `airflow dags unpause`).
@@ -569,7 +612,11 @@ HIST_WAS_PAUSED=$(is_paused "$HIST")
 MAINT_WAS_PAUSED=$(is_paused "$MAINT")
 COMPACT_WAS_PAUSED=$(is_paused "$COMPACT")
 case "$COMPACT_WAS_PAUSED" in t|f|'') ;; *) log "cannot read $COMPACT pause"; exit 7 ;; esac
-log "drain: $HIST_POOL/$PLAYERS_POOL -> 0 slots, pause $REFRESH (was paused=$REFRESH_WAS_PAUSED) и $MAINT (was paused=$MAINT_WAS_PAUSED), wait up to ${IDLE_WAIT}s"
+HEATMAPS_WAS_PAUSED=$(is_paused "$HEATMAPS")
+case "$HEATMAPS_WAS_PAUSED" in t|f|'') ;; *) log "cannot read $HEATMAPS pause"; exit 7 ;; esac
+PLAYERS_WAS_PAUSED=$(is_paused "$PLAYERS")
+case "$PLAYERS_WAS_PAUSED" in t|f|'') ;; *) log "cannot read $PLAYERS pause"; exit 7 ;; esac
+log "drain: $HIST_POOL/$PLAYERS_POOL -> 0 slots, pause $REFRESH (was paused=$REFRESH_WAS_PAUSED), $MAINT (was paused=$MAINT_WAS_PAUSED), $HEATMAPS (was paused=$HEATMAPS_WAS_PAUSED), wait up to ${IDLE_WAIT}s"
 # POOL_DRAINED — ДО первого set_pool: обрыв между двумя set_pool оставил бы вторую полосу
 # осушённой без возврата (вернуть не осушенное — безопасно, это и есть штатные слоты).
 POOL_DRAINED=1
@@ -578,6 +625,14 @@ set_pool "$PLAYERS_POOL" 0 'SofaScore players lane (drained for deploy)'
 pause_dag "$REFRESH"
 pause_dag "$MAINT"
 [ -z "$COMPACT_WAS_PAUSED" ] || pause_dag "$COMPACT"
+[ -z "$HEATMAPS_WAS_PAUSED" ] || pause_dag "$HEATMAPS"
+if [ "$PLAYERS_WAS_PAUSED" = "f" ]; then
+  players_active=$($PSQL "SELECT count(*) FROM dag_run WHERE dag_id='$PLAYERS' AND state IN ('queued','running');" || true)
+  if [ "${players_active:-x}" = "0" ]; then
+    PLAYERS_PAUSED_BY_DEPLOY=1
+    pause_dag "$PLAYERS"
+  fi
+fi
 # `|| true` внутри hist_scope_row обязателен: без него отказ метабазы под `set -e` вышел бы
 # кодом timeout (124), а для автомата 124 — это «таймаут доставки», то есть полный откат
 # боя, которого не было.
@@ -718,6 +773,8 @@ STEP="restore-pause"
 pause_dag "$HIST"
 restore_maint_pause || exit 7
 restore_compact_pause || exit 7
+restore_heatmaps_pause || exit 7
+restore_players_pause || exit 7
 if [ "$REFRESH_WAS_PAUSED" = "f" ]; then
   docker exec sofascore-airflow-scheduler airflow dags unpause "$REFRESH" >> "$LOG" 2>&1
   [ "$(is_paused "$REFRESH")" = "f" ] || { log "$REFRESH did not unpause"; exit 7; }

@@ -1324,3 +1324,24 @@ def test_source_has_no_players_writes_terminal_players_json_and_runs_zero_dq(
     assert result["status"] == "success"
     assert seen_dq["require_complete"] is False
     assert seen_dq["phases"][0]["fallback_reason"] == "no_players_in_source"
+
+
+def test_phase_report_forwards_player_universe_source_incompleteness_markers(tmp_path):
+    """Stage 1: top-level player_universe_gaps and source_incomplete survive _phase_report."""
+    output = tmp_path / "players.json"
+    output.write_text(
+        json.dumps(
+            {
+                "errors": [],
+                "traffic": {"request_count": 4, "endpoint_completeness": 1.0},
+                "player_universe_gaps": ["participants omitted scheduled team ids: 42"],
+                "source_incomplete": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = cycle._phase_report(output)
+
+    assert report["player_universe_gaps"] == 1
+    assert report["source_incomplete"] is True

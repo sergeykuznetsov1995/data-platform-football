@@ -48,20 +48,20 @@ MINI_DAGS = (
 GATEWAY_LANES = {
     "sofascore_proxy_filter": {
         "container": "sofascore_gw_951",
-        "budget": "${SOFASCORE_PROXY_DAILY_BUDGET_MB:-600}",
+        "budget": "${SOFASCORE_PROXY_DAILY_BUDGET_MB:-400}",
         "leases": "${SOFASCORE_PROXY_MAX_ACTIVE_LEASES:-2}",
         "state": "${SOFASCORE_GATEWAY_STATE_HOST_DIR:?",
     },
     "sofascore_gw_history": {
         "container": "sofascore_gw_history",
-        "budget": "${SOFASCORE_HISTORY_GW_DAILY_BUDGET_MB:-2000}",
+        "budget": "${SOFASCORE_HISTORY_GW_DAILY_BUDGET_MB:-1500}",
         "leases": "${SOFASCORE_HISTORY_GW_MAX_ACTIVE_LEASES:-3}",
         "state": "${SOFASCORE_HISTORY_GW_STATE_HOST_DIR:?",
     },
     "sofascore_gw_players": {
         "container": "sofascore_gw_players",
-        "budget": "${SOFASCORE_PLAYERS_GW_DAILY_BUDGET_MB:-400}",
-        "leases": "${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-3}",
+        "budget": "${SOFASCORE_PLAYERS_GW_DAILY_BUDGET_MB:-1100}",
+        "leases": "${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-5}",
         "state": "${SOFASCORE_PLAYERS_GW_STATE_HOST_DIR:?",
     },
 }
@@ -209,7 +209,7 @@ def test_airflow_compose_pins_the_live_scheduler_shape() -> None:
     init = "\n".join(cfg["services"]["airflow-init"]["command"])
     assert 'airflow pools set \'ingest_scraper_pool\' "${SOFASCORE_REFRESH_POOL_SLOTS:-2}" ' in init
     assert 'airflow pools set \'sofascore_history_pool\' "${SOFASCORE_HISTORY_POOL_SLOTS:-3}" ' in init
-    assert 'airflow pools set \'sofascore_players_pool\' "${SOFASCORE_PLAYERS_POOL_SLOTS:-3}" ' in init
+    assert 'airflow pools set \'sofascore_players_pool\' "${SOFASCORE_PLAYERS_POOL_SLOTS:-4}" ' in init
     assert "dp-backend" not in cfg["networks"]
     assert set(scheduler["networks"]) == {"sofascore-net", "dp-storage"}
     assert scheduler["deploy"]["resources"]["limits"]["memory"] == "10G"

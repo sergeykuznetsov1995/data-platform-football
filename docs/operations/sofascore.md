@@ -28,19 +28,20 @@
   видит; набор DAG контура задаёт [.airflowignore](../../deploy/sofascore/.airflowignore).
 - В бою — замороженное дерево `release-<sha8>`; активное задаёт `SOFASCORE_RELEASE_ROOT=` в
   `/etc/data-platform/sofascore.env`.
-- Семь DAG (расписания в UTC; все, кроме обслуживания манифеста, создаются на паузе):
+- Восемь DAG (расписания в UTC; все, кроме обслуживания манифеста, создаются на паузе):
 
 | DAG | Расписание | Назначение |
 | --- | --- | --- |
 | [dag_refresh_sofascore_all_mens](../../dags/dag_refresh_sofascore_all_mens.py) | `30 0,8,15 * * *` | актуалка, шлюз `gw_951` |
 | [dag_backfill_sofascore_all_mens](../../dags/dag_backfill_sofascore_all_mens.py) | `@continuous` | история, `gw_history` |
-| [dag_players_sofascore_all_mens](../../dags/dag_players_sofascore_all_mens.py) | `5 6,7,9,11,13,15,17 * * *` | профили игроков, `gw_players` |
+| [dag_players_sofascore_all_mens](../../dags/dag_players_sofascore_all_mens.py) | `5 0,4,6,7,8,9,10,11,12,13,14,15,16,17,18,22,23 * * *` | профили игроков, `gw_players` |
+| [dag_heatmaps_sofascore_all_mens](../../dags/dag_heatmaps_sofascore_all_mens.py) | `30 0,3,6,8,10,12,14,16,18,22 * * *` | тепловые карты игроков, `gw_players` |
 | [dag_ingest_sofascore](../../dags/dag_ingest_sofascore.py) | нет | ручной ingest |
 | [dag_sofascore_schedule_maintenance](../../dags/dag_sofascore_schedule_maintenance.py) | `0 3 * * *` | компакция расписаний |
 | [dag_sofascore_manifest_maintenance](../../dags/dag_sofascore_manifest_maintenance.py) | `0 5 * * 0` | обслуживание манифеста |
 | [dag_replay_sofascore_raw](../../dags/dag_replay_sofascore_raw.py) | нет | offline replay, без трафика |
 
-- Трафик ограничен суточными потолками шлюзов (600 + 2000 + 400 МБ), политика —
+- Трафик ограничен суточными потолками шлюзов (400 + 1500 + 1100 МБ = 3 ГБ/сутки), политика —
   [workload_policy.json](../../configs/sofascore/workload_policy.json). Коммиты всех полос
   сериализует общий writer-lock.
 - Доставка — ротация релиза: [freeze_release.sh](../../deploy/sofascore/freeze_release.sh) →

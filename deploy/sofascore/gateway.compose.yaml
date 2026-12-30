@@ -24,10 +24,10 @@
 # ТРИ ШЛЮЗА, ТРИ ПОЛОСЫ (#1244). Исторически до 03.09.2026 история, актуалка и дейли
 # делили один слот аренды общего шлюза (`--max-active-leases 1`) → `HTTP 429: paid-proxy
 # concurrency limit reached`. Теперь полосы разведены по своим шлюзам (текущие дефолты
-# Wave A: 2/3/3 активных аренды, суточные лимиты 600/2000/400 МБ):
-#   sofascore_proxy_filter (sofascore_gw_951) — актуалка + дейли, 600 МБ/сутки;
-#   sofascore_gw_history                      — кампания истории,  2000 МБ/сутки;
-#   sofascore_gw_players                      — полоса профилей,    400 МБ/сутки.
+# Wave A / Этап 1: 2/3/5 активных аренды, суточные лимиты 400/1500/1100 МБ):
+#   sofascore_proxy_filter (sofascore_gw_951) — актуалка + дейли,    400 МБ/сутки;
+#   sofascore_gw_history                      — кампания истории,   1500 МБ/сутки;
+#   sofascore_gw_players                      — игроки + карты,     1100 МБ/сутки.
 # Сумма дневных потолков = 3 ГБ (решение владельца 03.09). Потолки и число активных
 # аренд — переменными окружения: расширение полосы не должно править compose.
 # У КАЖДОГО шлюза свой каталог состояния: WAL/ledger рассчитаны на единственного
@@ -117,7 +117,7 @@ services:
       - --out
       - /opt/airflow/logs/sofascore_proxy_filter/bytes.json
       - --daily-budget-mb
-      - ${SOFASCORE_PROXY_DAILY_BUDGET_MB:-600}
+      - ${SOFASCORE_PROXY_DAILY_BUDGET_MB:-400}
       - --max-lease-mb
       - ${SOFASCORE_PROXY_MAX_LEASE_MB:-46}
       - --max-lease-ttl-seconds
@@ -198,7 +198,7 @@ services:
       - --out
       - /opt/airflow/logs/sofascore_proxy_filter/bytes.json
       - --daily-budget-mb
-      - ${SOFASCORE_HISTORY_GW_DAILY_BUDGET_MB:-2000}
+      - ${SOFASCORE_HISTORY_GW_DAILY_BUDGET_MB:-1500}
       - --max-lease-mb
       - ${SOFASCORE_PROXY_MAX_LEASE_MB:-46}
       - --max-lease-ttl-seconds
@@ -274,7 +274,7 @@ services:
       - --out
       - /opt/airflow/logs/sofascore_proxy_filter/bytes.json
       - --daily-budget-mb
-      - ${SOFASCORE_PLAYERS_GW_DAILY_BUDGET_MB:-400}
+      - ${SOFASCORE_PLAYERS_GW_DAILY_BUDGET_MB:-1100}
       - --max-lease-mb
       - ${SOFASCORE_PROXY_MAX_LEASE_MB:-46}
       - --max-lease-ttl-seconds
@@ -284,9 +284,9 @@ services:
       - --url-budget-bytes
       - ${SOFASCORE_PROXY_URL_BUDGET_BYTES:-2000000}
       - --max-active-leases
-      - ${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-3}
+      - ${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-5}
       - --sofascore-max-active-leases
-      - ${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-3}
+      - ${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-5}
       - --sofascore-budget-artifact
       - /opt/airflow/runtime/sofascore/proxy_budget_canary.json
       - --sofascore-discovery-dagrun-budget-bytes
