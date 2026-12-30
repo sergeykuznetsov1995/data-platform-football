@@ -1040,19 +1040,12 @@ exec /bin/date -u -d "@{_epoch(when)}" "$fmt"
 
 
 @pytest.mark.unit
-def test_the_real_deploy_sh_refuses_the_daily_window_without_touching_anything(tmp_path: Path) -> None:
-    """Контракт, на который опирается автомат (#1999): rc=3 настоящего deploy.sh — ни одного
-    вызова docker/psql (ни в шаге, ни в EXIT-trap), env-файл байт в байт прежний, замок не взят."""
-    proc, calls, before, env_file = _real_deploy(tmp_path / "window", "2026-11-01 14:30:00")
-    assert proc.returncode == 3, proc.stdout + proc.stderr
-    assert "окно дейли" in proc.stderr, proc.stderr
-    assert not calls.exists(), calls.read_text(encoding="utf-8")
-    assert env_file.read_bytes() == before
-    assert not (tmp_path / "window" / "runtime" / "deploy.lock").exists(), "до замка не дошёл"
-    # Контрольная точка: вне окна тот же запуск проходит часовой запрет и упирается в контур
-    # (заглушка docker) — значит, rc=3 выше дала именно подменённая дата, а не что-то раньше.
-    proc, calls, _, _ = _real_deploy(tmp_path / "control", "2026-11-01 12:00:00")
+def test_the_real_deploy_sh_no_longer_blocks_former_daily_window(tmp_path: Path) -> None:
+    """После отказа от окна 13:55–15:35 UTC настоящий deploy.sh не выходит с rc=3
+    и доходит до контура (заглушка docker), как и в любое другое время суток."""
+    proc, calls, _, _ = _real_deploy(tmp_path / "window", "2026-11-01 14:30:00")
     assert proc.returncode not in (0, 2, 3), proc.stdout + proc.stderr
+    assert "окно дейли" not in proc.stderr, proc.stderr
     assert calls.exists() and "docker exec" in calls.read_text(encoding="utf-8"), proc.stdout + proc.stderr
 
 

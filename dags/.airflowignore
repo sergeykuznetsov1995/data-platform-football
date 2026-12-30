@@ -11,6 +11,7 @@
 ^dag_players_sofascore_all_mens\.py$
 ^dag_heatmaps_sofascore_all_mens\.py$
 ^dag_replay_sofascore_raw\.py$
+^dag_sofascore_pipeline\.py$
 
 # Изолированный контур слоя identity (#2888, deploy/identity/airflow.compose.yaml).
 ^dag_identity_daily\.py$

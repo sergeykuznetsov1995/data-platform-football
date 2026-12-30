@@ -1,11 +1,12 @@
 # Изолированный sofascore-стек (#951/#999): монтируется поверх dags/.airflowignore
-# дерева релиза (deploy/sofascore/airflow.compose.yaml). Активны в контуре ровно семь
+# дерева релиза (deploy/sofascore/airflow.compose.yaml). Активны в контуре ровно восемь
 # DAG: dag_ingest_sofascore, dag_backfill_sofascore_all_mens,
 # dag_refresh_sofascore_all_mens, dag_players_sofascore_all_mens (#1374),
-# два мини-DAG контура — dag_sofascore_manifest_maintenance,
-# dag_sofascore_schedule_maintenance — и dag_replay_sofascore_raw (ручной оффлайн-реплей,
-# создаётся paused-on-create; лежат в dags/ репозитория; на общем scheduler'е
-# их прячет dags/.airflowignore). Триггеры дейли и её хвоста ушли с #1370.
+# dag_heatmaps_sofascore_all_mens, два мини-DAG контура —
+# dag_sofascore_manifest_maintenance, dag_sofascore_schedule_maintenance — и
+# dag_replay_sofascore_raw (ручной оффлайн-реплей, создаётся paused-on-create;
+# лежат в dags/ репозитория; на общем scheduler'е их прячет dags/.airflowignore).
+# Триггеры дейли и её хвоста ушли с #1370.
 # ВНИМАНИЕ: движок regexp здесь RE2 (не Python re) — negative lookahead (?!...)
 # НЕ поддерживается и молча игнорируется. Поэтому — явный блок-лист.
 # dag_backup_whoscored_storage.py содержит WhoScored-якорь на уровне модуля и

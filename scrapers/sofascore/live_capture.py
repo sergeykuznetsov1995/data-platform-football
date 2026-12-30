@@ -437,17 +437,36 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         return self
 
     def _new_capture(self):
-        if self._capture_factory is None:
-            from scrapers.sofascore.camoufox_capture import SofascoreCamoufoxCapture
-
-            capture_factory = SofascoreCamoufoxCapture
-        else:
-            capture_factory = self._capture_factory
         # Keep the bearer token out of URLs, exception text and browser logs.
         # The control client validates the unauthenticated proxy URL returned by
         # the filter and exposes Playwright's split credential representation.
         proxy = self._client.playwright_proxy(self._lease)
-        return capture_factory(
+        if self._capture_factory is not None:
+            return self._capture_factory(
+                proxy=proxy,
+                request_limiter=self.engine.rate_limiter.acquire,
+            )
+        from scrapers.sofascore.safari_capture import (
+            SofascoreAdaptiveCapture,
+            capture_transport_mode,
+            safari_rate_limiter,
+        )
+
+        if (
+            not self.exit_probe_enabled
+            and capture_transport_mode(os.environ) == "safari_with_fallback"
+        ):
+            limiter = getattr(self.engine, "_sofascore_safari_limiter", None)
+            if limiter is None:
+                limiter = safari_rate_limiter(os.environ)
+                self.engine._sofascore_safari_limiter = limiter
+            return SofascoreAdaptiveCapture(
+                proxy=proxy,
+                rate_limiter_obj=limiter,
+            )
+        from scrapers.sofascore.camoufox_capture import SofascoreCamoufoxCapture
+
+        return SofascoreCamoufoxCapture(
             proxy=proxy,
             request_limiter=self.engine.rate_limiter.acquire,
         )
@@ -588,6 +607,11 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                 self._broken = True
                 raise
             self._needs_rewarm = False
+            used_browser = bool(getattr(self._capture, "used_browser", True))
+            if not used_browser:
+                self._browser_started = False
+                self._browser_reported = False
+                return 0, 0
             sessions = int(self._browser_started and not self._browser_reported)
             self._browser_reported = self._browser_reported or bool(sessions)
             return sessions, 1
@@ -855,15 +879,26 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                     endpoint_path=path,
                 )
             sessions, navigations = self._ensure_capture()
+            used_browser_before = bool(getattr(self._capture, "used_browser", True))
             nav_before = int(getattr(self._capture, "_navigation_count", 0) or 0)
             record = self._capture.fetch_api_json(path)
             nav_after = int(getattr(self._capture, "_navigation_count", 0) or 0)
             navigations += max(0, nav_after - nav_before)
+            if (
+                not used_browser_before
+                and bool(getattr(self._capture, "used_browser", False))
+                and not self._browser_reported
+            ):
+                self._browser_started = True
+                sessions += 1
+                self._browser_reported = True
         except (BudgetAccountingError, ProxyBudgetExceeded):
             raise
         except BaseException as exc:
             if isinstance(exc, AnchorChallengeError) and not self._anchor_attempts:
                 self._anchor_attempts = 1
+            if bool(getattr(self._capture, "used_browser", self._browser_started)):
+                self._browser_started = True
             if self._browser_started and not self._browser_reported:
                 sessions = 1
                 self._browser_reported = True

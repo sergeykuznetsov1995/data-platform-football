@@ -519,7 +519,7 @@ def _repair_terminal_capture_status(
         return
     from scrapers.sofascore import SofaScoreScraper
     from scrapers.sofascore.adapters import project_legacy_match_status
-    from scrapers.sofascore.writer_lock import bronze_writer_lock
+    from scrapers.sofascore.writer_lock import scoped_bronze_writer_lock
 
     endpoints = ("event", "lineups", "statistics", "shotmap", "incidents")
     records = [
@@ -545,7 +545,7 @@ def _repair_terminal_capture_status(
 
     with SofaScoreScraper(leagues=[league], seasons=[season]) as scraper:
         frame = scraper._add_metadata(pd.DataFrame(rows), "match_capture_status")
-        with bronze_writer_lock():
+        with scoped_bronze_writer_lock("matches"):
             path = _save_publication(scraper, results,
                 df=frame,
                 table_name=_MATCH_CAPTURE_STATUS_TABLE,
@@ -2384,11 +2384,11 @@ def _run_match_capture(
             # Every captured frame is a delta over immutable finished matches.
             # Iceberg MERGE updates/inserts only its natural keys: no pandas
             # full-partition read, no partition rewrite, and no shrink window.
-            # One writer-lock span serializes every Bronze MERGE of the phase
-            # across processes (D5); the manifest below stays outside it.
-            from scrapers.sofascore.writer_lock import bronze_writer_lock
+            # One table-group writer-lock span serializes match Bronze commits
+            # across processes; rejected_rows and manifest use their own keys.
+            from scrapers.sofascore.writer_lock import scoped_bronze_writer_lock
 
-            with bronze_writer_lock():
+            with scoped_bronze_writer_lock("matches"):
                 if not stats_empty:
                     spath = _save_publication(scraper, results,
                         df=stats_df,
@@ -2592,7 +2592,8 @@ def _run_match_capture(
                             ].nunique()
                         )
 
-                if rejected_rows:
+            if rejected_rows:
+                with scoped_bronze_writer_lock("rejected_rows"):
                     rjpath = _save_publication(scraper, results,
                         df=_rejected_rows_frame(
                             rejected_rows,
@@ -2607,7 +2608,6 @@ def _run_match_capture(
                         natural_keys=_REJECTED_ROWS_NATURAL_KEY,
                     )
                     results["tables"].append(rjpath)
-            if rejected_rows:
                 results["rejected_rows"] = _rejected_rows_summary(rejected_rows)
 
             if pipeline_results:
@@ -2961,9 +2961,9 @@ def _run_player_capture(
                 expected_canonical_season=season_short,
             ).require()
             # D5: its own writer-lock span; the paid batch below runs unlocked.
-            from scrapers.sofascore.writer_lock import bronze_writer_lock
+            from scrapers.sofascore.writer_lock import scoped_bronze_writer_lock
 
-            with bronze_writer_lock():
+            with scoped_bronze_writer_lock("players"):
                 # #1367: every published table carries a publication receipt
                 # (the replay validator fails closed on a table without one);
                 # the universe write is the only _save_publication-shaped
@@ -3142,7 +3142,7 @@ def _run_player_capture(
                         expected_canonical_season=season_short,
                     ).require()
 
-            with bronze_writer_lock():
+            with scoped_bronze_writer_lock("players"):
                 # #1367: publication receipts for every published table —
                 # the replay validator fails closed on a receipt-less one.
                 ppath = _save_publication(
@@ -3174,7 +3174,8 @@ def _run_player_capture(
                     results["tables"].append(spath)
                     results["season_stats_rows"] = len(season_df)
                     results["season_stats_players"] = season_df["player_id"].nunique()
-                if rejected_rows:
+            if rejected_rows:
+                with scoped_bronze_writer_lock("rejected_rows"):
                     rjpath = _save_publication(
                         scraper,
                         results,
@@ -3191,7 +3192,6 @@ def _run_player_capture(
                         natural_keys=_REJECTED_ROWS_NATURAL_KEY,
                     )
                     results["tables"].append(rjpath)
-            if rejected_rows:
                 results["rejected_rows"] = _rejected_rows_summary(rejected_rows)
                 results["rejected_players"] = len(
                     {rejected.natural_key for rejected in rejected_rows}
@@ -3895,10 +3895,10 @@ def _run_season_capture_engine(
             )
 
         from contextlib import nullcontext
-        from scrapers.sofascore.writer_lock import bronze_writer_lock
+        from scrapers.sofascore.writer_lock import scoped_bronze_writer_lock
 
         use_deferred = bool(season_fields and deferred_writes is not None)
-        lock_ctx = nullcontext() if use_deferred else bronze_writer_lock()
+        lock_ctx = nullcontext() if use_deferred else scoped_bronze_writer_lock("season")
 
         # D5: both MERGEs under one writer-lock span; the manifest stays outside.
         with SofaScoreScraper(

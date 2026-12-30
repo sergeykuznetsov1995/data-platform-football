@@ -19,6 +19,7 @@ ISOLATED_ONLY_DAGS = (
     "dag_players_sofascore_all_mens.py",
     "dag_heatmaps_sofascore_all_mens.py",
     "dag_replay_sofascore_raw.py",
+    "dag_sofascore_pipeline.py",
     "dag_identity_daily.py",
     "dag_orchestrate_fotmob.py",
     "dag_collect_fotmob_players.py",

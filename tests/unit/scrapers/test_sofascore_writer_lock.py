@@ -440,3 +440,64 @@ def test_heatmaps_writer_lock_uses_dedicated_bounded_key_and_releases(monkeypatc
     (message,) = aborts
     assert str(writer_lock.HEATMAPS_WRITER_LOCK_KEY) in message
     assert "hold limit exceeded" in message
+
+
+def test_scoped_writer_lock_uses_disjoint_bounded_group_keys(monkeypatch):
+    connections = _fake_psycopg2(monkeypatch, answers=[True])
+    environ = {writer_lock.WRITER_LOCK_DSN_ENV: DSN}
+
+    groups = ("global", "heatmaps", "season", "matches", "players", "rejected_rows", "manifest")
+    keys = [writer_lock.WRITER_LOCK_GROUP_KEYS[g] for g in groups]
+    assert len(set(keys)) == len(groups)
+
+    with pytest.raises(ValueError, match="unknown SofaScore writer lock group"):
+        with writer_lock.scoped_bronze_writer_lock("unknown_group", environ):
+            pass
+
+    seen_keys = []
+    for group in ("season", "matches", "players", "rejected_rows"):
+        with writer_lock.scoped_bronze_writer_lock(group, environ) as acquired:
+            assert acquired is True
+        seen_keys.append(connections[-1][1].executed[0][1][0])
+    assert seen_keys == [
+        writer_lock.WRITER_LOCK_GROUP_KEYS[g]
+        for g in ("season", "matches", "players", "rejected_rows")
+    ]
+
+
+def test_scoped_writer_lock_delegates_to_zero_arg_monkeypatch(monkeypatch):
+    called = []
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_lock():
+        called.append(True)
+        yield True
+
+    monkeypatch.setattr(writer_lock, "bronze_writer_lock", fake_lock)
+    with writer_lock.scoped_bronze_writer_lock("matches") as acquired:
+        assert acquired is True
+    assert called == [True]
+
+
+def test_manifest_writer_lock_and_optional_behavior(monkeypatch):
+    connections = _fake_psycopg2(monkeypatch, answers=[True])
+    environ = {
+        writer_lock.WRITER_LOCK_DSN_ENV: DSN,
+        writer_lock.WRITER_LOCK_TIMEOUT_ENV: "1800",
+    }
+    with writer_lock.manifest_writer_lock(environ) as acquired:
+        assert acquired is True
+    assert connections[-1][1].executed == [
+        ("SELECT pg_try_advisory_lock(%s)", (writer_lock.MANIFEST_WRITER_LOCK_KEY,))
+    ]
+
+    with writer_lock.optional_manifest_writer_lock({}) as acquired:
+        assert acquired is False
+
+    with pytest.raises(RuntimeError, match="AIRFLOW__DATABASE__SQL_ALCHEMY_CONN is not set"):
+        with writer_lock.optional_manifest_writer_lock({"AIRFLOW_CTX_DAG_ID": "dag_ingest_sofascore"}):
+            pass
+
+    with writer_lock.optional_manifest_writer_lock({writer_lock.WRITER_LOCK_DSN_ENV: DSN}) as acquired:
+        assert acquired is True

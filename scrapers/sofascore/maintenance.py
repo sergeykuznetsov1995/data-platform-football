@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from scrapers.sofascore.writer_lock import (
     WRITER_LOCK_TIMEOUT_ENV,
     WriterLockTimeout,
-    bronze_writer_lock,
+    scoped_bronze_writer_lock,
 )
 
 logger = logging.getLogger(__name__)
@@ -216,7 +216,7 @@ def maintenance_lock():
     env[WRITER_LOCK_DSN_ENV] = make_dsn(
         _writer_lock_dsn(env), connect_timeout=10, options="-c statement_timeout=10000"
     )
-    return bronze_writer_lock(env)
+    return scoped_bronze_writer_lock("season", env)
 
 
 def measure(queries):

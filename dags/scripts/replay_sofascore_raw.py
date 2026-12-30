@@ -1360,7 +1360,7 @@ def _season_phase(
         materialize_season_partition,
         replay_season_specs,
     )
-    from scrapers.sofascore.writer_lock import bronze_writer_lock
+    from scrapers.sofascore.writer_lock import scoped_bronze_writer_lock
 
     from dags.scripts import run_sofascore_scraper as runner
 
@@ -1406,7 +1406,7 @@ def _season_phase(
         with SofaScoreScraper(
             leagues=[resolved.league],
             seasons=[resolved.canonical_season],
-        ) as scraper, bronze_writer_lock():
+        ) as scraper, scoped_bronze_writer_lock("season"):
             if materialized.schedule_rows:
                 schedule_df = scraper._add_metadata(
                     pd.DataFrame(materialized.schedule_rows), "schedule"

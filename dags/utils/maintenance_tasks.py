@@ -1072,22 +1072,25 @@ def maintain_sofascore_capture_manifest(
     ):
         raise ValueError("retention_threshold must be a positive Trino duration")
 
+    from scrapers.sofascore.writer_lock import optional_manifest_writer_lock
+
     # The default 7d retention satisfies Trino's global floor, so this task
     # owns a plain connection and never changes the orphan cleanup session.
     conn = _get_trino_connection()
     try:
         before = _sofascore_capture_manifest_stats(conn)
         logger.info("SofaScore capture manifest before lifecycle: %s", before)
-        optimize = _exec_alter(
-            conn,
-            f"ALTER TABLE {SOFASCORE_CAPTURE_MANIFEST_SQL} EXECUTE optimize",
-        )
-        expire = _exec_alter(
-            conn,
-            f"ALTER TABLE {SOFASCORE_CAPTURE_MANIFEST_SQL} "
-            "EXECUTE expire_snapshots("
-            f"retention_threshold => '{retention_threshold}')",
-        )
+        with optional_manifest_writer_lock():
+            optimize = _exec_alter(
+                conn,
+                f"ALTER TABLE {SOFASCORE_CAPTURE_MANIFEST_SQL} EXECUTE optimize",
+            )
+            expire = _exec_alter(
+                conn,
+                f"ALTER TABLE {SOFASCORE_CAPTURE_MANIFEST_SQL} "
+                "EXECUTE expire_snapshots("
+                f"retention_threshold => '{retention_threshold}')",
+            )
         after = _sofascore_capture_manifest_stats(conn)
         logger.info("SofaScore capture manifest after lifecycle: %s", after)
         result = {
