@@ -1989,3 +1989,73 @@ def test_tmapi_429_routes_feedback_with_tmapi_host_without_409_mismatch():
     assert exit_calls[0][2]['json']['status'] == 429
     assert exit_calls[0][2]['json']['challenge'] is False
     assert not any(c[1].endswith('/site-block') for c in control.calls)
+
+
+@pytest.mark.unit
+def test_web_session_rotates_lease_at_max_web_requests_but_not_for_tmapi():
+    class _LeaseCounterControlClient:
+        def __init__(self):
+            self.calls = []
+            self.lease_seq = 0
+            self.permit_seq = 0
+
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            if url.endswith('/v1/leases'):
+                self.lease_seq += 1
+                return _ControlResponse(
+                    201,
+                    dict(
+                        id=f'lease-{self.lease_seq}',
+                        token='tok',
+                        proxy_url='http://gateway:8900',
+                        max_bytes=1_000_000,
+                        expires_at=9_999_999_999,
+                    ),
+                )
+            if url.endswith('/v1/transfermarkt/request-permits/origin'):
+                self.permit_seq += 1
+                return _ControlResponse(
+                    200, dict(granted=True, permit_id=f'p-{self.permit_seq}')
+                )
+            if url.endswith('/v1/transfermarkt/request-permits/consume-origin'):
+                pid = kwargs['json']['permit_id']
+                return _ControlResponse(200, dict(consumed=True, permit_id=pid))
+            if '/v1/leases/' in url and url.endswith('/stats'):
+                return _ControlResponse(200, dict(up_bytes=10, down_bytes=20))
+            if '/v1/leases/' in url and url.endswith('/close'):
+                return _ControlResponse(200, dict(closed=True, up_bytes=10, down_bytes=20))
+            return _ControlResponse(404, dict(error='unexpected route'))
+
+        def close(self):
+            return None
+
+    control = _LeaseCounterControlClient()
+    provider = ProxyFilterLeaseProvider(
+        'http://gateway:8899',
+        control_client=control,
+        control_token=CONTROL_TOKEN,
+    )
+    client = TransfermarktHttpClient(
+        lease_provider=provider,
+        client_factory=_TlsFactory([_Response(b'{"data": []}', status=200)] * 5),
+        traffic_ledger=SharedTrafficLedger(
+            hard_provider_bytes=1_000_000, soft_provider_bytes=900_000
+        ),
+        lease_metadata=_metadata(),
+        sleep_fn=lambda _: None,
+        random_fn=lambda: 0.0,
+        max_web_requests_per_session=2,
+    )
+    try:
+        assert client.fetch('https://www.transfermarkt.com/ceapi/transferHistory/list/1', as_json=True).status is FetchStatus.OK
+        assert client.fetch('https://www.transfermarkt.com/ceapi/transferHistory/list/2', as_json=True).status is FetchStatus.OK
+        assert control.lease_seq == 1
+        # tmapi does not trigger web-session rotation even once web count reached cap
+        assert client.fetch('https://tmapi.transfermarkt.technology/players?ids[]=1', as_json=True).status is FetchStatus.OK
+        assert control.lease_seq == 1
+        # 3rd web request rotates to a fresh lease/session
+        assert client.fetch('https://www.transfermarkt.com/ceapi/transferHistory/list/3', as_json=True).status is FetchStatus.OK
+        assert control.lease_seq == 2
+    finally:
+        client.close()

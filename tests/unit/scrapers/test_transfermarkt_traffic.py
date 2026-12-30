@@ -266,6 +266,72 @@ def test_plain_202_remains_non_retryable():
 
 
 @pytest.mark.unit
+def test_ceapi_xhr_headers_and_jitter_are_scoped_to_ceapi_only():
+    factory = _ClientFactory([
+        _FakeResp(b'{"list": []}', status=200),
+        _FakeResp(b'<html>page</html>', status=200),
+        _FakeResp(b'{"success": true, "data": []}', status=200),
+    ])
+    sleeps = []
+    client = TransfermarktHttpClient(
+        proxy='http://user:secret@proxy.invalid:8000',
+        client_factory=factory,
+        rate_limiter=_NoWaitLimiter(),
+        sleep_fn=sleeps.append,
+        random_fn=lambda: 0.5,
+    )
+
+    ceapi_out = client.fetch(
+        'https://www.transfermarkt.com/ceapi/marketValueDevelopment/graph/28003',
+        as_json=True,
+    )
+    html_out = client.fetch('https://www.transfermarkt.com/a', as_json=False)
+    tmapi_out = client.fetch('https://tmapi.transfermarkt.technology/players?ids[]=1', as_json=True)
+
+    assert ceapi_out.status is FetchStatus.OK
+    assert html_out.status is FetchStatus.OK
+    assert tmapi_out.status is FetchStatus.OK
+    calls = factory.clients[0].get_calls
+    assert len(calls) == 3
+    ceapi_headers = calls[0][1]['headers']
+    assert ceapi_headers['Accept'] == 'application/json, text/plain, */*'
+    assert ceapi_headers['Referer'] == 'https://www.transfermarkt.com/'
+    assert ceapi_headers['Sec-Fetch-Dest'] == 'empty'
+    assert ceapi_headers['Sec-Fetch-Mode'] == 'cors'
+    assert ceapi_headers['Sec-Fetch-Site'] == 'same-origin'
+    assert 'Upgrade-Insecure-Requests' not in ceapi_headers
+    assert 'headers' not in calls[1][1]
+    assert 'headers' not in calls[2][1]
+    assert sleeps == [0.75]
+
+
+@pytest.mark.unit
+def test_aws_waf_202_uses_extended_backoff_before_alternate_exit():
+    challenge = b'<html><script src="https://awswaf.com/challenge.js"></script></html>'
+    factory = _ClientFactory([
+        _FakeResp(challenge, status=202),
+        _FakeResp(b'{"list": []}', status=200),
+    ])
+    sleeps = []
+    client = TransfermarktHttpClient(
+        proxy_manager=_manager(2),
+        client_factory=factory,
+        rate_limiter=_NoWaitLimiter(),
+        sleep_fn=sleeps.append,
+        random_fn=lambda: 0.5,
+    )
+
+    outcome = client.fetch(
+        'https://www.transfermarkt.com/ceapi/transferHistory/list/28003',
+        as_json=True,
+    )
+
+    assert outcome.status is FetchStatus.OK
+    assert outcome.attempts == 2
+    assert sleeps == [0.75, 7.5]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(('status', 'attempts'), [(405, 2), (403, 4)])
 def test_discovery_405_cap_gives_one_more_exit_only_for_405(status, attempts):
     """#1391: discovery stops a 405 page after one alternate exit."""

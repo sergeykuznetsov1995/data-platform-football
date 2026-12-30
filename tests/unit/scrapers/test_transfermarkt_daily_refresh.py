@@ -387,6 +387,29 @@ def test_build_targeted_refresh_plan_and_commit_to_pyiceberg(tmp_path):
     assert mv_plan.edition_id == "2025"
     assert len(planned_urls(mv_plan)) == 1 and "marketValueDevelopment" in planned_urls(mv_plan)[0]
 
+    club_only_plan = build_targeted_refresh_plan(
+        {"player_id": "28003", "league": "MLS1", "season": "2026", "reasons": ["club_changed"]},
+        cycle_id="c1",
+    )
+    assert len(planned_urls(club_only_plan)) == 1 and "transferHistory" in planned_urls(club_only_plan)[0]
+
+    club_and_mv_plan = build_targeted_refresh_plan(
+        {
+            "player_id": "28003",
+            "league": "MLS1",
+            "season": "2026",
+            "reasons": ["club_changed", "market_value_changed"],
+        },
+        cycle_id="c1",
+    )
+    assert len(planned_urls(club_and_mv_plan)) == 2
+
+    new_player_plan = build_targeted_refresh_plan(
+        {"player_id": "28003", "league": "MLS1", "season": "2026", "reasons": ["new_player"]},
+        cycle_id="c1",
+    )
+    assert len(planned_urls(new_player_plan)) == 2
+
     sig_only_plan = build_targeted_refresh_plan(
         {"player_id": "28003", "league": "MLS1", "season": "2627", "edition_id": "2026", "reasons": ["contract_changed"]},
         cycle_id="c1",
@@ -640,7 +663,7 @@ def test_refresh_changed_players_marks_and_skips_when_all_endpoints_return_404(t
                         "league": "FR5F",
                         "season": "2627",
                         "edition_id": "2026",
-                        "reasons": ["club_changed"],
+                        "reasons": ["new_player"],
                     }
                 },
             }
@@ -665,6 +688,46 @@ def test_refresh_changed_players_marks_and_skips_when_all_endpoints_return_404(t
     assert persisted["players"]["1595869"]["missing_in_tmapi"] is True
 
 
+def test_refresh_changed_players_club_changed_404_single_transfer_request(tmp_path):
+    writer = _make_writer(tmp_path, "club_404")
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "players": {},
+                "changed_queue": {
+                    "1595869": {
+                        "player_id": "1595869",
+                        "league": "FR5F",
+                        "season": "2627",
+                        "edition_id": "2026",
+                        "reasons": ["club_changed"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = _StubClient(raw_store, lambda _u, _l: (404, {"message": "Not Found"}, "HTTP 404"))
+    summary = refresh_changed_players(
+        state_path=state_path,
+        client=client,
+        raw_store=raw_store,
+        writer=writer,
+        cycle_id="refresh-club-404",
+    )
+
+    assert summary.players_missing_skipped == 1
+    assert summary.players_failed == 0
+    assert len(client.calls) == 1
+    persisted = load_daily_state(state_path)
+    assert persisted["changed_queue"] == {}
+    assert persisted["players"]["1595869"]["missing_reason"] == "career_endpoints_404"
+
+
 def test_refresh_changed_players_still_fails_closed_on_partial_404_and_500(tmp_path):
     writer = _make_writer(tmp_path, "partial_404")
     raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
@@ -680,7 +743,7 @@ def test_refresh_changed_players_still_fails_closed_on_partial_404_and_500(tmp_p
                         "league": "FR5F",
                         "season": "2627",
                         "edition_id": "2026",
-                        "reasons": ["club_changed"],
+                        "reasons": ["new_player"],
                     }
                 },
             }
