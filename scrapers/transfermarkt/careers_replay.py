@@ -7,6 +7,7 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -50,6 +51,7 @@ from scrapers.transfermarkt.writer import (
     is_missing_iceberg_table_error,
     plan_to_table_batches,
     transfermarkt_write_lock_context,
+    verify_committed_receipt_ids,
 )
 
 DEFAULT_WAVE2_SNAPSHOT_ID = "tm-discovery-a2ebd091db6bf721bed2e0c0"
@@ -761,6 +763,7 @@ def _load_player_raw_records(
     raw_store: RawResponseStore,
     plan: PlayerCareerCapturePlan,
 ) -> tuple[RawRecord, ...]:
+    already_verified_sha = isinstance(raw_store, RawResponseStore)
     records: list[RawRecord] = []
     for label, expected_url, capture_id in plan.captures:
         body, rec = raw_store.load_capture(capture_id)
@@ -769,11 +772,12 @@ def _load_player_raw_records(
                 f"Capture metadata mismatch for player {plan.player_id} ({label}): "
                 f"status={rec.status_code} url={rec.url!r} expected={expected_url!r}"
             )
-        actual_sha = hashlib.sha256(body).hexdigest()
-        if actual_sha != rec.content_hash:
-            raise ValueError(
-                f"Capture SHA-256 mismatch for {capture_id}: {actual_sha} != {rec.content_hash}"
-            )
+        if not already_verified_sha:
+            actual_sha = hashlib.sha256(body).hexdigest()
+            if actual_sha != rec.content_hash:
+                raise ValueError(
+                    f"Capture SHA-256 mismatch for {capture_id}: {actual_sha} != {rec.content_hash}"
+                )
         records.append(
             RawRecord(
                 capture_id=rec.capture_id,
@@ -787,6 +791,75 @@ def _load_player_raw_records(
             )
         )
     return tuple(records)
+
+
+def _parse_loaded_player_career(
+    plan: PlayerCareerCapturePlan,
+    raw_records: tuple[RawRecord, ...],
+    *,
+    pinned_extracted_at: str | None,
+    cycle_id: str,
+    universe_version: str,
+    verify_parity: bool,
+) -> tuple[_ParsedPlayerCareer, int]:
+    """Pure picklable CPU parser for one loaded player's raw captures."""
+    player_extracted_at = pinned_extracted_at or max(
+        orchestrator._normalise_ts(rec.fetched_at) for rec in raw_records
+    )
+    scope_plan = build_player_career_scope_plan(
+        player_id=plan.player_id,
+        league=plan.league,
+        season=plan.season,
+        edition_id=plan.edition_id,
+        cycle_id=cycle_id,
+        scope_id=plan.scope_id,
+        include_mv_and_transfers=plan.include_mv_and_transfers,
+    )
+    batches, native_plans, receipt_rows = parse_scope_plan_to_batches(
+        scope_plan,
+        raw_records,
+        universe_version=universe_version,
+        extracted_at=player_extracted_at,
+    )
+    parity_delta = 0
+    if verify_parity:
+        replay_parser = TransfermarktRawReplayParser(
+            cycle_id=cycle_id,
+            universe_version=universe_version,
+            extracted_at=player_extracted_at,
+        )
+        plan_item = PlanItem(
+            item_id=f"career:{plan.player_id}",
+            endpoint="player_career",
+            url=plan.captures[0][1],
+            scope={
+                "player_id": plan.player_id,
+                "league": plan.bronze_league,
+                "season": plan.season,
+                "edition_id": plan.edition_id,
+                "scope_id": plan.scope_id,
+            },
+            metadata={
+                "include_mv_and_transfers": plan.include_mv_and_transfers
+            },
+        )
+        replay_batches = replay_parser.parse(plan_item, raw_records)
+        verify_replay_parity(batches, replay_batches)
+        parity_delta = 1
+    rows_by_entity: dict[str, tuple[dict[str, Any], ...]] = {
+        entity: () for entity in CAREER_REPLAY_ENTITIES
+    }
+    for nplan in native_plans:
+        rows_by_entity[nplan.entity] = tuple(dict(r) for r in nplan.rows)
+    return (
+        _ParsedPlayerCareer(
+            plan=plan,
+            native_plans=native_plans,
+            rows_by_entity=rows_by_entity,
+            receipt_rows=receipt_rows,
+        ),
+        parity_delta,
+    )
 
 
 def _commit_scoped_native_plan(
@@ -823,6 +896,7 @@ def _flush_careers_chunk(
     upsert_existing: bool,
     lock_ctx: Callable[[], AbstractContextManager[Any]],
     existing_player_entities: Mapping[str, set[str]] | None = None,
+    ensure_tables: bool = True,
 ) -> tuple[int, dict[str, int], int]:
     """Commit a chunk of parsed player careers to Bronze + ops receipts via PyIceberg."""
     _ = (upsert_existing, existing_player_entities)
@@ -837,7 +911,8 @@ def _flush_careers_chunk(
     )
 
     with lock_ctx():
-        ensure_core_tables(writer, CAREER_REPLAY_ENTITIES)
+        if ensure_tables:
+            ensure_core_tables(writer, CAREER_REPLAY_ENTITIES)
 
         for entity in CAREER_REPLAY_ENTITIES:
             merged_scopes: dict[
@@ -909,20 +984,11 @@ def _flush_careers_chunk(
 
             # Verify committed chunk receipts are readable before marking progress verified.
             expected_rids = {str(r["receipt_id"]) for r in all_receipts}
-            persisted_rids_arrow = writer.scan_keys(
-                OPS_DB,
-                CORE_RECEIPTS_TABLE_NAME,
-                ("receipt_id",),
-                scope_filter={"cycle_id": cycle_id},
+            verify_committed_receipt_ids(
+                writer,
+                cycle_id=cycle_id,
+                expected_rids=expected_rids,
             )
-            persisted_rids = {
-                str(r) for r in persisted_rids_arrow["receipt_id"].to_pylist() if r
-            }
-            missing_rids = expected_rids - persisted_rids
-            if missing_rids:
-                raise RuntimeError(
-                    f"Chunk receipt readback missing {len(missing_rids)} receipt(s) for cycle {cycle_id}"
-                )
 
     return commits_executed, rows_written_by_entity, receipts_written
 
@@ -944,10 +1010,16 @@ def replay_wave2_careers(
     upsert_existing: bool = False,
     verify_parity: bool = False,
     lock_factory: Callable[[], AbstractContextManager[Any]] | None = None,
+    io_workers: int = 16,
+    parse_workers: int = 1,
 ) -> Wave2CareersReplaySummary:
     """Replay archived Wave 2 player career captures into Bronze + receipts via PyIceberg."""
     if players_per_commit < 1:
         raise ValueError("players_per_commit must be >= 1")
+    if io_workers < 1:
+        raise ValueError("io_workers must be >= 1")
+    if parse_workers < 1:
+        raise ValueError("parse_workers must be >= 1")
 
     pinned_extracted_at = (
         orchestrator._normalise_ts(extracted_at) if extracted_at is not None else None
@@ -1021,11 +1093,10 @@ def replay_wave2_careers(
     total_receipts_written = 0
     total_commits = 0
     buffer: list[_ParsedPlayerCareer] = []
-
-    replay_parser = None
+    tables_ensured = False
 
     def _flush_buffer() -> None:
-        nonlocal players_committed, total_receipts_written, total_commits
+        nonlocal players_committed, total_receipts_written, total_commits, tables_ensured
         if not buffer:
             return
         chunk = list(buffer)
@@ -1037,7 +1108,9 @@ def replay_wave2_careers(
             upsert_existing=upsert_existing,
             lock_ctx=lock_ctx,
             existing_player_entities=existing_player_entities,
+            ensure_tables=not tables_ensured,
         )
+        tables_ensured = True
         total_commits += commits
         total_receipts_written += receipts_written
         for entity, count in rows_written.items():
@@ -1081,93 +1154,106 @@ def replay_wave2_careers(
         if progress_path is not None:
             atomic_write_json(progress_path, progress)
 
-    for plan in plans:
-        try:
-            raw_records = _load_player_raw_records(raw_store, plan)
-            player_extracted_at = pinned_extracted_at or max(
-                orchestrator._normalise_ts(rec.fetched_at) for rec in raw_records
-            )
-            scope_plan = build_player_career_scope_plan(
+    _parse_errors = (
+        core.CoreParseError,
+        RawStoreError,
+        ValueError,
+        KeyError,
+        FileNotFoundError,
+        OSError,
+    )
+
+    def _record_parse_error(plan: PlayerCareerCapturePlan, exc: BaseException) -> None:
+        nonlocal players_failed
+        players_failed += 1
+        results.append(
+            PlayerCareerReplayResult(
                 player_id=plan.player_id,
-                league=plan.league,
+                league=plan.bronze_league,
                 season=plan.season,
                 edition_id=plan.edition_id,
-                cycle_id=cycle_id,
                 scope_id=plan.scope_id,
-                include_mv_and_transfers=plan.include_mv_and_transfers,
-            )
-            batches, native_plans, receipt_rows = parse_scope_plan_to_batches(
-                scope_plan,
-                raw_records,
-                universe_version=universe_version,
-                extracted_at=player_extracted_at,
-            )
-            if verify_parity:
-                replay_parser = TransfermarktRawReplayParser(
-                    cycle_id=cycle_id,
-                    universe_version=universe_version,
-                    extracted_at=player_extracted_at,
-                )
-                plan_item = PlanItem(
-                    item_id=f"career:{plan.player_id}",
-                    endpoint="player_career",
-                    url=plan.captures[0][1],
-                    scope={
-                        "player_id": plan.player_id,
-                        "league": plan.bronze_league,
-                        "season": plan.season,
-                        "edition_id": plan.edition_id,
-                        "scope_id": plan.scope_id,
-                    },
-                    metadata={
-                        "include_mv_and_transfers": plan.include_mv_and_transfers
-                    },
-                )
-                replay_batches = replay_parser.parse(plan_item, raw_records)
-                verify_replay_parity(batches, replay_batches)
-                parity_checked += 1
-        except (
-            core.CoreParseError,
-            RawStoreError,
-            ValueError,
-            KeyError,
-            FileNotFoundError,
-            OSError,
-        ) as exc:
-            players_failed += 1
-            results.append(
-                PlayerCareerReplayResult(
-                    player_id=plan.player_id,
-                    league=plan.bronze_league,
-                    season=plan.season,
-                    edition_id=plan.edition_id,
-                    scope_id=plan.scope_id,
-                    status="parse_error",
-                    rows_by_entity={},
-                    receipts_written=0,
-                    error=str(exc),
-                )
-            )
-            continue
-
-        rows_by_entity: dict[str, tuple[dict[str, Any], ...]] = {
-            entity: () for entity in CAREER_REPLAY_ENTITIES
-        }
-        for nplan in native_plans:
-            rows_by_entity[nplan.entity] = tuple(dict(r) for r in nplan.rows)
-
-        buffer.append(
-            _ParsedPlayerCareer(
-                plan=plan,
-                native_plans=native_plans,
-                rows_by_entity=rows_by_entity,
-                receipt_rows=receipt_rows,
+                status="parse_error",
+                rows_by_entity={},
+                receipts_written=0,
+                error=str(exc),
             )
         )
-        if len(buffer) >= players_per_commit:
-            _flush_buffer()
 
-    _flush_buffer()
+    def _load_one(plan: PlayerCareerCapturePlan) -> tuple[PlayerCareerCapturePlan, tuple[RawRecord, ...] | None, BaseException | None]:
+        try:
+            return plan, _load_player_raw_records(raw_store, plan), None
+        except _parse_errors as exc:
+            return plan, None, exc
+
+    def _parse_one(
+        pair: tuple[PlayerCareerCapturePlan, tuple[RawRecord, ...]],
+    ) -> tuple[PlayerCareerCapturePlan, _ParsedPlayerCareer | None, int, BaseException | None]:
+        plan, raw_records = pair
+        try:
+            parsed, delta = _parse_loaded_player_career(
+                plan,
+                raw_records,
+                pinned_extracted_at=pinned_extracted_at,
+                cycle_id=cycle_id,
+                universe_version=universe_version,
+                verify_parity=verify_parity,
+            )
+            return plan, parsed, delta, None
+        except _parse_errors as exc:
+            return plan, None, 0, exc
+
+    for start in range(0, len(plans), players_per_commit):
+        window = plans[start : start + players_per_commit]
+        if io_workers > 1 and len(window) > 1:
+            with ThreadPoolExecutor(max_workers=min(io_workers, len(window))) as pool:
+                load_results = list(pool.map(_load_one, window))
+        else:
+            load_results = [_load_one(plan) for plan in window]
+
+        loaded: list[tuple[PlayerCareerCapturePlan, tuple[RawRecord, ...]]] = []
+        for plan, raw_records, exc in load_results:
+            if exc is not None or raw_records is None:
+                _record_parse_error(plan, exc or ValueError("missing raw records"))
+            else:
+                loaded.append((plan, raw_records))
+
+        if parse_workers > 1 and len(loaded) > 1:
+            with ProcessPoolExecutor(max_workers=min(parse_workers, len(loaded))) as pool:
+                futures = [
+                    (
+                        plan,
+                        pool.submit(
+                            _parse_loaded_player_career,
+                            plan,
+                            raw_records,
+                            pinned_extracted_at=pinned_extracted_at,
+                            cycle_id=cycle_id,
+                            universe_version=universe_version,
+                            verify_parity=verify_parity,
+                        ),
+                    )
+                    for plan, raw_records in loaded
+                ]
+                for plan, fut in futures:
+                    try:
+                        parsed, delta = fut.result()
+                    except _parse_errors as exc:
+                        _record_parse_error(plan, exc)
+                    else:
+                        parity_checked += delta
+                        buffer.append(parsed)
+        else:
+            for pair in loaded:
+                plan, parsed, delta, exc = _parse_one(pair)
+                if exc is not None or parsed is None:
+                    _record_parse_error(plan, exc or ValueError("parse returned None"))
+                else:
+                    parity_checked += delta
+                    buffer.append(parsed)
+
+        if buffer:
+            _flush_buffer()
 
     return Wave2CareersReplaySummary(
         players_planned=len(plans),

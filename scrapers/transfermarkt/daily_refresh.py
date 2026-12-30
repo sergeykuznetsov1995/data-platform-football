@@ -72,6 +72,7 @@ from scrapers.transfermarkt.writer import (
     OPS_DB,
     ensure_core_tables,
     transfermarkt_write_lock_context,
+    verify_committed_receipt_ids,
 )
 from scrapers.utils.rate_limiter import RateLimiter
 
@@ -762,7 +763,12 @@ def _fetch_scope_raw_records(
             raise RuntimeError(
                 f"{request.label}: missing raw capture ({status_code} {error_text})"
             )
-        body, rec = raw_store.load_capture(outcome.raw_capture_id)
+        pop_fn = getattr(client, "pop_verified_capture", None)
+        cached_pair = pop_fn(outcome.raw_capture_id) if callable(pop_fn) else None
+        if cached_pair is not None:
+            body, rec = cached_pair
+        else:
+            body, rec = raw_store.load_capture(outcome.raw_capture_id)
         records.append(
             RawRecord(
                 capture_id=rec.capture_id,
@@ -783,6 +789,8 @@ def _commit_refresh_chunk(
     *,
     writer: PyIcebergBronzeWriter,
     cycle_id: str,
+    ensured_entities: set[str] | None = None,
+    receipts_table_ensured: bool = False,
 ) -> tuple[int, dict[str, int], int]:
     """Commit parsed native plans for changed players in one Iceberg transaction per entity."""
     if not chunk:
@@ -800,7 +808,13 @@ def _commit_refresh_chunk(
     ordered_entities = tuple(e for e in CAREER_REPLAY_ENTITIES if e in touched_entities)
     lock_factory = transfermarkt_write_lock_context()
     with lock_factory():
-        ensure_core_tables(writer, ordered_entities)
+        if ensured_entities is None:
+            ensure_core_tables(writer, ordered_entities)
+        else:
+            missing_entities = tuple(e for e in ordered_entities if e not in ensured_entities)
+            if missing_entities or not receipts_table_ensured:
+                ensure_core_tables(writer, missing_entities)
+                ensured_entities.update(missing_entities)
 
         for entity in ordered_entities:
             merged_scopes: dict[
@@ -848,18 +862,11 @@ def _commit_refresh_chunk(
             receipts_written += res.rows_written
 
             expected_rids = {str(r["receipt_id"]) for r in all_receipts}
-            persisted = writer.scan_keys(
-                OPS_DB,
-                CORE_RECEIPTS_TABLE_NAME,
-                ("receipt_id",),
-                scope_filter={"cycle_id": cycle_id},
+            verify_committed_receipt_ids(
+                writer,
+                cycle_id=cycle_id,
+                expected_rids=expected_rids,
             )
-            persisted_rids = {str(r) for r in persisted["receipt_id"].to_pylist() if r}
-            missing = expected_rids - persisted_rids
-            if missing:
-                raise RuntimeError(
-                    f"Daily refresh receipt readback missing {len(missing)} receipt(s) for {cycle_id}"
-                )
 
     return commits_executed, rows_written_by_entity, receipts_written
 
@@ -918,6 +925,8 @@ def refresh_changed_players(
     pending_chunk: list[tuple[str, Sequence[Any], Sequence[dict[str, Any]]]] = []
     started_monotonic = time.monotonic()
     unsaved_skips = 0
+    ensured_entities: set[str] = set()
+    receipts_table_ensured = False
 
     def _note_skip() -> None:
         # Skips change only the queue.  Rewriting the whole (~85 MB) state per
@@ -931,12 +940,17 @@ def refresh_changed_players(
             unsaved_skips = 0
 
     def _flush_pending() -> None:
-        nonlocal commits_executed, receipts_written, players_refreshed, unsaved_skips
+        nonlocal commits_executed, receipts_written, players_refreshed, unsaved_skips, receipts_table_ensured
         if not pending_chunk:
             return
         commits, row_counts, rec_count = _commit_refresh_chunk(
-            pending_chunk, writer=writer, cycle_id=cycle_id
+            pending_chunk,
+            writer=writer,
+            cycle_id=cycle_id,
+            ensured_entities=ensured_entities,
+            receipts_table_ensured=receipts_table_ensured,
         )
+        receipts_table_ensured = True
         commits_executed += commits
         receipts_written += rec_count
         for entity, count in row_counts.items():

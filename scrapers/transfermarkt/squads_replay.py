@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -513,10 +514,13 @@ def replay_wave3_squads(
     replace_existing: bool = False,
     min_replace_ratio: float = 0.9,
     lock_factory: Callable[[], AbstractContextManager[Any]] | None = None,
+    io_workers: int = 16,
 ) -> Wave3ReplaySummary:
     """Replay archived Wave 3 squad captures into Bronze + receipts using PyIceberg."""
     if leagues_per_commit < 1:
         raise ValueError("leagues_per_commit must be >= 1")
+    if io_workers < 1:
+        raise ValueError("io_workers must be >= 1")
 
     canonical_extracted_at = orchestrator._normalise_ts(extracted_at or _utc_now_iso())
     lock_ctx = lock_factory or transfermarkt_write_lock_context()
@@ -678,8 +682,8 @@ def replay_wave3_squads(
         by_club_memberships: list[tuple[str, tuple[dict[str, Any], ...]]] = []
 
         try:
-            for club in plan.clubs:
-                club_rows, club_receipts = parse_club_squad_capture(
+            def _parse_one_club(club: ClubSquadCapture):
+                return club, parse_club_squad_capture(
                     raw_store,
                     league=plan.bronze_league,
                     season=plan.season,
@@ -690,6 +694,16 @@ def replay_wave3_squads(
                     extracted_at=canonical_extracted_at,
                     club=club,
                 )
+
+            if io_workers > 1 and len(plan.clubs) > 1:
+                with ThreadPoolExecutor(
+                    max_workers=min(io_workers, len(plan.clubs))
+                ) as pool:
+                    club_outputs = list(pool.map(_parse_one_club, plan.clubs))
+            else:
+                club_outputs = [_parse_one_club(club) for club in plan.clubs]
+
+            for club, (club_rows, club_receipts) in club_outputs:
                 for entity in SQUAD_ENTITIES:
                     comp_rows[entity].extend(club_rows[entity])
                 comp_receipts.extend(club_receipts)

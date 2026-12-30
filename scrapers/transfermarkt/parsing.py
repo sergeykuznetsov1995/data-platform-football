@@ -277,15 +277,21 @@ _COACH_HREF_RE = re.compile(r'^/(?P<slug>[^/]+)/profil/trainer/(?P<id>\d+)')
 # ---------------------------------------------------------------------------
 
 
+def _ensure_soup(html_or_soup):
+    from bs4 import BeautifulSoup
+
+    if isinstance(html_or_soup, BeautifulSoup):
+        return html_or_soup
+    return BeautifulSoup(html_or_soup, 'html.parser')
+
+
 def _parse_coach_profile(html: str, coach_id: str) -> Optional[Dict]:
     """Extract dob + nationality from a coach (`trainer`) profile page.
 
     Same ``data-header`` itemprop selectors as the player profile; the bounded
     production-client benchmark validates the headline/bio structure.
     """
-    from bs4 import BeautifulSoup
-
-    soup = BeautifulSoup(html, 'html.parser')
+    soup = _ensure_soup(html)
     name_el = soup.find('h1', {'class': 'data-header__headline-wrapper'})
     if not name_el:
         return None
@@ -335,9 +341,7 @@ def _parse_coach_history(html: str, club_id: str) -> List[Dict]:
     ``'Manager'`` — caretakers are still CAPTURED (each as its own stint), they
     just are not role-labelled here (#793 followup).
     """
-    from bs4 import BeautifulSoup
-
-    soup = BeautifulSoup(html, 'html.parser')
+    soup = _ensure_soup(html)
     table = soup.find('table', {'class': 'items'})
     if table is None:
         return []
@@ -426,9 +430,7 @@ def _coach_history_page_is_empty(html: str) -> bool:
     would still leave a trainer link for the parser to trip on, and an error
     page would not carry the club headline.
     """
-    from bs4 import BeautifulSoup
-
-    soup = BeautifulSoup(html, 'html.parser')
+    soup = _ensure_soup(html)
     if soup.find('h1', {'class': 'data-header__headline-wrapper'}) is None:
         return False
     if soup.find('table', {'class': 'items'}) is not None:
@@ -513,9 +515,7 @@ def _parse_squad_page(html: str, club_id: str) -> List[Dict]:
     Joined / Signed from, the loan / captain / injury badges of the name cell
     and a second nationality flag.
     """
-    from bs4 import BeautifulSoup
-
-    soup = BeautifulSoup(html, 'html.parser')
+    soup = _ensure_soup(html)
     table = soup.find('table', {'class': 'items'})
     if not table:
         return []
@@ -952,8 +952,11 @@ def _parse_transfers(payload: dict, player_id: str) -> List[Dict]:
         to_d = entry.get('to') if isinstance(entry.get('to'), dict) else {}
         fee_text = entry.get('fee')
         if isinstance(fee_text, str):
-            from bs4 import BeautifulSoup
-            fee_text = BeautifulSoup(fee_text, 'html.parser').get_text(' ', strip=True)
+            if '<' in fee_text or '&' in fee_text:
+                from bs4 import BeautifulSoup
+                fee_text = BeautifulSoup(fee_text, 'html.parser').get_text(' ', strip=True)
+            else:
+                fee_text = fee_text.strip()
 
         identity_base = json.dumps({
             'event_season': event_season,
@@ -1172,7 +1175,7 @@ def endpoint_validator(label, as_json):
             except ValueError as exc:
                 return str(exc)
             return None
-        soup = BeautifulSoup(html, 'html.parser')
+        soup = _ensure_soup(html)
         if label == 'coach_profile':
             if soup.find('h1', {'class': 'data-header__headline-wrapper'}) is None:
                 return 'missing coach profile headline'
@@ -1194,7 +1197,7 @@ def endpoint_validator(label, as_json):
                 # for the requested competition.
                 return None
             if label == 'coach_history' and _coach_history_page_is_empty(
-                html,
+                soup,
             ):
                 # A club with nobody on record (#1051) — same reasoning,
                 # the caller decides it is authoritatively empty.
@@ -1212,7 +1215,7 @@ def endpoint_validator(label, as_json):
                 return None
             return 'squad has no player links'
         elif label == 'coach_history' and not _parse_coach_history(
-            html, club_id='validator',
+            soup, club_id='validator',
         ):
             return 'coach history has no header-mapped dated trainer rows'
         return None

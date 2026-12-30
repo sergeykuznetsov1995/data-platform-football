@@ -467,13 +467,11 @@ class RawResponseStore:
 
     def _read_bytes(self, relative: str) -> bytes:
         path = self._path(relative)
-        info = self.filesystem.get_file_info(path)
-        if info.type == fs.FileType.NotFound:
-            raise RawCaptureNotFound(f"Raw object not found: {relative}")
-        if info.size is not None and info.size > MAX_RAW_OBJECT_BYTES:
-            raise RawCaptureCorrupt(f"Raw object exceeds {MAX_RAW_OBJECT_BYTES} bytes: {relative}")
-        with self.filesystem.open_input_file(path) as stream:
-            data = stream.read(MAX_RAW_OBJECT_BYTES + 1)
+        try:
+            with self.filesystem.open_input_file(path) as stream:
+                data = stream.read(MAX_RAW_OBJECT_BYTES + 1)
+        except FileNotFoundError:
+            raise RawCaptureNotFound(f"Raw object not found: {relative}") from None
         if len(data) > MAX_RAW_OBJECT_BYTES:
             raise RawCaptureCorrupt(f"Raw object exceeds {MAX_RAW_OBJECT_BYTES} bytes: {relative}")
         return data
@@ -720,8 +718,9 @@ class RawResponseStore:
         expected_hash: str,
         expected_decoded_bytes: int,
         expected_stored_bytes: Optional[int] = None,
+        stored_bytes: Optional[bytes] = None,
     ) -> tuple[bytes, bytes]:
-        compressed = self._read_bytes(blob_key)
+        compressed = self._read_bytes(blob_key) if stored_bytes is None else stored_bytes
         if expected_stored_bytes is not None and len(compressed) != expected_stored_bytes:
             raise RawCaptureCorrupt(f"Stored length mismatch for {blob_key}")
         body = self._decompress_gzip(compressed, blob_key)
@@ -784,7 +783,7 @@ class RawResponseStore:
         manifest_key = self.capture_manifest_key(capture_id)
 
         with self._write_lock:
-            self._publish_immutable_bytes(
+            committed_blob = self._publish_immutable_bytes(
                 blob_key,
                 encoded,
                 require_exact_bytes=False,
@@ -794,6 +793,7 @@ class RawResponseStore:
                 expected_body=body,
                 expected_hash=content_hash,
                 expected_decoded_bytes=len(body),
+                stored_bytes=committed_blob,
             )
             record = RawCaptureRecord(
                 manifest_version=RAW_MANIFEST_VERSION,
@@ -819,13 +819,13 @@ class RawResponseStore:
             rendered = json.dumps(
                 asdict(record), ensure_ascii=False, indent=2, sort_keys=True
             ).encode("utf-8") + b"\n"
-            self._publish_immutable_bytes(
+            committed_manifest = self._publish_immutable_bytes(
                 manifest_key,
                 rendered,
                 require_exact_bytes=True,
             )
-            existing_body, existing = self.load_capture(capture_id)
-            if existing_body != body or asdict(existing) != asdict(record):
+            existing, _, _ = self._parse_capture_manifest(capture_id, committed_manifest)
+            if asdict(existing) != asdict(record):
                 raise RawCaptureConflict(
                     f"Raw capture manifest is immutable: {capture_id}"
                 )
@@ -862,12 +862,12 @@ class RawResponseStore:
             asdict(record), ensure_ascii=False, indent=2, sort_keys=True
         ).encode("utf-8") + b"\n"
         with self._write_lock:
-            self._publish_immutable_bytes(
+            committed_env = self._publish_immutable_bytes(
                 manifest_key,
                 rendered,
                 require_exact_bytes=True,
             )
-            existing = self.load_attempt_envelope(envelope_id)
+            existing = self._parse_attempt_envelope(envelope_id, committed_env)
             if asdict(existing) != asdict(record):
                 raise RawCaptureConflict(
                     f"Raw attempt envelope is immutable: {envelope_id}"
@@ -877,16 +877,21 @@ class RawResponseStore:
     def store_response_envelope(
         self,
         capture: RawCaptureRecord,
+        *,
+        verified_capture: bool = False,
     ) -> RawAttemptEnvelopeRecord:
         """Publish body-free attempt evidence referencing a verified capture."""
 
         if not isinstance(capture, RawCaptureRecord):
             raise TypeError("capture must be a RawCaptureRecord")
-        _, committed = self.load_capture(capture.capture_id)
-        if asdict(committed) != asdict(capture):
-            raise RawCaptureConflict(
-                f"Response envelope capture drift: {capture.capture_id}"
-            )
+        if verified_capture:
+            committed = capture
+        else:
+            _, committed = self.load_capture(capture.capture_id)
+            if asdict(committed) != asdict(capture):
+                raise RawCaptureConflict(
+                    f"Response envelope capture drift: {capture.capture_id}"
+                )
         identity = self._attempt_identity(
             outcome_kind="response",
             cycle_id=committed.cycle_id,
@@ -947,12 +952,16 @@ class RawResponseStore:
             raise RawCaptureCorrupt(f"Content-addressed blob mismatch for {key}")
         return body
 
-    def load_capture(self, capture_id: str) -> tuple[bytes, RawCaptureRecord]:
-        """Load and fully verify exact response bytes for offline replay."""
+    def _parse_capture_manifest(
+        self,
+        capture_id: str,
+        raw_manifest: bytes,
+    ) -> tuple[RawCaptureRecord, int, int]:
+        """Parse and validate a raw capture manifest JSON payload without re-reading it."""
 
         key = self.capture_manifest_key(capture_id)
         try:
-            payload = json.loads(self._read_bytes(key).decode("utf-8"))
+            payload = json.loads(raw_manifest.decode("utf-8"))
             if type(payload) is not dict:
                 raise TypeError("manifest must be an object")
             record = RawCaptureRecord(**payload)
@@ -1036,6 +1045,15 @@ class RawResponseStore:
             or record.content_type != record.headers.get("content-type")
         ):
             raise RawCaptureCorrupt(f"Capture identity mismatch: {key}")
+        return record, decoded_bytes, stored_bytes
+
+    def load_capture(self, capture_id: str) -> tuple[bytes, RawCaptureRecord]:
+        """Load and fully verify exact response bytes for offline replay."""
+
+        key = self.capture_manifest_key(capture_id)
+        record, decoded_bytes, stored_bytes = self._parse_capture_manifest(
+            capture_id, self._read_bytes(key)
+        )
         body, _ = self._verify_blob(
             record.blob_key,
             expected_hash=record.content_hash,
@@ -1044,15 +1062,16 @@ class RawResponseStore:
         )
         return body, record
 
-    def load_attempt_envelope(
+    def _parse_attempt_envelope(
         self,
         envelope_id: str,
+        raw_manifest: bytes,
     ) -> RawAttemptEnvelopeRecord:
-        """Load and verify an envelope and its response capture, if present."""
+        """Parse and validate an attempt envelope JSON payload without loading its capture."""
 
         key = self.attempt_manifest_key(envelope_id)
         try:
-            payload = json.loads(self._read_bytes(key).decode("utf-8"))
+            payload = json.loads(raw_manifest.decode("utf-8"))
             if type(payload) is not dict:
                 raise TypeError("manifest must be an object")
             record = RawAttemptEnvelopeRecord(**payload)
@@ -1128,7 +1147,16 @@ class RawResponseStore:
             or record.envelope_uri != self._uri(key)
         ):
             raise RawCaptureCorrupt(f"Attempt envelope identity mismatch: {key}")
+        return record
 
+    def load_attempt_envelope(
+        self,
+        envelope_id: str,
+    ) -> RawAttemptEnvelopeRecord:
+        """Load and verify an envelope and its response capture, if present."""
+
+        key = self.attempt_manifest_key(envelope_id)
+        record = self._parse_attempt_envelope(envelope_id, self._read_bytes(key))
         if record.outcome_kind == "response":
             assert record.capture_id is not None
             _, capture = self.load_capture(record.capture_id)
