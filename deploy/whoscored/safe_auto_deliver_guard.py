@@ -61,7 +61,7 @@ _LOCAL_SQLITE_STATE_PATHS = frozenset(
 )
 _LOCAL_SQLITE_TABLE_RE = re.compile(
     r"\b(?:CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS|ALTER\s+TABLE|DELETE\s+FROM)\s+"
-    r"(?:scopes|circuit|scope_rosters|proxy_health|proxy_cookies|runtime_kv)\b",
+    r"(?:scopes|circuit|scope_rosters|proxy_health|proxy_cookies|runtime_kv)(?:\s|[\"'(),]|$)",
     re.IGNORECASE,
 )
 _FORBIDDEN_SQLITE_ALLOWLIST_RE = re.compile(
@@ -75,7 +75,8 @@ def _line_is_destructive_dml_or_ddl(fpath: str, line: str, pattern: re.Pattern[s
         return False
     if fpath in _LOCAL_SQLITE_STATE_PATHS:
         if (
-            _LOCAL_SQLITE_TABLE_RE.search(line)
+            ";" not in line
+            and _LOCAL_SQLITE_TABLE_RE.search(line)
             and not _FORBIDDEN_SQLITE_ALLOWLIST_RE.search(line)
             and not re.search(r"\b(?:DROP\s+TABLE|TRUNCATE\s+TABLE|CREATE\s+OR\s+REPLACE\s+VIEW)\b", line, re.IGNORECASE)
             and len(pattern.findall(line)) == 1
