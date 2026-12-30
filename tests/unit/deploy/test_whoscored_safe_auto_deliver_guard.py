@@ -725,13 +725,15 @@ def test_auto_deliver_parses_github_remote_urls_with_dot_git(tmp_path):
         "ssh://git@github.com/sergeykuznetsov1995/data-platform-football.git",
         "https://github.com/sergeykuznetsov1995/data-platform-football/",
     ]
+    args_file = stand.tmp / "gh-last-args.txt"
     for url in remote_urls:
+        args_file.unlink(missing_ok=True)
         _git(stand.tree, "remote", "set-url", "origin", url)
         res = stand.run("--check")
         assert res.returncode == 0, f"{url}: {res.stdout} {res.stderr}"
         assert "проверки пройдены" in res.stdout, f"{url}: {res.stdout}"
         assert "недоступен" not in res.stdout, f"{url}: {res.stdout}"
-        last_args = (stand.tmp / "gh-last-args.txt").read_text(encoding="utf-8")
+        last_args = args_file.read_text(encoding="utf-8")
         assert "repos/sergeykuznetsov1995/data-platform-football/commits/" in last_args, (
             f"{url}: {last_args}"
         )
