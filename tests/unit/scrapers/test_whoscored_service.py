@@ -5809,3 +5809,159 @@ def test_collect_profile_pages_stops_early_after_three_consecutive_cf_browser_fa
     assert result.retryable == ["10", "11", "12"]
     assert len(repository.profile_failures) == 3
     assert all(f["state"] == "retryable" for f in repository.profile_failures)
+
+
+@pytest.mark.unit
+def test_discover_catalog_freezes_closed_historical_seasons_unless_full_history(
+    monkeypatch,
+):
+    from scrapers.whoscored.service import WhoScoredIngestService as Svc
+
+    competition = _discovery_competition_row()
+    closed = _discovery_season_row(source_season_id=9000, season_id="2025")
+    closed.update(
+        {
+            "is_active": False,
+            "start": "2025-01-10",
+            "end": "2025-11-20",
+            "source_selected": False,
+        }
+    )
+    active = _discovery_season_row(source_season_id=9001, season_id="2026")
+    active.update(
+        {
+            "is_active": True,
+            "start": "2026-06-01",
+            "end": "2026-07-30",
+            "source_selected": True,
+        }
+    )
+    previous_catalog = SimpleNamespace(
+        competitions=(),
+        all_scopes=lambda: [
+            SimpleNamespace(
+                scope=SimpleNamespace(competition_id=competition["competition_id"]),
+                source_season_id=9000,
+                is_active=False,
+            ),
+            SimpleNamespace(
+                scope=SimpleNamespace(competition_id=competition["competition_id"]),
+                source_season_id=9001,
+                is_active=True,
+            ),
+        ],
+        to_rows=lambda: {"seasons": [closed, active]},
+    )
+    # Include one unseen season (9002) when testing incremental freeze so
+    # requires_stage_backfill=True visits the closed historical season 9000.
+    unseen = _discovery_season_row(source_season_id=9002, season_id="2024")
+    unseen.update(
+        {
+            "is_active": False,
+            "start": "2024-01-10",
+            "end": "2024-11-20",
+            "source_selected": False,
+        }
+    )
+    # Mark closed season 9000 as source_selected=True so it is evaluated as an
+    # activity_candidate before active season 9001.
+    closed["source_selected"] = True
+    active["source_selected"] = False
+    _patch_catalog_discovery(
+        monkeypatch,
+        competition_rows=(competition,),
+        season_rows=(active, closed, unseen),
+        stage_rows=(
+            _discovery_stage_row(source_season_id=9000, stage_id=700),
+            _discovery_stage_row(source_season_id=9001, stage_id=701),
+            _discovery_stage_row(source_season_id=9002, stage_id=702),
+        ),
+        schedule_rows=(
+            {
+                "date": datetime(2026, 7, 11, 19),
+                "region_id": 247,
+                "tournament_id": 36,
+                "source_sex": 1,
+            },
+        ),
+    )
+
+    def run_mode(*, full_history):
+        seen_ttls = {}
+
+        def fake_fetch(self, target, **kwargs):
+            if target.page_kind == "season_stages":
+                seen_ttls[int(target.source_ids["source_season_id"])] = kwargs.get(
+                    "cache_ttl"
+                )
+            content = b"{}"
+            response = TransportResponse(
+                url=target.canonical_url,
+                content=content,
+                status_code=200,
+                headers={},
+                route=TransportRoute.DIRECT_HTTP,
+                wire_bytes=len(content),
+                sha256=hashlib.sha256(content).hexdigest(),
+            )
+            assert kwargs["validator"](response) is True
+            return response, f"s3://raw/{target.target_id}"
+
+        monkeypatch.setattr(Svc, "_fetch", fake_fetch)
+        repo = _CatalogRepository(previous=previous_catalog)
+        Svc.discover_catalog(
+            as_of_date=date(2026, 7, 16),
+            repository=repo,
+            transport=_CatalogTransport(),
+            raw_store=object(),
+            full_history=full_history,
+        )
+        return seen_ttls
+
+    # Incremental discovery freezes the closed 2025 season (cache_ttl=None).
+    inc_ttls = run_mode(full_history=False)
+    assert inc_ttls[9000] is None
+    # Full history still uses bounded 7d TTL on previously inactive seasons.
+    full_ttls = run_mode(full_history=True)
+    assert full_ttls[9000] == timedelta(days=7)
+
+
+@pytest.mark.unit
+def test_target_raw_cache_passes_prefetched_record_and_service_respects_owns_transport(
+    tmp_path,
+):
+    from scrapers.whoscored.service import _TargetRawCache
+
+    seen = {}
+
+    class FakeStore:
+        def load_bytes(self, target, *, record=None):
+            seen["record"] = record
+            return b"ok", record
+
+    target = match_page_target(123)
+    sentinel = SimpleNamespace(fetched_at="2026-12-30T10:00:00Z")
+    cache = _TargetRawCache(
+        FakeStore(),
+        target,
+        allow_load=True,
+        content_type="text/html",
+        prefetched_record=sentinel,
+    )
+    loaded = cache.load(target.target_id)
+    assert loaded is not None and seen["record"] is sentinel
+
+    # Service does not close an injected shared transport.
+    closed = []
+
+    class SharedTransport:
+        raw_cache = None
+
+        def close(self):
+            closed.append("closed")
+
+    service, _repo, _ = _service(tmp_path)
+    service.transport = SharedTransport()
+    service._owns_transport = False
+    service.close()
+    assert closed == []

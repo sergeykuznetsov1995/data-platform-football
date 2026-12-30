@@ -398,3 +398,38 @@ def test_session_cannot_outlive_the_uncertain_commit_fence(monkeypatch):
     with patch("trino.dbapi.connect") as connect:
         trino.WhoScoredTrinoManager(query_max_run_seconds=50)._create_connection()
     assert connect.call_args.kwargs["session_properties"]["query_max_run_time"] == "50s"
+
+
+def test_zero_poll_interval_skips_read_waits_while_preserving_commit_fence(tmp_path):
+    clock = Clock(10)
+    dq = TrinoBudget(tmp_path, clock=clock, sleep=clock.sleep, poll_interval=0)
+    writer = TrinoBudget(tmp_path, clock=clock, sleep=clock.sleep)
+    with writer.statement(["poll:manifest", "commit:target"]):
+        pass
+    assert clock.now == 10
+    # Read-only poll keys do not block on poll_interval=0, even across processes/budgets.
+    with dq.statement(["poll:manifest"]):
+        assert clock.now == 10
+    # Commit keys still honor the full INTERVAL fence on the same root.
+    with dq.statement(["commit:target"]):
+        assert clock.now == 10 + INTERVAL
+    # Uncertain commit waits INTERVAL from previous commit (130), then enforces WRITE_TIMEOUT + INTERVAL.
+    with pytest.raises(OSError):
+        with dq.statement(["commit:target"]):
+            raise OSError("ambiguous")
+    with dq.statement(["commit:target"]):
+        assert clock.now == 10 + 3 * INTERVAL + WRITE_TIMEOUT
+    # Mixed poll + commit still waits for commit only.
+    with dq.statement(["poll:manifest", "commit:other"]):
+        assert clock.now == 10 + 3 * INTERVAL + WRITE_TIMEOUT
+
+
+def test_poll_interval_validation_and_shared_dq_budget(tmp_path, monkeypatch):
+    for bad in (-1, True, float("inf"), float("nan"), "0"):
+        with pytest.raises(ValueError, match="poll_interval"):
+            TrinoBudget(tmp_path, poll_interval=bad)
+    monkeypatch.setenv("WHOSCORED_LOCK_DIR", str(tmp_path))
+    dq = trino.shared_dq_budget()
+    assert dq.root == tmp_path / "trino"
+    assert dq.poll_interval == 0
+    assert trino.shared_budget().poll_interval == INTERVAL

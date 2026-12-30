@@ -67,3 +67,51 @@ def test_ingest_dag_schedule_and_priority_contract(ingest_dag):
     ):
         assert task._init_kwargs["priority_weight"] == 100
         assert task._init_kwargs["weight_rule"] == "absolute"
+
+
+def test_dq_trino_session_reuses_one_dq_budget_connection_lazily_and_closes(
+    ingest_dag, monkeypatch
+):
+    from unittest.mock import patch
+
+    events = []
+
+    class FakeManager:
+        def __init__(self, *, budget=None):
+            events.append(("init", getattr(budget, "poll_interval", None)))
+            self.queries = []
+
+        def __enter__(self):
+            events.append(("enter",))
+            return self
+
+        def execute_query(self, sql):
+            self.queries.append(sql)
+            events.append(("query", sql))
+            if sql == "FAIL":
+                raise RuntimeError("boom")
+            return [(1,)]
+
+        def __exit__(self, *_args):
+            events.append(("exit",))
+
+    with patch("scrapers.whoscored.trino.WhoScoredTrinoManager", FakeManager):
+        # Unused session never opens a connection.
+        with ingest_dag._dq_trino_session():
+            pass
+        assert events == []
+
+        with ingest_dag._dq_trino_session():
+            assert ingest_dag._trino_query("SELECT 1") == [(1,)]
+            with pytest.raises(RuntimeError, match="boom"):
+                ingest_dag._trino_query("FAIL")
+            assert ingest_dag._trino_query("SELECT 2") == [(1,)]
+
+    assert events == [
+        ("init", 0),
+        ("enter",),
+        ("query", "SELECT 1"),
+        ("query", "FAIL"),
+        ("query", "SELECT 2"),
+        ("exit",),
+    ]

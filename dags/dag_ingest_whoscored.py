@@ -24,6 +24,8 @@ import logging
 import os
 import shlex
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -115,11 +117,48 @@ WHOSCORED_DAILY_MAX_FAILED_SCOPE_SHARE = 0.05
 _LISTED = 10
 
 
-def _trino_query(sql: str) -> list[tuple[Any, ...]]:
-    from scrapers.whoscored.trino import WhoScoredTrinoManager
+_ACTIVE_DQ_HOLDER: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_whoscored_active_dq_holder", default=None
+)
 
-    with WhoScoredTrinoManager() as trino:
+
+def _trino_query(sql: str) -> list[tuple[Any, ...]]:
+    holder = _ACTIVE_DQ_HOLDER.get()
+    if holder is not None:
+        manager = holder.get("manager")
+        if manager is None:
+            from scrapers.whoscored.trino import (
+                WhoScoredTrinoManager,
+                shared_dq_budget,
+            )
+
+            manager = WhoScoredTrinoManager(budget=shared_dq_budget())
+            manager.__enter__()
+            holder["manager"] = manager
+        return [tuple(row) for row in manager.execute_query(sql)]
+    from scrapers.whoscored.trino import WhoScoredTrinoManager, shared_dq_budget
+
+    with WhoScoredTrinoManager(budget=shared_dq_budget()) as trino:
         return [tuple(row) for row in trino.execute_query(sql)]
+
+
+_DEFAULT_TRINO_QUERY = _trino_query
+
+
+@contextmanager
+def _dq_trino_session():
+    if _trino_query is not _DEFAULT_TRINO_QUERY:
+        yield
+        return
+    holder: dict[str, Any] = {"manager": None}
+    token = _ACTIVE_DQ_HOLDER.set(holder)
+    try:
+        yield
+    finally:
+        _ACTIVE_DQ_HOLDER.reset(token)
+        manager = holder.get("manager")
+        if manager is not None:
+            manager.__exit__(None, None, None)
 
 
 def _utc_now() -> datetime:
@@ -217,36 +256,37 @@ def validate_data(**context: Any) -> None:
         fired.append("(c) zero successful network answers in the run")
 
     partitions = denominator_partitions(report)
-    try:
-        overdue_sql = render_overdue_sql(now)
-        if report.get("match_lane") == "current":
-            cutoff = (now - timedelta(days=7) + timedelta(hours=DEADLINE_HOURS)).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-            overdue_sql = (f"SELECT * FROM ({overdue_sql}) current_overdue "
-                           f"WHERE deadline >= TIMESTAMP '{cutoff}'")
-        overdue = _trino_query(overdue_sql)
-    except Exception as exc:
-        fired.append(f"(d) overdue query failed: {type(exc).__name__}: {exc}")
-    else:
-        if overdue:
-            games = [f"{row[0]}={row[1]}#{row[2]}" for row in overdue]
-            fired.append(
-                f"(d) {len(overdue)} denominator game(s) past the 24 h deadline "
-                f"without a success: {_listed(games)}"
-            )
-    if partitions:
+    with _dq_trino_session():
         try:
-            older, absent = stale_schedule_partitions(
-                _trino_query, partitions, now, inactive_partitions(report)
-            )
-        except Exception as exc:
-            fired.append(f"(e) schedule freshness query failed: {type(exc).__name__}: {exc}")
-        else:
-            if older or absent:
-                fired.append(
-                    "(e) " + _schedule_rule_text(older, absent, SCHEDULE_MAX_AGE_HOURS)
+            overdue_sql = render_overdue_sql(now)
+            if report.get("match_lane") == "current":
+                cutoff = (now - timedelta(days=7) + timedelta(hours=DEADLINE_HOURS)).strftime(
+                    "%Y-%m-%d %H:%M:%S"
                 )
+                overdue_sql = (f"SELECT * FROM ({overdue_sql}) current_overdue "
+                               f"WHERE deadline >= TIMESTAMP '{cutoff}'")
+            overdue = _trino_query(overdue_sql)
+        except Exception as exc:
+            fired.append(f"(d) overdue query failed: {type(exc).__name__}: {exc}")
+        else:
+            if overdue:
+                games = [f"{row[0]}={row[1]}#{row[2]}" for row in overdue]
+                fired.append(
+                    f"(d) {len(overdue)} denominator game(s) past the 24 h deadline "
+                    f"without a success: {_listed(games)}"
+                )
+        if partitions:
+            try:
+                older, absent = stale_schedule_partitions(
+                    _trino_query, partitions, now, inactive_partitions(report)
+                )
+            except Exception as exc:
+                fired.append(f"(e) schedule freshness query failed: {type(exc).__name__}: {exc}")
+            else:
+                if older or absent:
+                    fired.append(
+                        "(e) " + _schedule_rule_text(older, absent, SCHEDULE_MAX_AGE_HOURS)
+                    )
 
     logger.info(
         "WhoScored daily: status=%s scopes=%d denominator=%d probes=%d "
@@ -315,64 +355,65 @@ def validate_bronze_freshness(**context: Any) -> None:
     except AirflowException as exc:
         _add("freshness[denominator]", False, error=str(exc))
     else:
-        name = f"freshness[whoscored_schedule per partition, max {SCHEDULE_MAX_AGE_HOURS}h]"
-        try:
-            older, absent = stale_schedule_partitions(
-                _trino_query, partitions, now, inactive_partitions(report)
-            )
-        except Exception as exc:
-            _add(name, False, error=f"{type(exc).__name__}: {exc}")
-        else:
-            stale = len(older) + len(absent)
-            _add(
-                name,
-                not stale,
-                details=(
-                    f"{stale}/{len(partitions)} stale: "
-                    + _schedule_rule_text(older, absent, SCHEDULE_MAX_AGE_HOURS)
-                    if stale
-                    else f"{len(partitions)} partitions fresh"
-                ),
-            )
-        for table in CONTENT_TABLES:
-            name = f"freshness[{table} over denominator, max {CONTENT_MAX_AGE_HOURS}h]"
+        with _dq_trino_session():
+            name = f"freshness[whoscored_schedule per partition, max {SCHEDULE_MAX_AGE_HOURS}h]"
             try:
-                age = content_age_hours(_trino_query, table, partitions, now)
+                older, absent = stale_schedule_partitions(
+                    _trino_query, partitions, now, inactive_partitions(report)
+                )
             except Exception as exc:
                 _add(name, False, error=f"{type(exc).__name__}: {exc}")
-                continue
-            _add(
-                name,
-                age is not None and age <= CONTENT_MAX_AGE_HOURS,
-                details=f"age={'never' if age is None else f'{age:.0f}h'}",
+            else:
+                stale = len(older) + len(absent)
+                _add(
+                    name,
+                    not stale,
+                    details=(
+                        f"{stale}/{len(partitions)} stale: "
+                        + _schedule_rule_text(older, absent, SCHEDULE_MAX_AGE_HOURS)
+                        if stale
+                        else f"{len(partitions)} partitions fresh"
+                    ),
+                )
+            for table in CONTENT_TABLES:
+                name = f"freshness[{table} over denominator, max {CONTENT_MAX_AGE_HOURS}h]"
+                try:
+                    age = content_age_hours(_trino_query, table, partitions, now)
+                except Exception as exc:
+                    _add(name, False, error=f"{type(exc).__name__}: {exc}")
+                    continue
+                _add(
+                    name,
+                    age is not None and age <= CONTENT_MAX_AGE_HOURS,
+                    details=f"age={'never' if age is None else f'{age:.0f}h'}",
+                )
+            # Weekly stage xG (WARNING only: a stale feed is shown, never red).
+            name = (
+                "freshness[whoscored stage xG per active partition, "
+                f"max {STAGE_XG_MAX_AGE_HOURS // 24}d]"
             )
-        # Weekly stage xG (WARNING only: a stale feed is shown, never red).
-        name = (
-            "freshness[whoscored stage xG per active partition, "
-            f"max {STAGE_XG_MAX_AGE_HOURS // 24}d]"
-        )
-        try:
-            older, absent, checked = stale_stage_xg_partitions(
-                _trino_query, partitions, now, inactive_partitions(report)
-            )
-        except Exception as exc:
-            _add(name, False, error=f"{type(exc).__name__}: {exc}", severity="WARNING")
-        else:
-            parts = []
-            if older:
-                parts.append(f"{len(older)} older: {_listed(older)}")
-            if absent:
-                parts.append(f"{len(absent)} without stage xG: {_listed(absent)}")
-            _add(
-                name,
-                not parts,
-                details=(
-                    f"{len(older) + len(absent)}/{checked} stale: " + "; ".join(parts)
-                    if parts
-                    else f"{checked} active partitions fresh"
-                ),
-                severity="WARNING",
-            )
+            try:
+                older, absent, checked = stale_stage_xg_partitions(
+                    _trino_query, partitions, now, inactive_partitions(report)
+                )
+            except Exception as exc:
+                _add(name, False, error=f"{type(exc).__name__}: {exc}", severity="WARNING")
+            else:
+                parts = []
+                if older:
+                    parts.append(f"{len(older)} older: {_listed(older)}")
+                if absent:
+                    parts.append(f"{len(absent)} without stage xG: {_listed(absent)}")
+                _add(
+                    name,
+                    not parts,
+                    details=(
+                        f"{len(older) + len(absent)}/{checked} stale: " + "; ".join(parts)
+                        if parts
+                        else f"{checked} active partitions fresh"
+                    ),
+                    severity="WARNING",
+                )
     logger.info("validate_bronze_freshness: %s", dq.summary())
     telegram_dq_summary(dq, header="WhoScored Bronze freshness")
     if dq.errors:

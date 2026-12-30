@@ -333,6 +333,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "runner exits successfully without work"
         ),
     )
+    parser.add_argument(
+        "--include-frozen",
+        action="store_true",
+        default=False,
+        help=(
+            "daily only: re-check closed inactive denominator seasons that "
+            "would otherwise be skipped when already verified in Bronze"
+        ),
+    )
     parser.add_argument("--output", default="/tmp/whoscored_result.json")
     return parser
 
@@ -1207,12 +1216,64 @@ def _set_scope_status(scope_record: dict[str, Any]) -> None:
         scope_record["status"] = "failed"
 
 
-def _collect_traffic(report: dict[str, Any], scope: RunnerScope, service: Any) -> None:
+def _snapshot_traffic(source: Mapping[str, Any]) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {}
+    for key, value in source.items():
+        if isinstance(value, Mapping):
+            snapshot[key] = _snapshot_traffic(value)
+        elif isinstance(value, list):
+            snapshot[key] = list(value)
+        else:
+            snapshot[key] = value
+    return snapshot
+
+
+def _diff_traffic(
+    after: Mapping[str, Any], before: Mapping[str, Any]
+) -> dict[str, Any]:
+    delta: dict[str, Any] = {}
+    for key, value in after.items():
+        prev = before.get(key)
+        if isinstance(value, Mapping):
+            prev_map = prev if isinstance(prev, Mapping) else {}
+            sub = _diff_traffic(value, prev_map)
+            if sub:
+                delta[key] = sub
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            prev_num = (
+                prev
+                if isinstance(prev, (int, float)) and not isinstance(prev, bool)
+                else 0
+            )
+            diff = value - prev_num
+            if diff != 0:
+                delta[key] = diff
+        elif isinstance(value, list):
+            prev_len = len(prev) if isinstance(prev, list) else 0
+            if len(value) > prev_len:
+                delta[key] = list(value[prev_len:])
+        elif value != prev:
+            delta[key] = value
+    return delta
+
+
+def _collect_traffic(
+    report: dict[str, Any],
+    scope: RunnerScope,
+    service: Any,
+    *,
+    baseline: Optional[Mapping[str, Any]] = None,
+) -> None:
     try:
-        traffic = service.traffic_stats() or {}
+        raw_traffic = service.traffic_stats() or {}
     except Exception as exc:
         logger.warning("traffic_stats failed for %s: %s", scope.spec, exc)
-        traffic = {}
+        raw_traffic = {}
+    traffic = (
+        _diff_traffic(raw_traffic, baseline)
+        if baseline is not None and isinstance(raw_traffic, Mapping)
+        else raw_traffic
+    )
     existing = report["traffic_by_scope"].get(scope.spec)
     if isinstance(existing, MutableMapping) and isinstance(traffic, Mapping):
         _merge_traffic(existing, traffic)
@@ -1555,107 +1616,201 @@ def _run_service_operations(
     report: dict[str, Any],
     args: argparse.Namespace,
     operations: Sequence[str],
+    frozen_scopes: Iterable[str] = (),
 ) -> None:
+    import inspect
+
     proxy_unavailable = _proxy_unavailable_type()
     daily_matches = args.command == "daily" and args.daily_part == "matches"
     preview_first = set(os.environ.get("WHOSCORED_PREVIEW_FIRST_SCOPES", "").splitlines())
+    frozen_set = set(frozen_scopes)
+    try:
+        init_params = inspect.signature(service_cls).parameters
+    except (TypeError, ValueError):
+        init_params = {}
+    can_share_transport = "transport" in init_params and "raw_store" in init_params
     retryable_daily_scopes: list[
         tuple[RunnerScope, Any, dict[str, Any], dict[str, list[int]], tuple[str, ...]]
     ] = []
-    for scope, runtime_scope in selected:
-        scope_record = _scope_record(report, scope)
-        scope_record["status"] = "running"
-        # Start with finished games unless matches failed last run in this scope.
-        scope_operations = operations
-        if daily_matches and scope.spec not in preview_first:
-            scope_operations = ("schedule", "matches", "previews")
-        scope_retry_ops: dict[str, list[int]] = {}
-        scope_remaining_ops: tuple[str, ...] = ()
-        try:
-            with _transport_scope_environment(scope, "+".join(operations)):
-                service_context = service_cls(
-                    runtime_scope,
-                    catalog=catalog,
-                    repository=repository,
-                )
-                with service_context as service:
-                    try:
-                        # ipify through the pool before every work item.
-                        service.probe_egress()
-                    except proxy_unavailable:
-                        _collect_traffic(report, scope, service)
-                        raise
-                    for op_idx, operation in enumerate(scope_operations):
-                        try:
-                            result = _invoke(service, operation, args)
-                            _merge_result(report, result, scope_record=scope_record)
-                            _record_result_state(
-                                report, scope_record, scope, operation, result
-                            )
-                            if (
-                                daily_matches
-                                and operation in ("matches", "previews")
-                                and result.retryable
-                                and not result.errors
-                                and not getattr(result, "terminal", None)
-                            ):
-                                retry_ids = [
-                                    int(item)
-                                    for item in result.retryable
-                                    if str(item).isdigit()
-                                ]
-                                if (
-                                    len(retry_ids) == len(result.retryable)
-                                    and 1 <= len(retry_ids) <= DAILY_MATCH_RETRY_MAX_IDS
-                                    and all(
-                                        bool(err.get("retryable"))
-                                        for err in scope_record["errors"]
+    shared_transport: Any = None
+    shared_raw_store: Any = None
+    _unprobed = object()
+    shared_transport_probed_proxy: Any = _unprobed
+    with ExitStack() as shared_stack:
+        for scope, runtime_scope in selected:
+            scope_record = _scope_record(report, scope)
+            if scope.spec in frozen_set and scope.spec not in preview_first:
+                _set_scope_status(scope_record)
+                continue
+            scope_record["status"] = "running"
+            # Start with finished games unless matches failed last run in this scope.
+            scope_operations = operations
+            if daily_matches and scope.spec not in preview_first:
+                scope_operations = ("schedule", "matches", "previews")
+            scope_retry_ops: dict[str, list[int]] = {}
+            scope_remaining_ops: tuple[str, ...] = ()
+            traffic_baseline: Optional[dict[str, Any]] = None
+            try:
+                with _transport_scope_environment(scope, "+".join(operations)):
+                    if can_share_transport and shared_transport is not None:
+                        if (
+                            hasattr(shared_transport, "context")
+                            and hasattr(shared_transport.context, "scope")
+                        ):
+                            try:
+                                from scrapers.whoscored.transport import TransportContext
+
+                                shared_transport.context = (
+                                    TransportContext.from_env().request_context(
+                                        scope=scope.spec
                                     )
-                                ):
-                                    scope_retry_ops[operation] = retry_ids
-                                    if operation == "matches":
-                                        scope_remaining_ops = tuple(
-                                            scope_operations[op_idx + 1 :]
-                                        )
-                            if scope_record["errors"]:
-                                # Stop this scope on its first failed operation.
-                                # Previews that only reported retryable items
-                                # (no hard error) still let finished matches run:
-                                # a retryable preview must not starve the match
-                                # lane for 12 hours (#WS-81).
-                                if not (
-                                    operation == "previews"
+                                )
+                            except Exception:
+                                logger.debug(
+                                    "Could not refresh shared transport context for %s",
+                                    scope.spec,
+                                    exc_info=True,
+                                )
+                        try:
+                            traffic_baseline = _snapshot_traffic(
+                                shared_transport.get_traffic_stats() or {}
+                            )
+                        except Exception:
+                            traffic_baseline = {}
+                        service_context = service_cls(
+                            runtime_scope,
+                            catalog=catalog,
+                            repository=repository,
+                            transport=shared_transport,
+                            raw_store=shared_raw_store,
+                        )
+                    else:
+                        service_context = service_cls(
+                            runtime_scope,
+                            catalog=catalog,
+                            repository=repository,
+                        )
+                        if (
+                            can_share_transport
+                            and getattr(service_context, "transport", None) is not None
+                            and getattr(service_context, "raw_store", None) is not None
+                        ):
+                            shared_transport = service_context.transport
+                            shared_raw_store = service_context.raw_store
+                            service_context._owns_transport = False
+                            closer = getattr(shared_transport, "close", None)
+                            if callable(closer):
+                                shared_stack.callback(closer)
+                            try:
+                                traffic_baseline = _snapshot_traffic(
+                                    shared_transport.get_traffic_stats() or {}
+                                )
+                            except Exception:
+                                traffic_baseline = {}
+                    with service_context as service:
+                        reused_transport = (
+                            can_share_transport
+                            and shared_transport is not None
+                            and getattr(service, "transport", None) is shared_transport
+                        )
+                        cur_proxy = (
+                            getattr(shared_transport, "_pool_proxy_url", None)
+                            if reused_transport
+                            else None
+                        )
+                        need_probe = not (
+                            reused_transport
+                            and shared_transport_probed_proxy is not _unprobed
+                            and cur_proxy == shared_transport_probed_proxy
+                        )
+                        if need_probe:
+                            try:
+                                # ipify through the pool before every new sticky member.
+                                service.probe_egress()
+                            except proxy_unavailable:
+                                _collect_traffic(
+                                    report, scope, service, baseline=traffic_baseline
+                                )
+                                raise
+                            if reused_transport:
+                                shared_transport_probed_proxy = getattr(
+                                    shared_transport, "_pool_proxy_url", None
+                                )
+                        for op_idx, operation in enumerate(scope_operations):
+                            try:
+                                result = _invoke(service, operation, args)
+                                _merge_result(report, result, scope_record=scope_record)
+                                _record_result_state(
+                                    report, scope_record, scope, operation, result
+                                )
+                                if (
+                                    daily_matches
+                                    and operation in ("matches", "previews")
+                                    and result.retryable
                                     and not result.errors
                                     and not getattr(result, "terminal", None)
                                 ):
-                                    break
-                        except proxy_unavailable:
-                            _collect_traffic(report, scope, service)
-                            raise
-                        except Exception as exc:
-                            _record_error(report, scope_record, scope, operation, exc)
-                            break
-                    _collect_traffic(report, scope, service)
-        except proxy_unavailable as exc:
-            # Dead pool: stop the run; this and the remaining scopes are
-            # left as they are (no error rows, no retry state).
-            _mark_source_unavailable(report, exc, scope_record)
-            return
-        except Exception as exc:
-            _record_error(report, scope_record, scope, "service", exc)
-        if scope_retry_ops and all(
-            bool(err.get("retryable")) for err in scope_record["errors"]
-        ):
-            retryable_daily_scopes.append(
-                (
-                    scope,
-                    runtime_scope,
-                    scope_record,
-                    scope_retry_ops,
-                    scope_remaining_ops,
+                                    retry_ids = [
+                                        int(item)
+                                        for item in result.retryable
+                                        if str(item).isdigit()
+                                    ]
+                                    if (
+                                        len(retry_ids) == len(result.retryable)
+                                        and 1 <= len(retry_ids) <= DAILY_MATCH_RETRY_MAX_IDS
+                                        and all(
+                                            bool(err.get("retryable"))
+                                            for err in scope_record["errors"]
+                                        )
+                                    ):
+                                        scope_retry_ops[operation] = retry_ids
+                                        if operation == "matches":
+                                            scope_remaining_ops = tuple(
+                                                scope_operations[op_idx + 1 :]
+                                            )
+                                if scope_record["errors"]:
+                                    # Stop this scope on its first failed operation.
+                                    # Previews that only reported retryable items
+                                    # (no hard error) still let finished matches run:
+                                    # a retryable preview must not starve the match
+                                    # lane for 12 hours (#WS-81).
+                                    if not (
+                                        operation == "previews"
+                                        and not result.errors
+                                        and not getattr(result, "terminal", None)
+                                    ):
+                                        break
+                            except proxy_unavailable:
+                                _collect_traffic(
+                                    report, scope, service, baseline=traffic_baseline
+                                )
+                                raise
+                            except Exception as exc:
+                                _record_error(report, scope_record, scope, operation, exc)
+                                break
+                        _collect_traffic(
+                            report, scope, service, baseline=traffic_baseline
+                        )
+            except proxy_unavailable as exc:
+                # Dead pool: stop the run; this and the remaining scopes are
+                # left as they are (no error rows, no retry state).
+                _mark_source_unavailable(report, exc, scope_record)
+                return
+            except Exception as exc:
+                _record_error(report, scope_record, scope, "service", exc)
+            if scope_retry_ops and all(
+                bool(err.get("retryable")) for err in scope_record["errors"]
+            ):
+                retryable_daily_scopes.append(
+                    (
+                        scope,
+                        runtime_scope,
+                        scope_record,
+                        scope_retry_ops,
+                        scope_remaining_ops,
+                    )
                 )
-            )
-        _set_scope_status(scope_record)
+            _set_scope_status(scope_record)
 
     if daily_matches and 0 < len(retryable_daily_scopes) <= DAILY_MATCH_RETRY_MAX_SCOPES:
         def _retry_single_op(
@@ -2726,6 +2881,34 @@ def _run_scoped_workflow(
                     and os.path.isdir(os.path.dirname(HISTORY_STATE_PATH))
                 ):
                     os.environ[HISTORY_STATE_PATH_ENV] = HISTORY_STATE_PATH
+                frozen_scopes: set[str] = set()
+                if (
+                    not scopes
+                    and not getattr(args, "include_frozen", False)
+                    and os.environ.get("WHOSCORED_INCLUDE_FROZEN_SCOPES") != "1"
+                ):
+                    ready_fn = getattr(repository, "frozen_daily_scopes_ready", None)
+                    if callable(ready_fn):
+                        try:
+                            frozen_scopes = set(
+                                ready_fn(
+                                    [season for _, season in selected],
+                                    daily_part=args.daily_part,
+                                    split_lanes=(args.split_lanes == "true"),
+                                    as_of=args.as_of_date,
+                                )
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Could not evaluate frozen daily WhoScored scopes: %s",
+                                exc,
+                            )
+                            frozen_scopes = set()
+                        if frozen_scopes:
+                            logger.info(
+                                "Skipping %d verified frozen inactive WhoScored scopes",
+                                len(frozen_scopes),
+                            )
                 try:
                     _run_service_operations(
                         service_cls=service_cls,
@@ -2735,6 +2918,7 @@ def _run_scoped_workflow(
                         report=report,
                         args=args,
                         operations=_operations("daily", args.daily_part),
+                        frozen_scopes=frozen_scopes,
                     )
                 finally:
                     if previous_rotation is None:

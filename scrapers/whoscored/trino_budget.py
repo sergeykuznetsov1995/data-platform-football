@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import sqlite3
 import time
 from contextlib import ExitStack, closing, contextmanager
@@ -19,10 +20,30 @@ _COOLING, _IN_FLIGHT, _UNCERTAIN = 0, 1, 2
 
 
 class TrinoBudget:
-    def __init__(self, root, *, clock=time.monotonic, sleep=time.sleep):
+    def __init__(
+        self,
+        root,
+        *,
+        clock=time.monotonic,
+        sleep=time.sleep,
+        poll_interval=INTERVAL,
+    ):
+        if (
+            isinstance(poll_interval, bool)
+            or not isinstance(poll_interval, (int, float))
+            or not math.isfinite(poll_interval)
+            or poll_interval < 0
+        ):
+            raise ValueError("poll_interval must be a finite non-negative number")
         self.root = Path(root)
         self.clock = clock
         self.sleep = sleep
+        self.poll_interval = poll_interval
+
+    def _cooldown_seconds(self, key: str, *, uncertain: bool = False) -> float:
+        if key.startswith("commit:"):
+            return INTERVAL + (WRITE_TIMEOUT if uncertain else 0)
+        return self.poll_interval
 
     @contextmanager
     def _locked(self, keys):
@@ -56,7 +77,10 @@ class TrinoBudget:
     def statement(self, keys, *, rejected=None):
         """Hold each relation through server completion, including all result pages."""
         keys = sorted(set(keys))
-        if not keys:
+        if not keys or (
+            self.poll_interval == 0
+            and all(not key.startswith("commit:") for key in keys)
+        ):
             yield
             return
         boot = _BOOT.read_text().strip()
@@ -76,8 +100,8 @@ class TrinoBudget:
                             # We own the flock. A former holder could have submitted
                             # just before it died, long after acquiring the slot.
                             uncertain = bool(active) and key.startswith("commit:")
-                            recovered = (
-                                now + INTERVAL + (WRITE_TIMEOUT if uncertain else 0)
+                            recovered = now + self._cooldown_seconds(
+                                key, uncertain=uncertain
                             )
                             due = recovered if old_boot != boot else max(due, recovered)
                             state = _UNCERTAIN if uncertain else _COOLING
@@ -98,11 +122,8 @@ class TrinoBudget:
                                     key,
                                     boot,
                                     now
-                                    + INTERVAL
-                                    + (
-                                        WRITE_TIMEOUT
-                                        if key.startswith("commit:")
-                                        else 0
+                                    + self._cooldown_seconds(
+                                        key, uncertain=key.startswith("commit:")
                                     ),
                                 )
                                 for key in keys
@@ -121,11 +142,16 @@ class TrinoBudget:
                     finally:
                         # The last POST may have happened just before the error.
                         # Keep its full server lifetime, including across reboots.
-                        done = self.clock() + INTERVAL
+                        end_now = self.clock()
                         updates = [
-                            (done + WRITE_TIMEOUT, _UNCERTAIN, key)
-                            if key in uncertain
-                            else (done, _COOLING, key)
+                            (
+                                end_now
+                                + self._cooldown_seconds(
+                                    key, uncertain=(key in uncertain)
+                                ),
+                                _UNCERTAIN if key in uncertain else _COOLING,
+                                key,
+                            )
                             for key in keys
                         ]
                         with self._db() as db:

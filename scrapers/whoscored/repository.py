@@ -7541,12 +7541,58 @@ class WhoScoredRepository:
         )
         return int(rows[0][0]) if rows else None
 
+    def _count_pyiceberg_rows_streaming(
+        self,
+        table: str,
+        expr: Any,
+        *,
+        field: str = "_scope_batch_id",
+        stop_after_one: bool = False,
+    ) -> int:
+        target, _ = self._load_table_with_snapshot_id(table)
+        if target is None:
+            return 0
+        available = [str(f.name) for f in target.schema().fields]
+        if not available:
+            return 0
+        col = field if field in available else available[0]
+        scan_kwargs: dict[str, Any] = {
+            "row_filter": expr,
+            "selected_fields": (col,),
+        }
+        if stop_after_one:
+            scan_kwargs["limit"] = 1
+        scan = target.scan(**scan_kwargs)
+        if hasattr(scan, "to_arrow_batch_reader"):
+            total = 0
+            for batch in scan.to_arrow_batch_reader():
+                if batch.num_rows > 0:
+                    if stop_after_one:
+                        return 1
+                    total += int(batch.num_rows)
+            return total
+        return int(scan.to_arrow().num_rows)
+
     def _scope_batch_count(
         self, table: str, *, league: str, season: str, batch_id: str
     ) -> int:
         if self.uses_pyiceberg:
-            if not self._iceberg_table_exists(table):
+            target, _ = self._load_table_with_snapshot_id(table)
+            if target is None:
                 return 0
+            available = {f.name for f in target.schema().fields}
+            if "_scope_batch_id" in available:
+                return self._count_pyiceberg_rows_streaming(
+                    table,
+                    scope_filter_expression(
+                        {
+                            "league": league,
+                            "season": season,
+                            "_scope_batch_id": batch_id,
+                        }
+                    ),
+                    field="_scope_batch_id",
+                )
             return len(
                 self._scan_projected(
                     table,
@@ -7791,39 +7837,95 @@ class WhoScoredRepository:
                 raise BatchConflict(
                     f"{table} lacks the xG entity_key read contract"
                 )
-            requested_ids = {int(value) for value in stage_ids}
+            requested_ids = sorted({int(value) for value in stage_ids})
             if not requested_ids:
                 return
             category = STAGE_XG_CATEGORIES[table]
-            proj = tuple(dict.fromkeys([*columns, "stage_id"]))
-            if batch_id is not None:
-                scanned = self._scan_projected(
-                    table,
-                    proj,
-                    scope_filter={
-                        "league": league,
-                        "season": season,
-                        "source_category": category,
-                        "_scope_batch_id": batch_id,
-                    },
+            if batch_id is None:
+                manifest = self._latest_scope_table_manifest(
+                    league, season, table
+                )
+                stage_batch: Optional[str] = (
+                    str(manifest["batch_id"])
+                    if manifest and manifest.get("batch_id") is not None
+                    else None
                 )
             else:
-                scanned = self._current_stage_feed_rows_pyiceberg(
-                    league,
-                    season,
-                    table=table,
-                    columns=proj,
-                    extra_filter={"source_category": category},
-                )
-            matched = [
-                r
-                for r in scanned
-                if r.get("stage_id") is not None
-                and int(r["stage_id"]) in requested_ids
-            ]
-            matched.sort(key=lambda r: str(r.get("entity_key") or ""))
-            for r in matched:
-                yield {col: r.get(col) for col in columns}
+                stage_batch = batch_id
+            available = {str(field.name) for field in target.schema().fields}
+            if any(
+                req not in available
+                for req in ("league", "season", "source_category")
+            ):
+                return
+            proj = tuple(dict.fromkeys([*columns, "stage_id"]))
+            present = [col for col in proj if col in available]
+            missing = [col for col in proj if col not in available]
+            for start in range(0, len(requested_ids), _STAGE_XG_STAGE_CHUNK):
+                chunk_ids = requested_ids[start : start + _STAGE_XG_STAGE_CHUNK]
+                chunk_set = set(chunk_ids)
+                scope_filter: dict[str, Any] = {
+                    "league": league,
+                    "season": season,
+                    "source_category": category,
+                }
+                if stage_batch is not None:
+                    if "_scope_batch_id" not in available:
+                        continue
+                    scope_filter["_scope_batch_id"] = stage_batch
+                row_filter = scope_filter_expression(scope_filter)
+                if "stage_id" in available:
+                    from pyiceberg.expressions import And, In
+
+                    row_filter = And(row_filter, In("stage_id", chunk_ids))
+                if present:
+                    scan_cols = list(present)
+                    if (
+                        stage_batch is None
+                        and "_scope_batch_id" in available
+                        and "_scope_batch_id" not in scan_cols
+                    ):
+                        scan_cols.append("_scope_batch_id")
+                    scan = target.scan(
+                        row_filter=row_filter,
+                        selected_fields=tuple(scan_cols),
+                    )
+                    chunk_rows: list[dict[str, Any]] = []
+                    if hasattr(scan, "to_arrow_batch_reader"):
+                        for batch in scan.to_arrow_batch_reader():
+                            if batch.num_rows == 0:
+                                continue
+                            batch_tbl = pa.Table.from_batches([batch])
+                            batch_rows = self._arrow_to_rows(batch_tbl, missing)
+                            for r in batch_rows:
+                                if (
+                                    stage_batch is None
+                                    and r.get("_scope_batch_id") is not None
+                                ):
+                                    continue
+                                if (
+                                    r.get("stage_id") is not None
+                                    and int(r["stage_id"]) in chunk_set
+                                ):
+                                    chunk_rows.append(r)
+                    else:
+                        arrow_tbl = scan.to_arrow()
+                        for r in self._arrow_to_rows(arrow_tbl, missing):
+                            if (
+                                stage_batch is None
+                                and r.get("_scope_batch_id") is not None
+                            ):
+                                continue
+                            if (
+                                r.get("stage_id") is not None
+                                and int(r["stage_id"]) in chunk_set
+                            ):
+                                chunk_rows.append(r)
+                else:
+                    chunk_rows = []
+                chunk_rows.sort(key=lambda r: str(r.get("entity_key") or ""))
+                for r in chunk_rows:
+                    yield {col: r.get(col) for col in columns}
             return
         if not self.trino.table_exists(self.schema, table):
             return
@@ -8006,6 +8108,184 @@ class WhoScoredRepository:
             self._cleanup_superseded_player_stage_batches(
                 league=league, season=season, batch_id=batch_id, expected=expected
             )
+
+    def frozen_daily_scopes_ready(
+        self,
+        catalog_seasons: Sequence[Any],
+        *,
+        daily_part: str = "matches",
+        split_lanes: bool = True,
+        as_of: Optional[date | str] = None,
+    ) -> set[str]:
+        """Return closed inactive denominator scopes already verified in Bronze.
+
+        Conservative fail-open-to-fetch: any missing manifest, older parser
+        version, unchecked stage, pending history backlog (when split_lanes is
+        False), or leftover superseded player rows keeps the scope active for
+        the run.
+        """
+        if not self.uses_pyiceberg or not catalog_seasons:
+            return set()
+        if isinstance(as_of, str):
+            reference_date = date.fromisoformat(as_of[:10])
+        elif isinstance(as_of, datetime):
+            reference_date = as_of.date()
+        elif isinstance(as_of, date):
+            reference_date = as_of
+        else:
+            reference_date = datetime.now(timezone.utc).date()
+        cutoff = reference_date - timedelta(days=14)
+        candidates: list[tuple[str, str]] = []
+        for item in catalog_seasons:
+            if getattr(item, "is_active", None) is not False:
+                continue
+            raw_end = getattr(item, "end", None)
+            if raw_end is None:
+                continue
+            if isinstance(raw_end, datetime):
+                end_date = raw_end.date()
+            elif isinstance(raw_end, date):
+                end_date = raw_end
+            else:
+                try:
+                    end_date = date.fromisoformat(str(raw_end)[:10])
+                except ValueError:
+                    continue
+            if end_date >= cutoff:
+                continue
+            scope_obj = getattr(item, "scope", None)
+            if scope_obj is None:
+                continue
+            candidates.append(
+                (str(scope_obj.competition_id), str(scope_obj.season_id))
+            )
+        if not candidates:
+            return set()
+        by_scope = self._scope_manifest_all_scopes()
+        ready: set[str] = set()
+        if daily_part == "matches":
+            coverage = self.history_coverage() if not split_lanes else {}
+            for league, season in candidates:
+                rows = [
+                    r
+                    for r in by_scope.get((league, season), ())
+                    if str(r.get("entity_group") or "") == "season"
+                ]
+                if not rows:
+                    continue
+                latest = max(
+                    rows,
+                    key=lambda r: (
+                        _nl(r.get("completed_at")),
+                        _nl(r.get("_ingested_at")),
+                        _nl(r.get("batch_id")),
+                    ),
+                )
+                if str(latest.get("parser_version") or "") != PARSER_VERSION:
+                    continue
+                try:
+                    counts = json.loads(
+                        str(latest.get("entity_counts_json") or "{}")
+                    )
+                except ValueError:
+                    continue
+                if int(counts.get("whoscored_schedule") or 0) <= 0:
+                    continue
+                if not split_lanes:
+                    cov_entry = coverage.get((league, season))
+                    if (
+                        cov_entry is None
+                        or int(cov_entry.get("remaining", 1)) != 0
+                    ):
+                        continue
+                ready.add(f"{league}={season}")
+            return ready
+        if daily_part == "stages":
+            from pyiceberg.expressions import And, EqualTo, In
+
+            for league, season in candidates:
+                rows_for_scope = by_scope.get((league, season), ())
+                stage_rows = [
+                    r
+                    for r in rows_for_scope
+                    if any(
+                        _json_has_key(r.get("entity_counts_json"), t)
+                        for t in STAGE_XG_CATEGORIES
+                    )
+                ]
+                if not stage_rows:
+                    continue
+                latest = max(
+                    stage_rows,
+                    key=lambda r: (
+                        _nl(r.get("completed_at")),
+                        _nl(r.get("_ingested_at")),
+                        _nl(r.get("batch_id")),
+                    ),
+                )
+                if (
+                    str(latest.get("parser_version") or "")
+                    not in CATALOG_AND_STAGE_FEED_PARSER_VERSIONS
+                ):
+                    continue
+                try:
+                    states = json.loads(
+                        str(latest.get("dataset_states_json") or "{}")
+                    )
+                except ValueError:
+                    continue
+                if states.get("__feed_policy__") != STAGE_XG_FEED_POLICY:
+                    continue
+                feed_checks = states.get("__feed_checks__")
+                if not isinstance(feed_checks, Mapping) or not feed_checks:
+                    continue
+                if not all(
+                    isinstance(v, Mapping) and v.get("final") is True
+                    for v in feed_checks.values()
+                ):
+                    continue
+                expected_stage_ids = set(
+                    self.latest_schedule_stage_ids(league, season)
+                )
+                checked_stage_ids = {
+                    int(k) for k in feed_checks if str(k).isdigit()
+                }
+                if expected_stage_ids and not expected_stage_ids.issubset(
+                    checked_stage_ids
+                ):
+                    continue
+                latest_batch_id = str(latest.get("batch_id") or "")
+                superseded = sorted(
+                    {
+                        str(r["batch_id"])
+                        for r in rows_for_scope
+                        if r.get("batch_id")
+                        and str(r["batch_id"]) != latest_batch_id
+                        and _json_has_key(
+                            r.get("entity_counts_json"),
+                            "whoscored_player_stage_stats",
+                        )
+                    }
+                )
+                if superseded:
+                    has_leftover = (
+                        self._count_pyiceberg_rows_streaming(
+                            "whoscored_player_stage_stats",
+                            And(
+                                EqualTo("league", league),
+                                EqualTo("season", season),
+                                In("_scope_batch_id", superseded),
+                            ),
+                            field="_scope_batch_id",
+                            stop_after_one=True,
+                        )
+                        > 0
+                    )
+                    if has_leftover:
+                        continue
+                ready.add(f"{league}={season}")
+            return ready
+        return set()
 
     def has_physical_legacy_rows(self, league: str, season: str) -> bool:
         """Return True when the scope partition still has pre-V2 rows (0 manifest polls)."""
@@ -8504,6 +8784,7 @@ class WhoScoredRepository:
                     and _json_has_key(r.get("entity_counts_json"), table)
                 }
             )
+            deleted_any = False
             if superseded_batches:
                 latest_now = self._latest_scope_table_manifest(
                     league, season, table
@@ -8512,21 +8793,30 @@ class WhoScoredRepository:
                     latest_now
                     and str(latest_now.get("batch_id") or "") == batch_id
                 ):
-                    self._delete_pyiceberg_rows(
-                        table,
-                        And(
-                            EqualTo("league", league),
-                            EqualTo("season", season),
-                            In("_scope_batch_id", superseded_batches),
-                        ),
+                    delete_expr = And(
+                        EqualTo("league", league),
+                        EqualTo("season", season),
+                        In("_scope_batch_id", superseded_batches),
                     )
-            kept = self._scope_batch_count(
-                table, league=league, season=season, batch_id=batch_id
-            )
-            if kept != expected:
-                raise BatchConflict(
-                    f"scope batch {batch_id}/{table}: cleanup kept={kept}, expected={expected}"
+                    if (
+                        self._count_pyiceberg_rows_streaming(
+                            table,
+                            delete_expr,
+                            field="_scope_batch_id",
+                            stop_after_one=True,
+                        )
+                        > 0
+                    ):
+                        self._delete_pyiceberg_rows(table, delete_expr)
+                        deleted_any = True
+            if deleted_any:
+                kept = self._scope_batch_count(
+                    table, league=league, season=season, batch_id=batch_id
                 )
+                if kept != expected:
+                    raise BatchConflict(
+                        f"scope batch {batch_id}/{table}: cleanup kept={kept}, expected={expected}"
+                    )
             return
 
         latest_sql = (

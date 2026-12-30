@@ -2628,3 +2628,120 @@ def test_daily_retryable_preview_keeps_retryable_status_when_retry_also_fails(
     assert report["error_details"][0]["type"] == "RetryableWork"
     assert report["error_details"][0]["entity"] == "previews"
     assert report["scopes"][0]["status"] == "retryable"
+
+
+@pytest.mark.unit
+def test_daily_reuses_shared_transport_with_traffic_deltas_and_skips_frozen_scopes(
+    monkeypatch, tmp_path
+):
+    closed_calls = []
+
+    class SharedTransport:
+        def __init__(self):
+            self.closed = 0
+            self.probes = 0
+            self._pool_proxy_url = "http://proxy-1"
+            self.stats = {"route_successes": {"direct_http": 0}, "requests": 0}
+            self.context = SimpleNamespace(scope=None)
+
+        def get_traffic_stats(self):
+            return {
+                "route_successes": dict(self.stats["route_successes"]),
+                "requests": self.stats["requests"],
+            }
+
+        def close(self):
+            self.closed += 1
+
+    created_transports = []
+
+    class ShareableService:
+        instances = []
+
+        def __init__(self, scope, *, catalog=None, repository, transport=None, raw_store=None):
+            self.scope = scope
+            self.catalog = catalog
+            self.repository = repository
+            self._owns_transport = transport is None
+            if transport is None:
+                transport = SharedTransport()
+                created_transports.append(transport)
+            self.transport = transport
+            self.raw_store = raw_store if raw_store is not None else object()
+            self.calls = []
+            type(self).instances.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            if self._owns_transport:
+                self.transport.close()
+            return False
+
+        def probe_egress(self):
+            self.transport.probes += 1
+
+        def traffic_stats(self):
+            return self.transport.get_traffic_stats()
+
+        def _bump(self, op):
+            self.calls.append(op)
+            self.transport.stats["requests"] += 1
+            self.transport.stats["route_successes"]["direct_http"] += 1
+            return _result(op, counts={op: 1})
+
+        def sync_schedule(self):
+            return self._bump("schedule")
+
+        def sync_matches(self, **_kwargs):
+            return self._bump("matches")
+
+        def sync_previews(self, **_kwargs):
+            return self._bump("previews")
+
+    import argparse
+    s1 = runner.RunnerScope.parse("ENG-Premier League=2526")
+    s2 = runner.RunnerScope.parse("INT-World Cup=2026")
+    s3 = runner.RunnerScope.parse("FRA-Ligue 1=2627")
+    report = runner._new_report("daily", (s1, s2, s3))
+    args = argparse.Namespace(
+        command="daily",
+        daily_part="matches",
+        split_lanes="true",
+        max_matches=None,
+    )
+    runner._run_service_operations(
+        service_cls=ShareableService,
+        selected=[(s1, s1), (s2, s2), (s3, s3)],
+        catalog=None,
+        repository=None,
+        report=report,
+        args=args,
+        operations=("schedule", "previews", "matches"),
+        frozen_scopes={"ENG-Premier League=2526"},
+    )
+    assert len(created_transports) == 1
+    assert created_transports[0].probes == 1
+    assert created_transports[0].closed == 1
+    assert [inst.scope.spec for inst in ShareableService.instances] == [
+        "INT-World Cup=2026",
+        "FRA-Ligue 1=2627",
+    ]
+    assert report["scopes"][0]["status"] == "success"
+    assert report["traffic_by_scope"]["INT-World Cup=2026"]["requests"] == 3
+    assert report["traffic_by_scope"]["FRA-Ligue 1=2627"]["requests"] == 3
+    assert report["traffic"]["requests"] == 6
+    assert closed_calls == []
+
+
+@pytest.mark.unit
+def test_daily_include_frozen_bypasses_frozen_daily_scopes_ready(monkeypatch, tmp_path):
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        ["daily", "--skip-profiles", "--include-frozen"],
+    )
+    assert rc == 0
+    assert len(service_cls.instances) == 2
+    assert report["scopes"][0]["status"] == "success"

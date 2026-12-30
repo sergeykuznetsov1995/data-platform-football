@@ -2804,3 +2804,217 @@ def test_match_manifest_incremental_update_tracks_na_counts_and_concurrent_write
     assert repo._match_manifest_all_loaded is False
     reloaded = repo._match_manifest_all_scopes()
     assert set(reloaded[("ENG-Premier League", "2526")][0]) == {77, 88, 99}
+
+
+def test_cleanup_superseded_player_stage_batches_skips_delete_when_zero_rows(
+    tmp_path, monkeypatch
+):
+    import json
+    from scrapers.whoscored.repository import (
+        PARSER_VERSION,
+        SCOPE_MANIFEST_TABLE,
+        STAGE_XG_FEED_POLICY,
+    )
+
+    repo = _make_repo(tmp_path)
+    t0 = datetime(2026, 12, 20, 10, 0, 0)
+    t1 = datetime(2026, 12, 27, 10, 0, 0)
+    states_json = json.dumps(
+        {
+            "__feed_policy__": STAGE_XG_FEED_POLICY,
+            "__feed_checks__": {"100": {"checked_at": t1.isoformat(), "final": True}},
+            "__feeds__": {},
+        }
+    )
+    manifests = [
+        {
+            "league": "INT-World Cup",
+            "season": "2026",
+            "entity_group": "stages",
+            "batch_id": "wss2-old",
+            "entity_counts_json": json.dumps({"whoscored_player_stage_stats": 1}),
+            "dataset_states_json": states_json,
+            "payload_sha256": "a" * 64,
+            "raw_uris_json": "[]",
+            "parser_version": PARSER_VERSION,
+            "state": "success",
+            "completed_at": t0,
+            "_ingested_at": t0,
+        },
+        {
+            "league": "INT-World Cup",
+            "season": "2026",
+            "entity_group": "stages",
+            "batch_id": "wss2-new",
+            "entity_counts_json": json.dumps({"whoscored_player_stage_stats": 1}),
+            "dataset_states_json": states_json,
+            "payload_sha256": "b" * 64,
+            "raw_uris_json": "[]",
+            "parser_version": PARSER_VERSION,
+            "state": "success",
+            "completed_at": t1,
+            "_ingested_at": t1,
+        },
+    ]
+    repo._write_pyiceberg_table(
+        SCOPE_MANIFEST_TABLE, pd.DataFrame(manifests), mode="append"
+    )
+    player_row = {
+        "league": "INT-World Cup",
+        "season": "2026",
+        "stage_id": 100,
+        "source_category": "xg-stats",
+        "entity_key": "k1",
+        "_scope_batch_id": "wss2-new",
+    }
+    repo._write_pyiceberg_table(
+        "whoscored_player_stage_stats", pd.DataFrame([player_row]), mode="append"
+    )
+
+    delete_calls = []
+    orig_delete = repo._delete_pyiceberg_rows
+
+    def spy_delete(table, predicate):
+        delete_calls.append((table, predicate))
+        return orig_delete(table, predicate)
+
+    monkeypatch.setattr(repo, "_delete_pyiceberg_rows", spy_delete)
+    # No physical rows for wss2-old -> must NOT invoke target.delete()!
+    repo.cleanup_stage_feed_snapshot("INT-World Cup", "2026", batch_id="wss2-new")
+    assert delete_calls == []
+
+    # Now add a physical superseded row -> MUST invoke delete and remove only old row.
+    old_row = {**player_row, "entity_key": "k0", "_scope_batch_id": "wss2-old"}
+    repo._write_pyiceberg_table(
+        "whoscored_player_stage_stats", pd.DataFrame([old_row]), mode="append"
+    )
+    repo.cleanup_stage_feed_snapshot("INT-World Cup", "2026", batch_id="wss2-new")
+    assert len(delete_calls) == 1
+    assert repo._scope_batch_count(
+        "whoscored_player_stage_stats",
+        league="INT-World Cup",
+        season="2026",
+        batch_id="wss2-old",
+    ) == 0
+    assert repo._scope_batch_count(
+        "whoscored_player_stage_stats",
+        league="INT-World Cup",
+        season="2026",
+        batch_id="wss2-new",
+    ) == 1
+
+
+def test_iter_stage_xg_rows_pyiceberg_streams_chunks_and_frozen_daily_scopes(
+    tmp_path, monkeypatch
+):
+    import json
+    from datetime import date
+    from types import SimpleNamespace
+    import scrapers.whoscored.repository as repo_mod
+    from scrapers.whoscored.repository import (
+        PARSER_VERSION,
+        SCOPE_MANIFEST_TABLE,
+        STAGE_XG_FEED_POLICY,
+    )
+
+    repo = _make_repo(tmp_path)
+    t1 = datetime(2026, 12, 20, 10, 0, 0)
+    states_json = json.dumps(
+        {
+            "__feed_policy__": STAGE_XG_FEED_POLICY,
+            "__feed_checks__": {
+                "1": {"checked_at": t1.isoformat(), "final": True},
+                "2": {"checked_at": t1.isoformat(), "final": True},
+            },
+            "__feeds__": {},
+        }
+    )
+    manifests = [
+        {
+            "league": "L",
+            "season": "2526",
+            "entity_group": "season",
+            "batch_id": "wss2-sched",
+            "entity_counts_json": json.dumps({"whoscored_schedule": 10}),
+            "dataset_states_json": json.dumps({"__checked_stage_ids__": [1, 2]}),
+            "payload_sha256": "c" * 64,
+            "raw_uris_json": "[]",
+            "parser_version": PARSER_VERSION,
+            "state": "success",
+            "completed_at": t1,
+            "_ingested_at": t1,
+        },
+        {
+            "league": "L",
+            "season": "2526",
+            "entity_group": "stages",
+            "batch_id": "wss2-xg",
+            "entity_counts_json": json.dumps({"whoscored_player_stage_stats": 3}),
+            "dataset_states_json": states_json,
+            "payload_sha256": "d" * 64,
+            "raw_uris_json": "[]",
+            "parser_version": PARSER_VERSION,
+            "state": "success",
+            "completed_at": t1,
+            "_ingested_at": t1,
+        },
+    ]
+    repo._write_pyiceberg_table(
+        SCOPE_MANIFEST_TABLE, pd.DataFrame(manifests), mode="append"
+    )
+    xg_rows = [
+        {
+            "league": "L",
+            "season": "2526",
+            "stage_id": sid,
+            "source_category": "xg-stats",
+            "entity_key": key,
+            "_scope_batch_id": "wss2-xg",
+        }
+        for sid, key in ((1, "b"), (1, "a"), (2, "c"))
+    ]
+    repo._write_pyiceberg_table(
+        "whoscored_player_stage_stats", pd.DataFrame(xg_rows), mode="append"
+    )
+
+    monkeypatch.setattr(repo_mod, "_STAGE_XG_STAGE_CHUNK", 1)
+    streamed = list(
+        repo.iter_stage_xg_rows(
+            "L",
+            "2526",
+            table="whoscored_player_stage_stats",
+            stage_ids=[1, 2],
+            batch_id="wss2-xg",
+        )
+    )
+    assert [r["entity_key"] for r in streamed] == ["a", "b", "c"]
+    assert all("_scope_batch_id" not in r for r in streamed)
+
+    closed_season = SimpleNamespace(
+        scope=SimpleNamespace(competition_id="L", season_id="2526"),
+        is_active=False,
+        end=date(2026, 5, 24),
+    )
+    active_season = SimpleNamespace(
+        scope=SimpleNamespace(competition_id="L", season_id="2627"),
+        is_active=True,
+        end=date(2027, 5, 24),
+    )
+    assert repo.frozen_daily_scopes_ready(
+        [closed_season, active_season],
+        daily_part="matches",
+        split_lanes=True,
+        as_of=date(2026, 12, 30),
+    ) == {"L=2526"}
+    assert repo.frozen_daily_scopes_ready(
+        [closed_season, active_season],
+        daily_part="stages",
+        as_of=date(2026, 12, 30),
+    ) == {"L=2526"}
+    # With split_lanes=False and missing history coverage, closed season stays active.
+    assert repo.frozen_daily_scopes_ready(
+        [closed_season],
+        daily_part="matches",
+        split_lanes=False,
+        as_of=date(2026, 12, 30),
+    ) == set()
