@@ -195,6 +195,10 @@ apply_whoscored_mode() {
     echo "ERROR: $REPO has tracked local modifications" >&2
     exit 1
   fi
+  mkdir -p "$STATE_DIR"
+  exec 9>"$STATE_DIR/whoscored-deliver.lock"
+  flock -n 9 || { echo "ERROR: refusing WhoScored cutover — whoscored-deliver.lock is held" >&2; exit 1; }
+
   if [ -e "$STATE_DIR/whoscored-inflight" ]; then
     echo "ERROR: refusing WhoScored cutover — $STATE_DIR/whoscored-inflight exists (delivery awaiting acceptance)" >&2
     exit 1
@@ -204,10 +208,6 @@ apply_whoscored_mode() {
     echo "ERROR: refusing WhoScored cutover — invalid whoscored-accepted SHA (${acc:-empty})" >&2
     exit 1
   fi
-
-  mkdir -p "$STATE_DIR"
-  exec 9>"$STATE_DIR/whoscored-deliver.lock"
-  flock -n 9 || { echo "ERROR: refusing WhoScored cutover — whoscored-deliver.lock is held" >&2; exit 1; }
 
   set +e
   active_runs=$(docker exec "$WS_METADB" psql -U airflow -d airflow -At -c "SELECT count(*) FROM dag_run WHERE state IN ('running','queued')" 2>/dev/null)

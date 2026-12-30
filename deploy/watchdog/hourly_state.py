@@ -130,7 +130,11 @@ def runners():
         + glob.glob("/root/*_backfill")
         + glob.glob("/root/*_increment")
     ):
-        name = os.path.basename(d).replace("_backfill", "").replace("_increment", "")
+        name = (
+            os.path.basename(os.path.dirname(d))
+            if d.startswith("/var/lib/dpf/")
+            else os.path.basename(d).replace("_backfill", "").replace("_increment", "")
+        )
         try:
             alive = subprocess.run(["pgrep", "-f", f"{d}/driver.sh"],
                                    capture_output=True, text=True,
@@ -153,15 +157,16 @@ def fbref_queue():
     """Растёт очередь дренажа или убывает — по status.md, без Trino."""
     for sm in ("/var/lib/dpf/fbref/history-backfill/status.md", "/root/fbref_history_backfill/status.md"):
         if os.path.exists(sm):
-            vals = re.findall(r"drain_left=(\d+)", open(sm, errors="replace").read())
-            if vals:
-                return f"fbref drain_left={vals[-1]}"
+            text = open(sm, errors="replace").read()
+            vals = re.findall(r"drain_left=(\d+)", text)
+            if not vals:
+                return ""
+            tail = vals[-5:]
+            last_fail = re.findall(r"consec_fails=(\d+)", text)
+            fails = len(last_fail)
+            cur = last_fail[-1] if last_fail else "?"
+            return f"fbref drain_left: {' -> '.join(tail)} | consec_fails={cur} (всего отметок {fails})"
     return ""
-    tail = vals[-5:]
-    fails = len(re.findall(r"consec_fails=(\d+)", open(sm, errors="replace").read()))
-    last_fail = re.findall(r"consec_fails=(\d+)", open(sm, errors="replace").read())
-    cur = last_fail[-1] if last_fail else "?"
-    return f"fbref drain_left: {' -> '.join(tail)} | consec_fails={cur} (всего отметок {fails})"
 
 
 def dag_runs():

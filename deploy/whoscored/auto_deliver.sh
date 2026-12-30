@@ -280,7 +280,7 @@ deploy_to() {
   if [ -d "${CODE_DIR:-}/releases" ] || [ "${CODE_DIR:-}" = "/opt/whoscored" ]; then
     mkdir -p "$CODE_DIR/releases"
     ln -sfn "../src" "$CODE_DIR/releases/.current.tmp" && mv -Tf "$CODE_DIR/releases/.current.tmp" "$CODE_DIR/releases/current"
-    put "$CODE_DIR/releases/current-sha" "$to"
+    put "$CODE_DIR/releases/current-sha" "$to" || { REASON="запись current-sha"; return 1; }
   fi
   log "  дерево и копии DAG = ${to:0:12}"
   g diff --quiet "$from" "$to" -- dags/utils || restart=1

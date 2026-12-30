@@ -269,3 +269,34 @@ exit 0
     assert cl_insp.returncode == 1
     assert "docker inspect failed" in cl_insp.stderr
     assert legacy_ws_rt.is_dir()
+
+
+def test_hourly_state_fbref_queue_preserves_trend_and_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    watchdog_dir = str(ROOT / "deploy" / "watchdog")
+    if watchdog_dir not in sys.path:
+        sys.path.insert(0, watchdog_dir)
+    import hourly_state
+
+    status = tmp_path / "status.md"
+    status.write_text(
+        "run drain_left=10 consec_fails=0\nrun drain_left=7 consec_fails=1\nrun drain_left=3 consec_fails=2\n",
+        encoding="utf-8",
+    )
+    orig_exists = hourly_state.os.path.exists
+    orig_open = open
+
+    monkeypatch.setattr(
+        hourly_state.os.path,
+        "exists",
+        lambda p: True if p == "/var/lib/dpf/fbref/history-backfill/status.md" else orig_exists(p),
+    )
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda p, *a, **kw: orig_open(status if p == "/var/lib/dpf/fbref/history-backfill/status.md" else p, *a, **kw),
+    )
+    out = hourly_state.fbref_queue()
+    assert "10 -> 7 -> 3" in out
+    assert "consec_fails=2" in out
+    assert "всего отметок 3" in out
