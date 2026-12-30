@@ -1078,3 +1078,247 @@ def test_load_player_universe_prefers_current_calendar_season_over_older_split(t
         "210",
     )
     assert (entries["400"].league, entries["400"].season) == ("GB1", "2627")
+
+
+def test_sqlite_migration_preserves_full_parity_and_guards_unmigrated_start(tmp_path):
+    from scrapers.transfermarkt.daily_refresh import (
+        DailyRefreshSqliteStore,
+        LEGACY_JSON_STATE_FILE,
+        daily_refresh_status_from_path,
+        migrate_daily_state_json_to_sqlite,
+    )
+
+    json_path = tmp_path / LEGACY_JSON_STATE_FILE
+    sqlite_path = tmp_path / "player-signals-state.sqlite3"
+    legacy_payload = {
+        "version": 1,
+        "last_scan_at": "2026-12-30T07:00:00+00:00",
+        "last_refresh_at": "2026-12-30T08:00:00+00:00",
+        "players": {
+            "101": {
+                "signature": "sig-101",
+                "mv_eur": 500000,
+                "mv_date": "2026-11-01",
+                "club_ids": ["11", "12"],
+                "contract_until": "2028-06-30",
+                "scanned_at": "2026-12-30T06:00:00+00:00",
+                "raw_capture_id": "cap-101",
+            },
+            "202": {
+                "signature": None,
+                "scanned_at": "2026-12-30T06:05:00+00:00",
+                "raw_capture_id": "cap-202",
+                "missing_in_tmapi": True,
+                "missing_reason": "tmapi_omitted",
+            },
+        },
+        "changed_queue": {
+            "101": {
+                "player_id": "101",
+                "league": "GB1",
+                "season": "2627",
+                "edition_id": "2026",
+                "club_id": "11",
+                "reasons": ["market_value_changed", "club_changed"],
+                "detected_at": "2026-12-30T06:00:00+00:00",
+                "first_detected_at": "2026-12-29T06:00:00+00:00",
+                "signal_capture_id": "cap-101",
+            }
+        },
+    }
+    json_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    # Fail-closed guard refuses starting on missing SQLite while legacy JSON exists
+    with pytest.raises(RuntimeError, match="Unmigrated legacy state"):
+        load_daily_state(sqlite_path)
+
+    report = migrate_daily_state_json_to_sqlite(json_path, sqlite_path)
+    assert report["players_count"] == 2
+    assert report["changed_queue_count"] == 1
+    assert sqlite_path.exists()
+
+    exported = load_daily_state(sqlite_path)
+    assert set(exported["players"]) == {"101", "202"}
+    assert exported["players"]["101"]["mv_eur"] == 500000
+    assert exported["players"]["101"]["club_ids"] == ["11", "12"]
+    assert exported["players"]["202"]["missing_in_tmapi"] is True
+    assert exported["players"]["202"]["missing_reason"] == "tmapi_omitted"
+    assert exported["changed_queue"]["101"]["reasons"] == [
+        "club_changed",
+        "market_value_changed",
+    ]
+    assert exported["changed_queue"]["101"]["first_detected_at"] == "2026-12-29T06:00:00+00:00"
+    assert exported["last_scan_at"] == "2026-12-30T07:00:00+00:00"
+
+    status = daily_refresh_status_from_path(
+        sqlite_path,
+        universe_count=3,
+        now=datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc),
+    )
+    assert status["tracked_players"] == 2
+    assert status["fresh_players"] == 2
+    assert status["never_scanned_players"] == 1
+    assert status["changed_queue_players"] == 1
+
+    with DailyRefreshSqliteStore(sqlite_path) as store:
+        assert store.get_meta("migrated_from_json_sha256") == report["json_sha256"]
+
+
+def test_sqlite_wal_concurrent_scan_and_refresh_preserves_overlapping_reason(tmp_path):
+    """Concurrent scan adding a new reason while refresh finishes old reason loses nothing."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from scrapers.transfermarkt.daily_refresh import (
+        DailyRefreshSqliteStore,
+        mark_scan_finished,
+        mark_scan_started,
+    )
+
+    fixture = json.loads((FIXTURES / "tmapi_signal_packet_real.json").read_text(encoding="utf-8"))
+    rows_by_id = {row["id"]: row for row in fixture["data"]}
+    pid = list(rows_by_id)[0]
+    sqlite_path = tmp_path / "player-signals-state.sqlite3"
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    writer = _make_writer(tmp_path, "concurrent_wal")
+
+    # Seed player with club_changed in queue at revision 1 (mv untouched)
+    orig_row = json.loads(json.dumps(rows_by_id[pid]))
+    changed_row = json.loads(json.dumps(rows_by_id[pid]))
+    changed_row["attributes"]["marketValue"] = 9_999_999
+    with DailyRefreshSqliteStore(sqlite_path) as store:
+        store.replace_from_state_dict(
+            {
+                "version": 2,
+                "players": {
+                    pid: {
+                        "signature": "old-sig",
+                        "mv_eur": orig_row["attributes"].get("marketValue"),
+                        "mv_date": None,
+                        "club_ids": ["999"],
+                        "contract_until": None,
+                        "scanned_at": "2026-12-20T00:00:00+00:00",
+                        "raw_capture_id": "seed-cap",
+                    }
+                },
+                "changed_queue": {
+                    pid: {
+                        "player_id": pid,
+                        "league": "GB1",
+                        "season": "2627",
+                        "edition_id": "2026",
+                        "club_id": "999",
+                        "reasons": ["attributes_changed"],
+                        "detected_at": "2026-12-20T00:00:00+00:00",
+                        "first_detected_at": "2026-12-20T00:00:00+00:00",
+                        "signal_capture_id": "seed-cap",
+                    }
+                },
+                "last_scan_at": None,
+                "last_refresh_at": None,
+            }
+        )
+
+    refresh_started = threading.Event()
+    scan_updated = threading.Event()
+    run_id = "manual__concurrent"
+    mark_scan_started(sqlite_path, run_id)
+
+    def _run_scan():
+        refresh_started.wait(timeout=10)
+        client = _StubClient(
+            raw_store,
+            lambda _u, _l: {"success": True, "message": "OK", "data": [changed_row]},
+        )
+        try:
+            return scan_player_signals(
+                universe=[PlayerUniverseEntry(pid, "GB1", "2627", "2026", "999")],
+                state_path=sqlite_path,
+                client=client,
+                raw_store=raw_store,
+                cycle_id=run_id,
+                now=datetime(2026, 12, 30, 8, 0, tzinfo=timezone.utc),
+            )
+        finally:
+            scan_updated.set()
+            mark_scan_finished(sqlite_path, run_id)
+
+    # Refresh pops signal-only attributes_changed item after scan adds market_value_changed!
+    def _run_refresh():
+        # Wait right inside fetch-phase simulation by using a 2nd queued item or monkeypatch?
+        # Here we call complete_queue_items directly via monkeypatch? No — exercise full refresh_changed_players
+        # with real SQLite WAL concurrency by running refresh right as scan executes.
+        client = _StubClient(raw_store, lambda _u, _l: {"success": True, "data": []})
+        return refresh_changed_players(
+            state_path=sqlite_path,
+            client=client,
+            raw_store=raw_store,
+            writer=writer,
+            cycle_id=run_id,
+            players_per_commit=1,
+            await_scan_run_id=run_id,
+            poll_interval_seconds=0.05,
+        )
+
+    # Test deterministic overlapping revision bump directly on the WAL store first
+    with DailyRefreshSqliteStore(sqlite_path) as store:
+        claimed = store.fetch_due_queue()[0]
+        assert claimed["revision"] == 1
+        refresh_started.set()
+        scan_summary = _run_scan()
+        assert scan_summary.players_changed == 1
+        # Complete old revision 1 handling only 'attributes_changed'
+        store.complete_queue_items(
+            [(pid, claimed["revision"], tuple(claimed["reasons"]), claimed["signal_capture_id"])],
+            refreshed_at="2026-12-30T08:01:00+00:00",
+        )
+        remaining = store.fetch_due_queue()
+        assert len(remaining) == 1
+        assert "market_value_changed" in remaining[0]["reasons"]
+        assert "attributes_changed" not in remaining[0]["reasons"]
+
+    # Now test concurrent multi-threaded scan + refresh draining on WAL without lock errors
+    mark_scan_started(sqlite_path, "run-2")
+    with DailyRefreshSqliteStore(sqlite_path) as store:
+        store.upsert_player_row(
+            "777",
+            {
+                "signature": "sig-777",
+                "mv_eur": 100,
+                "mv_date": "2026-01-01",
+                "club_ids": ["1"],
+                "contract_until": None,
+                "scanned_at": "2026-12-20T00:00:00+00:00",
+                "raw_capture_id": "cap-777",
+            },
+        )
+    refresh_client = _StubClient(raw_store, lambda _u, _l: {"success": True, "data": []})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_scan = pool.submit(
+            lambda: (
+                scan_player_signals(
+                    universe=[PlayerUniverseEntry(pid, "GB1", "2627", "2026", "999")],
+                    state_path=sqlite_path,
+                    client=_StubClient(
+                        raw_store,
+                        lambda _u, _l: {"success": True, "message": "OK", "data": [changed_row]},
+                    ),
+                    raw_store=raw_store,
+                    cycle_id="run-2",
+                    min_rescan_hours=0.0,
+                ),
+                mark_scan_finished(sqlite_path, "run-2"),
+            )
+        )
+        f_refresh = pool.submit(
+            refresh_changed_players,
+            state_path=sqlite_path,
+            client=refresh_client,
+            raw_store=raw_store,
+            writer=writer,
+            cycle_id="run-2",
+            await_scan_run_id="run-2",
+            poll_interval_seconds=0.05,
+        )
+        f_scan.result(timeout=10)
+        f_refresh.result(timeout=10)

@@ -36,9 +36,9 @@ def test_daily_refresh_engine_builds_expected_dag_graph(monkeypatch):
         "refresh_changed_players",
     ]
     scan, refresh = py_tasks
-    assert scan.downstream_task_ids == {"refresh_changed_players"}
-    assert refresh.upstream_task_ids == {"scan_player_signals"}
-    assert scan._init_kwargs["pool"] == "transfermarkt_proxy"
+    assert scan.downstream_task_ids == set()
+    assert refresh.upstream_task_ids == set()
+    assert scan._init_kwargs["pool"] == "transfermarkt_control"
     assert refresh._init_kwargs["pool"] == "transfermarkt_proxy"
 
 
@@ -80,7 +80,8 @@ def test_run_scan_task_rotates_leases_across_chunks(monkeypatch, tmp_path):
         def close(self):
             self.closed = True
 
-    def _fake_build_live_client(*, cycle_id: str, task_id: str):
+    def _fake_build_live_client(*, cycle_id: str, task_id: str, rate_max_requests: int = 11, lane: str = "default"):
+        assert lane == "tmapi"
         c = _FakeClient(cycle_id)
         clients.append(c)
         return c
