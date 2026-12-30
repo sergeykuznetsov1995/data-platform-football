@@ -650,11 +650,11 @@ def extract_squad_observations(
     try:
         html = capture.text
         soup = BeautifulSoup(html, 'html.parser')
-        problem = parsing.endpoint_validator('squad', False)(html)
+        problem = parsing.endpoint_validator('squad', False)(soup)
         empty_roster = parsing._squad_page_is_empty_roster(soup)
         if problem is not None and not empty_roster:
             return page_outcomes('error', 'schema:' + problem)
-        players = parsing._parse_squad_page(html, scope.club_id)
+        players = parsing._parse_squad_page(soup, scope.club_id)
     except _SOURCE_ERRORS:
         return page_outcomes('error', 'schema:invalid_squad_page')
     if not players:
@@ -760,11 +760,13 @@ def extract_coach_profile(
     context = _context(capture, scope, extracted_at, universe_version)
     entity = 'coach_profiles'
     try:
-        html = capture.text
-        problem = parsing.endpoint_validator('coach_profile', False)(html)
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(capture.text, 'html.parser')
+        problem = parsing.endpoint_validator('coach_profile', False)(soup)
         if problem is not None:
             return LaneOutcome(entity, 'error', 'schema:' + problem, **context)
-        profile = parsing._parse_coach_profile(html, coach_id)
+        profile = parsing._parse_coach_profile(soup, coach_id)
     except _SOURCE_ERRORS:
         return LaneOutcome(entity, 'error', 'schema:invalid_coach_profile', **context)
     if profile is None:
@@ -792,14 +794,16 @@ def extract_coach_stints(
     context = _context(capture, scope, extracted_at, universe_version)
     entity = 'coach_stints'
     try:
-        html = capture.text
-        problem = parsing.endpoint_validator('coach_history', False)(html)
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(capture.text, 'html.parser')
+        problem = parsing.endpoint_validator('coach_history', False)(soup)
         if problem is not None:
             return LaneOutcome(entity, 'error', 'schema:' + problem, **context)
-        stints = parsing._parse_coach_history(html, scope.club_id)
+        stints = parsing._parse_coach_history(soup, scope.club_id)
         if not stints:
             proof = ('empty_history:no_stints_on_record'
-                     if parsing._coach_history_page_is_empty(html)
+                     if parsing._coach_history_page_is_empty(soup)
                      else 'empty_history:no_header_mapped_rows')
             return LaneOutcome(entity, 'observed_empty', 'empty_history', proof=proof, **context)
     except _SOURCE_ERRORS:

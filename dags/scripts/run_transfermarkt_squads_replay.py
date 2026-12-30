@@ -87,6 +87,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=10,
         help="Number of competitions batched into one PyIceberg commit (default: 10)",
     )
+    replay.add_argument(
+        "--io-workers",
+        type=int,
+        default=16,
+        help="Parallel threads for loading and parsing club squad captures (default: 16)",
+    )
     replay.add_argument("--cycle-id", default=DEFAULT_CYCLE_ID)
     replay.add_argument("--universe-version", default=DEFAULT_SNAPSHOT_ID)
     replay.add_argument(
@@ -153,6 +159,7 @@ def _cmd_replay(
         ignore_progress=args.ignore_progress,
         replace_existing=args.replace_existing,
         min_replace_ratio=args.min_replace_ratio,
+        io_workers=args.io_workers,
     )
     payload: dict[str, Any] = {
         "competitions_planned": summary.competitions_planned,

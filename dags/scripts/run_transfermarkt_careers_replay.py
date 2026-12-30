@@ -83,8 +83,20 @@ def _build_parser() -> argparse.ArgumentParser:
     replay.add_argument(
         "--players-per-commit",
         type=int,
-        default=100,
-        help="Number of players batched into one PyIceberg commit (default: 100)",
+        default=500,
+        help="Number of players batched into one PyIceberg commit (default: 500)",
+    )
+    replay.add_argument(
+        "--io-workers",
+        type=int,
+        default=16,
+        help="Parallel threads for reading raw captures from object storage (default: 16)",
+    )
+    replay.add_argument(
+        "--parse-workers",
+        type=int,
+        default=4,
+        help="Parallel processes for CPU parsing of loaded player captures (default: 4)",
     )
     replay.add_argument("--cycle-id", default=DEFAULT_WAVE2_CAREERS_CYCLE_ID)
     replay.add_argument("--universe-version", default=DEFAULT_WAVE2_SNAPSHOT_ID)
@@ -150,6 +162,8 @@ def _cmd_replay(
         ignore_progress=args.ignore_progress,
         upsert_existing=args.upsert_existing,
         verify_parity=args.verify_parity,
+        io_workers=args.io_workers,
+        parse_workers=args.parse_workers,
     )
     payload: dict[str, Any] = {
         "players_planned": summary.players_planned,

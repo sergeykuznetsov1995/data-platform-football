@@ -678,3 +678,42 @@ def test_raw_store_rejects_traversal_keys_and_oversized_gzip_bombs(tmp_path, mon
     store._write_bytes(store.blob_key(content_hash), bombed)
     with pytest.raises(RawCaptureCorrupt, match="exceeds"):
         store.load_content(content_hash)
+
+
+def test_store_attempt_and_verified_envelope_avoid_redundant_reads(tmp_path):
+    inner = fs.LocalFileSystem()
+    counts = {"open_input_file": 0, "get_file_info": 0}
+
+    class CountingFS:
+        def create_dir(self, path, recursive=True):
+            return inner.create_dir(path, recursive=recursive)
+
+        def open_output_stream(self, path, compression=None):
+            return inner.open_output_stream(path, compression=compression)
+
+        def get_file_info(self, path):
+            counts["get_file_info"] += 1
+            return inner.get_file_info(path)
+
+        def open_input_file(self, path):
+            counts["open_input_file"] += 1
+            return inner.open_input_file(path)
+
+    store = RawResponseStore(CountingFS(), str(tmp_path / "raw"), uri_prefix="s3://bucket/raw")
+    record = store.store_attempt(
+        url="https://www.transfermarkt.com/ceapi/marketValueDevelopment/graph/28003",
+        body=b'{"list": []}',
+        status_code=200,
+        headers={"content-type": "application/json"},
+        fetched_at="2026-12-30T08:00:00+00:00",
+        cycle_id="c1",
+        scope_id="s1",
+        endpoint="market_value_points",
+        attempt=1,
+    )
+    store.store_response_envelope(record, verified_capture=True)
+
+    # Exactly 1 read-after-write per immutable object (blob + capture manifest + attempt envelope)
+    # and 1 existence check per new object in S3 publish path (0 HEAD calls inside _read_bytes).
+    assert counts["open_input_file"] == 3
+    assert counts["get_file_info"] == 3

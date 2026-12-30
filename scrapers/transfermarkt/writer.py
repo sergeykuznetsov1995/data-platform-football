@@ -287,6 +287,44 @@ def ensure_core_tables(
         py_writer.ensure_table(OPS_DB, CORE_PAGES_TABLE_NAME, core_pages_arrow_schema())
 
 
+def verify_committed_receipt_ids(
+    py_writer: PyIcebergBronzeWriter,
+    *,
+    cycle_id: str,
+    expected_rids: set[str],
+) -> None:
+    """Verify only the just-committed receipt IDs within *cycle_id* (avoids O(K^2) scans)."""
+    if not expected_rids:
+        return
+    if hasattr(py_writer, "load_table"):
+        from pyiceberg.expressions import And, EqualTo, In
+
+        persisted = (
+            py_writer.load_table(OPS_DB, CORE_RECEIPTS_TABLE_NAME)
+            .scan(
+                row_filter=And(
+                    EqualTo("cycle_id", cycle_id),
+                    In("receipt_id", expected_rids),
+                ),
+                selected_fields=("receipt_id",),
+            )
+            .to_arrow()
+        )
+    else:
+        persisted = py_writer.scan_keys(
+            OPS_DB,
+            CORE_RECEIPTS_TABLE_NAME,
+            ("receipt_id",),
+            scope_filter={"cycle_id": cycle_id},
+        )
+    persisted_rids = {str(r) for r in persisted["receipt_id"].to_pylist() if r}
+    missing = expected_rids - persisted_rids
+    if missing:
+        raise RuntimeError(
+            f"Receipt readback missing {len(missing)} receipt(s) for {cycle_id}"
+        )
+
+
 def ensure_discovery_tables(py_writer: PyIcebergBronzeWriter) -> None:
     """Ensure bronze.transfermarkt_competitions and bronze.transfermarkt_competition_editions exist."""
     py_writer.ensure_table(

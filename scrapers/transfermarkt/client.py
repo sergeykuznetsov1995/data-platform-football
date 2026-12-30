@@ -995,6 +995,7 @@ class TransfermarktHttpClient:
             raise RawStoreError("Transfermarkt raw store is required")
         self._raw_captures: dict[str, RawCaptureRecord] = {}
         self._raw_attempt_envelopes: dict[str, RawAttemptEnvelopeRecord] = {}
+        self._recent_verified_bodies: dict[str, bytes] = {}
         self._cache_sources: dict[str, RawAttemptEnvelopeRecord] = {}
         self._rate_limiter = rate_limiter
         self.timeout_seconds = float(timeout_seconds)
@@ -1553,6 +1554,7 @@ class TransfermarktHttpClient:
 
     def close(self) -> None:
         self._discard_client()
+        self._recent_verified_bodies.clear()
         try:
             self._close_lease(label="lease_close")
         finally:
@@ -1745,6 +1747,16 @@ class TransfermarktHttpClient:
         )
         return cycle_id, scope_id
 
+    def pop_verified_capture(
+        self, capture_id: str
+    ) -> Optional[tuple[bytes, RawCaptureRecord]]:
+        """Return and evict a just-committed verified capture body to avoid re-reading S3."""
+        body = self._recent_verified_bodies.pop(capture_id, None)
+        record = self._raw_captures.get(capture_id)
+        if body is None or record is None:
+            return None
+        return body, record
+
     def _commit_raw_response(
         self,
         *,
@@ -1780,19 +1792,27 @@ class TransfermarktHttpClient:
                 endpoint=label,
                 attempt=self._capture_attempt_ordinal(),
             )
-            verified, loaded = self._raw_store.load_capture(record.capture_id)
-            if loaded != record or verified != body:
-                raise RawStoreError(
-                    "Transfermarkt raw capture read-after-write drift"
+            if isinstance(self._raw_store, RawResponseStore):
+                # store_attempt and store_response_envelope already verified
+                # read-after-write bytes for each immutable object exactly once.
+                verified = body
+                envelope = self._raw_store.store_response_envelope(
+                    record, verified_capture=True
                 )
-            envelope = self._raw_store.store_response_envelope(record)
-            verified_envelope = self._raw_store.load_attempt_envelope(
-                envelope.envelope_id
-            )
-            if verified_envelope != envelope:
-                raise RawStoreError(
-                    "Transfermarkt response envelope read-after-write drift"
+            else:
+                verified, loaded = self._raw_store.load_capture(record.capture_id)
+                if loaded != record or verified != body:
+                    raise RawStoreError(
+                        "Transfermarkt raw capture read-after-write drift"
+                    )
+                envelope = self._raw_store.store_response_envelope(record)
+                verified_envelope = self._raw_store.load_attempt_envelope(
+                    envelope.envelope_id
                 )
+                if verified_envelope != envelope:
+                    raise RawStoreError(
+                        "Transfermarkt response envelope read-after-write drift"
+                    )
         except RawStoreError:
             raise
         except Exception as exc:  # object-store implementations vary
@@ -1801,6 +1821,9 @@ class TransfermarktHttpClient:
             ) from exc
         self._raw_captures[record.capture_id] = record
         self._raw_attempt_envelopes[envelope.envelope_id] = envelope
+        self._recent_verified_bodies[record.capture_id] = verified
+        if len(self._recent_verified_bodies) > 32:
+            self._recent_verified_bodies.pop(next(iter(self._recent_verified_bodies)))
         return verified, record, envelope
 
     def _commit_transport_error(

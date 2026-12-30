@@ -668,3 +668,49 @@ def test_wave2_careers_replay_uses_single_snapshot_per_entity_and_handles_overla
     ach_tbl = writer.scan_table(BRONZE_DB, CAREER_REPLAY_TABLES["achievement_observations"])
     assert set(ach_tbl["recipient_id"].to_pylist()) == {"28003", "192279", "28004"}
     assert set(ach_tbl["recipient_type"].to_pylist()) == {"player"}
+
+
+def test_wave2_careers_replay_parallel_matches_serial_results(tmp_path):
+    """Parallel IO + CPU replay must match serial replay rows, receipts, and result order."""
+    raw_store = RawResponseStore.from_uri((tmp_path / "raw").as_uri())
+    cycle = "tm-wave2-parallel-parity"
+    checkpoint = {
+        "28003": _seed_player_28003_career_in_raw_store(
+            raw_store, cycle_id=cycle, player_id="28003", league="MLS1"
+        ),
+        "192279": _seed_player_28003_career_in_raw_store(
+            raw_store, cycle_id=cycle, player_id="192279", league="PO1", fenced_mv=False
+        ),
+        "28004": _seed_player_28003_career_in_raw_store(
+            raw_store, cycle_id=cycle, player_id="28004", league="BE1", fenced_mv=False
+        ),
+    }
+
+    w_serial = _make_writer(tmp_path, "serial")
+    res_serial = replay_wave2_careers(
+        careers_checkpoint=checkpoint,
+        raw_store=raw_store,
+        writer=w_serial,
+        cycle_id=cycle,
+        players_per_commit=10,
+        io_workers=1,
+        parse_workers=1,
+    )
+
+    w_parallel = _make_writer(tmp_path, "parallel")
+    res_parallel = replay_wave2_careers(
+        careers_checkpoint=checkpoint,
+        raw_store=raw_store,
+        writer=w_parallel,
+        cycle_id=cycle,
+        players_per_commit=10,
+        io_workers=4,
+        parse_workers=2,
+    )
+
+    assert res_parallel.players_committed == res_serial.players_committed == 3
+    assert res_parallel.players_failed == 0
+    assert res_parallel.commits_executed == res_serial.commits_executed
+    assert res_parallel.receipts_written == res_serial.receipts_written
+    assert dict(res_parallel.rows_written_by_entity) == dict(res_serial.rows_written_by_entity)
+    assert [r.player_id for r in res_parallel.results] == [r.player_id for r in res_serial.results]
