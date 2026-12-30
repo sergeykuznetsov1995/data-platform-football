@@ -217,7 +217,7 @@ def test_ingest_stages_is_a_separate_weekly_task(ingest):
     assert stages._init_kwargs["execution_timeout"] == timedelta(hours=8)
     assert "WHOSCORED_PROXY_FILE" in stages._init_kwargs["env"]
     assert stages.upstream_task_ids == {"ingest_matches"}
-    assert stages.downstream_task_ids == set()
+    assert stages.downstream_task_ids == {"ingest_profiles"}
     assert matches.downstream_task_ids == {
         "ingest_stages",
         "validate_data",

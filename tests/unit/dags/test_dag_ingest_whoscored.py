@@ -115,3 +115,42 @@ def test_dq_trino_session_reuses_one_dq_budget_connection_lazily_and_closes(
         ("query", "SELECT 2"),
         ("exit",),
     ]
+
+
+def test_ingest_profiles_weekly_task_contract_and_subprocess_argv(
+    ingest_dag, monkeypatch, tmp_path
+):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    profiles = _python("ingest_profiles")
+    stages = _bash("ingest_stages")
+    validate = _python("validate_data")
+    freshness = _python("validate_bronze_freshness")
+    assert profiles._init_kwargs["priority_weight"] == 100
+    assert profiles._init_kwargs["trigger_rule"] == "all_done"
+    assert profiles.upstream_task_ids == {"ingest_stages"}
+    assert profiles.downstream_task_ids == set()
+    assert stages.downstream_task_ids == {"ingest_profiles"}
+    assert validate.downstream_task_ids == set()
+    assert freshness.downstream_task_ids == set()
+
+    out = tmp_path / "profiles.json"
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["shell"] = kwargs.get("shell", False)
+        out.write_text('{"status":"success","rows":12}', encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    with patch.object(ingest_dag.subprocess, "run", fake_run):
+        res = ingest_dag.ingest_weekly_profiles(
+            data_interval_end=datetime(2026, 12, 28, 10, 0, tzinfo=timezone.utc),
+            templates_dict={"result_path": str(out)},
+        )
+    assert res == {"status": "success", "rows": 12}
+    assert captured["shell"] is False
+    assert "--daily-part" in captured["cmd"] and "profiles" in captured["cmd"]
+    assert "--weekly-gate" in captured["cmd"]

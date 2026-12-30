@@ -86,7 +86,7 @@ def final_feeds(repository, season, *, moment) -> bool:
 
 def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
               current_running, consume, collect_traffic=None, now=None, owns=None,
-              prefer=None):
+              prefer=None, include_profiles: bool = True):
     """Scan deferred/closed scopes without source calls; run one due scope.
 
     Leases remember scheduling only. Neither an empty due query nor a green
@@ -126,6 +126,7 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
             now_kwargs=now_kwargs,
             owns=owns,
             prefer=prefer,
+            include_profiles=bool(include_profiles),
         )
     finally:
         if callable(roster_binder):
@@ -162,6 +163,7 @@ def _run_chunk_with_repository(
     now_kwargs,
     owns,
     prefer=None,
+    include_profiles: bool = True,
 ):
     scopes = inventory(catalog, repository, today=moment.date(), **now_kwargs)
     gate = state.first_wave_ready(scopes)
@@ -203,14 +205,15 @@ def _run_chunk_with_repository(
                 matches = repository.list_match_candidates(
                     league, slug, limit=1, lane="history", **now_kwargs,
                 )
-                players = repository.list_profile_candidates(
-                    scopes=[season.scope], limit=state.CHUNK_SIZE, once=True, **now_kwargs,
-                )
-                # Keep the repository's priority before sorting for sync_profiles.
-                players = sorted(list(dict.fromkeys(
-                    player_id for player_id in players
-                    if type(player_id) is int and player_id > 0
-                ))[:state.CHUNK_SIZE])
+                if include_profiles:
+                    players = repository.list_profile_candidates(
+                        scopes=[season.scope], limit=state.CHUNK_SIZE, once=True, **now_kwargs,
+                    )
+                    # Keep the repository's priority before sorting for sync_profiles.
+                    players = sorted(list(dict.fromkeys(
+                        player_id for player_id in players
+                        if type(player_id) is int and player_id > 0
+                    ))[:state.CHUNK_SIZE])
                 if item["wave"] == 1:
                     previews = repository.list_preview_candidates(
                         league, slug, limit=state.CHUNK_SIZE, historical=True, **now_kwargs,

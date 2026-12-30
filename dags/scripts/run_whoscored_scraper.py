@@ -68,7 +68,7 @@ DAILY_MATCH_RETRY_MAX_IDS = 10
 # starts only after ingest_matches, hours after the slot.
 WEEKLY_GATE_WEEKDAY = 0
 WEEKLY_GATE_BEFORE_HOUR_UTC = 12
-DAILY_PARTS = ("matches", "stages")
+DAILY_PARTS = ("matches", "stages", "profiles")
 PUBLIC_COMMANDS = ("discover", "daily", "history", "backfill", "replay")
 COMMANDS = PUBLIC_COMMANDS
 DEFAULT_BACKFILL_CHUNK_SIZE = 25
@@ -319,8 +319,15 @@ def _build_parser() -> argparse.ArgumentParser:
         default="matches",
         help=(
             "daily only: 'matches' = schedule, matches and previews; "
-            "'stages' = weekly stage statistics feeds"
+            "'stages' = weekly stage statistics feeds; "
+            "'profiles' = weekly player profile refresh batch"
         ),
+    )
+    parser.add_argument(
+        "--include-profiles",
+        action="store_true",
+        default=False,
+        help="history only: collect up to 25 player profiles inside each match chunk",
     )
     parser.add_argument(
         "--weekly-gate",
@@ -401,11 +408,31 @@ def _validate_args(
         )
     if args.profiles_limit < 0:
         parser.error("--profiles-limit must be non-negative")
+    if args.include_profiles and args.command != "history":
+        parser.error("--include-profiles is valid only for history")
     profile_contract_values = (
         args.expected_profile_candidate_count,
         args.expected_profile_candidate_sha256,
     )
-    runs_profiles = args.command == "daily" and not args.skip_profiles
+    weekly_profiles_mode = args.command == "daily" and args.daily_part == "profiles"
+    if weekly_profiles_mode:
+        from scrapers.whoscored.profile_policy import (
+            daily_profile_candidate_hard_cap,
+        )
+
+        try:
+            profile_hard_cap = daily_profile_candidate_hard_cap()
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not 1 <= args.profiles_limit <= profile_hard_cap:
+            parser.error(
+                f"--profiles-limit must be in 1..{profile_hard_cap} for weekly profiles"
+            )
+    runs_profiles = (
+        args.command == "daily"
+        and not weekly_profiles_mode
+        and not args.skip_profiles
+    )
     if runs_profiles:
         from scrapers.whoscored.profile_policy import (
             daily_profile_candidate_hard_cap,
@@ -477,16 +504,22 @@ def _validate_args(
         parser.error("--skip-profiles/--profiles-only are valid only for daily")
     if args.skip_profiles and args.profiles_only:
         parser.error("--skip-profiles and --profiles-only are mutually exclusive")
+    if args.daily_part == "profiles" and (
+        args.command != "daily" or args.skip_profiles or args.profiles_only
+    ):
+        parser.error(
+            "--daily-part profiles is valid only for daily without --skip-profiles/--profiles-only"
+        )
     if args.daily_part == "stages" and (
         args.command != "daily" or not args.skip_profiles
     ):
         parser.error("--daily-part stages is valid only for daily --skip-profiles")
     if args.weekly_gate is not None and not (
         args.command == "discover"
-        or (args.command == "daily" and args.daily_part == "stages")
+        or (args.command == "daily" and args.daily_part in {"stages", "profiles"})
     ):
         parser.error(
-            "--weekly-gate is valid only for discover or daily --daily-part stages"
+            "--weekly-gate is valid only for discover or daily --daily-part stages/profiles"
         )
     if args.full_history and args.command not in {"discover", "backfill"}:
         parser.error("--full-history is valid only for discover or backfill")
@@ -1931,9 +1964,12 @@ def _run_global_profiles(
     report: dict[str, Any],
     args: argparse.Namespace,
     player_ids: Sequence[int],
+    candidate_scopes: Optional[Sequence[Any]] = None,
+    probe_egress: bool = False,
 ) -> None:
     if not selected:
         return
+    proxy_unavailable = _proxy_unavailable_type()
     owner, owner_runtime_scope = selected[0]
     owner_record = _scope_record(report, owner)
     if owner_record["status"] == "pending":
@@ -1946,12 +1982,22 @@ def _run_global_profiles(
                 repository=repository,
             )
             with service_context as service:
+                if probe_egress:
+                    try:
+                        service.probe_egress()
+                    except proxy_unavailable:
+                        _collect_traffic(report, owner, service)
+                        raise
                 profile_args = argparse.Namespace(**vars(args))
                 result = _invoke(
                     service,
                     "profiles",
                     profile_args,
-                    profile_scopes=[item[1] for item in selected],
+                    profile_scopes=(
+                        list(candidate_scopes)
+                        if candidate_scopes is not None
+                        else [item[1] for item in selected]
+                    ),
                     profile_player_ids=player_ids,
                 )
                 profile_snapshot = report.get("profile_candidates")
@@ -1962,6 +2008,14 @@ def _run_global_profiles(
                     report, owner_record, owner, "player_profile", result
                 )
                 _collect_traffic(report, owner, service)
+    except proxy_unavailable as exc:
+        _mark_source_unavailable(report, exc, owner_record)
+        for scope, _ in selected[1:]:
+            record = _scope_record(report, scope)
+            if record["status"] == "pending":
+                record["status"] = "source_unavailable"
+                record["delegated_to"] = owner.spec
+        return
     except Exception as exc:
         _record_error(report, owner_record, owner, "profiles", exc)
     _set_scope_status(owner_record)
@@ -2228,12 +2282,18 @@ def _run_history_chunk(args, service_cls, report, repository, checkpoint, worker
             else None
         )
 
+        include_profiles = (
+            bool(getattr(args, "include_profiles", True))
+            or os.environ.get("WHOSCORED_HISTORY_INCLUDE_PROFILES") == "1"
+        )
+        profile_kwargs = {} if include_profiles else {"include_profiles": False}
         with _sigterm_unwinds():
             report["history"] = history.run_chunk(
                 catalog=catalog, repository=repository, checkpoint=checkpoint,
                 service_cls=scoped_service, enabled=lambda: args.split_lanes == "true",
                 current_running=history_state.current_running, consume=consume,
                 collect_traffic=collect_traffic, owns=owns, prefer=prefer,
+                **profile_kwargs,
             )
     finally:
         for k, prev in previous_env.items():
@@ -2286,20 +2346,20 @@ def _spawn_history_worker(args, index: int, count: int, output: str):
             SUPERVISOR_SESSION_OWNER_ENV: owner,
             SUPERVISOR_RESOURCE_LEDGER_ENV: ledger_path,
         }
+    cmd = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "history",
+        "--split-lanes",
+        args.split_lanes,
+        "--transport-policy",
+        args.transport_policy,
+    ]
+    if getattr(args, "include_profiles", False):
+        cmd.append("--include-profiles")
+    cmd.extend(["--worker", f"{index}/{count}", "--output", output])
     return subprocess.Popen(
-        [
-            sys.executable,
-            os.path.abspath(__file__),
-            "history",
-            "--split-lanes",
-            args.split_lanes,
-            "--transport-policy",
-            args.transport_policy,
-            "--worker",
-            f"{index}/{count}",
-            "--output",
-            output,
-        ],
+        cmd,
         env=child_env,
         start_new_session=True,
     )
@@ -2840,6 +2900,79 @@ def _run_scoped_workflow(
         )
 
         if args.command == "daily":
+            if args.daily_part == "profiles":
+                from scrapers.whoscored.transport import (
+                    HISTORY_STATE_PATH_ENV,
+                    POOL_CHALLENGE_ROTATION_ENV,
+                )
+
+                profile_selected = (
+                    _select_catalog_snapshot_scopes(
+                        catalog_snapshot,
+                        scopes,
+                        active_only=False,
+                    )
+                    if not scopes
+                    else selected
+                ) or selected
+                candidate_scopes = tuple(
+                    getattr(runtime_scope, "scope", runtime_scope)
+                    for _wire_scope, runtime_scope in profile_selected
+                )
+                profile_player_ids = tuple(
+                    sorted(
+                        {
+                            pid
+                            for pid in repository.list_profile_candidates(
+                                scopes=candidate_scopes,
+                                limit=int(args.profiles_limit),
+                                once=False,
+                            )
+                            if type(pid) is int and pid > 0
+                        }
+                    )
+                )
+                report["profile_candidates"] = {
+                    "schema_version": 1,
+                    "count": len(profile_player_ids),
+                    "limit": int(args.profiles_limit),
+                    "attempted": 0,
+                }
+                if not profile_player_ids:
+                    for scope, _ in selected:
+                        _set_scope_status(_scope_record(report, scope))
+                    return _finish(report, args.output)
+                previous_rotation = os.environ.get(POOL_CHALLENGE_ROTATION_ENV)
+                previous_history_state = os.environ.get(HISTORY_STATE_PATH_ENV)
+                os.environ[POOL_CHALLENGE_ROTATION_ENV] = "1"
+                if (
+                    previous_history_state is None
+                    and os.path.isdir(os.path.dirname(HISTORY_STATE_PATH))
+                ):
+                    os.environ[HISTORY_STATE_PATH_ENV] = HISTORY_STATE_PATH
+                try:
+                    _run_global_profiles(
+                        service_cls=service_cls,
+                        selected=selected,
+                        catalog=catalog_snapshot,
+                        repository=repository,
+                        report=report,
+                        args=args,
+                        player_ids=profile_player_ids,
+                        candidate_scopes=candidate_scopes,
+                        probe_egress=True,
+                    )
+                finally:
+                    if previous_rotation is None:
+                        os.environ.pop(POOL_CHALLENGE_ROTATION_ENV, None)
+                    else:
+                        os.environ[POOL_CHALLENGE_ROTATION_ENV] = previous_rotation
+                    if previous_history_state is None:
+                        os.environ.pop(HISTORY_STATE_PATH_ENV, None)
+                    else:
+                        os.environ[HISTORY_STATE_PATH_ENV] = previous_history_state
+                return _finish(report, args.output)
+
             profile_player_ids: tuple[int, ...] = ()
             if not args.skip_profiles:
                 try:

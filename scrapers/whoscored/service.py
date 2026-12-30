@@ -200,6 +200,7 @@ MAX_STRUCTURED_REQUESTS_PER_MINUTE = 60
 STRUCTURED_REQUEST_BURST_SIZE = 4
 STRUCTURED_PARSE_BATCH_SIZE = 8
 PLAYER_STAGE_PAGINATION_BATCH_SIZE = 8
+PROFILE_COMMIT_CHUNK_SIZE = 500
 DEFAULT_CATALOG_REQUESTS_PER_MINUTE = 60
 MAX_CATALOG_REQUESTS_PER_MINUTE = 60
 CATALOG_REQUEST_BURST_SIZE = 4
@@ -4091,29 +4092,43 @@ class WhoScoredIngestService:
                 failure_rows, failure_outcomes, result,
             )
         if pending_commits:
+            chunk_size = max(1, int(PROFILE_COMMIT_CHUNK_SIZE))
+            chunks = (
+                (pending_commits,)
+                if len(pending_commits) <= chunk_size
+                else tuple(
+                    pending_commits[offset : offset + chunk_size]
+                    for offset in range(0, len(pending_commits), chunk_size)
+                )
+            )
+            committed_versions = 0
+            committed_participations = 0
+            committed_characteristics = 0
             try:
-                expected_batch_ids = tuple(
-                    commit.batch_id for commit in pending_commits
-                )
-                committed_batch_ids = tuple(
-                    self.repository.commit_profiles(pending_commits)
-                )
-                if committed_batch_ids != expected_batch_ids:
-                    raise RuntimeError(
-                        "profile repository returned different committed batch ids"
+                for chunk in chunks:
+                    expected_batch_ids = tuple(commit.batch_id for commit in chunk)
+                    committed_batch_ids = tuple(
+                        self.repository.commit_profiles(chunk)
+                    )
+                    if committed_batch_ids != expected_batch_ids:
+                        raise RuntimeError(
+                            "profile repository returned different committed batch ids"
+                        )
+                    result.committed_batches["profile"].extend(committed_batch_ids)
+                    result.succeeded += len(chunk)
+                    committed_versions += len(chunk)
+                    committed_participations += sum(
+                        len(commit.participations) for commit in chunk
+                    )
+                    committed_characteristics += sum(
+                        len(commit.characteristics) for commit in chunk
                     )
             except Exception as exc:
                 result.errors.append(f"profile batch: {type(exc).__name__}: {exc}")
-            else:
-                result.committed_batches["profile"].extend(committed_batch_ids)
-                result.succeeded += len(pending_commits)
-                result.counts["player_profile_versions"] = len(pending_commits)
-                result.counts["player_stage_participations"] = sum(
-                    len(commit.participations) for commit in pending_commits
-                )
-                result.counts["player_characteristics"] = sum(
-                    len(commit.characteristics) for commit in pending_commits
-                )
+            if committed_versions:
+                result.counts["player_profile_versions"] = committed_versions
+                result.counts["player_stage_participations"] = committed_participations
+                result.counts["player_characteristics"] = committed_characteristics
         if selected_player_ids:
             result.tables.extend(
                 [

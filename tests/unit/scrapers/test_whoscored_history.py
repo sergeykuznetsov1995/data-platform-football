@@ -1127,3 +1127,11 @@ def test_proxy_cookies_respect_cf_clearance_expiry_and_warm_order(tmp_path):
     assert checkpoint.warm_proxy_members(now=1400.0) == [h3, h1]
     assert checkpoint.warm_proxy_members(now=unquarantine_at - 1.0) == [h1]
     assert checkpoint.warm_proxy_members(now=unquarantine_at) == [h2, h1]
+
+
+def test_run_chunk_skips_profiles_when_include_profiles_false(tmp_path):
+    kwargs, _s, repo, service = setup_chunk(tmp_path)
+    report = history.run_chunk(**kwargs, include_profiles=False)
+    assert report["attempted"] == 25
+    repo.list_profile_candidates.assert_not_called()
+    service.sync_profiles.assert_not_called()
