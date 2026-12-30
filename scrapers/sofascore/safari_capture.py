@@ -519,6 +519,8 @@ class SofascoreAdaptiveCapture:
                     )
                     camoufox = self._ensure_camoufox(warm=True)
                     return camoufox.fetch_api_json(path)
+            else:
+                self._consecutive_safari_tls_errors = 0
             return None
         self._consecutive_safari_tls_errors = 0
         status = rec.get("status")

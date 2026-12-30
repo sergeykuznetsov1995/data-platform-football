@@ -509,17 +509,24 @@ def test_collector_combines_legacy_tis_with_finalized_scope_attempts(tmp_path, m
 
 def test_detect_delivery_since_covers_manual_deploy_lock_and_recent_done(tmp_path):
     import fcntl
+    import os
 
     runtime = tmp_path / "all-men"
     runtime.mkdir()
     assert metrics._detect_delivery_since(runtime, NOW) is None
 
-    # Active flock on deploy.lock suppresses watchdog stop alarms.
+    # Active flock on a stale deploy.lock (mtime > 3h old) must still suppress alarms.
     lock_file = tmp_path / "deploy.lock"
-    with lock_file.open("w") as fh:
+    lock_file.write_text("", encoding="utf-8")
+    old_epoch = (NOW - timedelta(days=2)).timestamp()
+    os.utime(lock_file, (old_epoch, old_epoch))
+    with lock_file.open("rb") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         detected = metrics._detect_delivery_since(runtime, NOW)
-        assert detected is not None
+        assert detected == NOW.isoformat()
+        sample = snapshot()
+        sample["lanes"]["history"] = demand(closed=True, delivery_since=detected)
+        assert watch.evaluate(sample, [], NOW, {})["rules"]["history:stop"]["verdict"] == "suppressed"
         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     assert metrics._detect_delivery_since(runtime, NOW) is None
 
@@ -532,6 +539,14 @@ def test_detect_delivery_since_covers_manual_deploy_lock_and_recent_done(tmp_pat
     stale = (NOW - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
     deploy_log.write_text(f"[{stale}] DONE artifact_id=abc release=/opt/x\n", encoding="utf-8")
     assert metrics._detect_delivery_since(runtime, NOW) is None
+
+    # Malformed DONE timestamp must be ignored safely rather than crashing collect.
+    deploy_log.write_text("[2026-99-99T00:00:00Z] DONE bad\n", encoding="utf-8")
+    assert metrics._detect_delivery_since(runtime, NOW) is None
+
+    # Heatmaps lane SQL must check its real pool (sofascore_players_pool).
+    assert "sofascore_players_pool" in metrics.lane_sql("heatmaps")
+    assert "ingest_scraper_pool" not in metrics.lane_sql("heatmaps")
 
 
 def test_aux_lanes_evaluated_when_present_and_skipped_in_legacy_snapshots():

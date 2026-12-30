@@ -584,3 +584,26 @@ def test_adaptive_capture_switches_this_lease_only_after_two_tls_errors():
     assert adaptive._browser_session_count == 1
     assert safari_capture.is_safari_challenged() is False
     assert calls == [("safari", "/api/v1/player/2681878"), ("safari", "/api/v1/player/2681878")]
+
+
+def test_adaptive_capture_resets_tls_error_streak_on_non_tls_none():
+    errors = ["CertificateVerifyError", None, "CertificateVerifyError"]
+
+    class _MixedNoneSafari(_FakeCapture):
+        _last_tls_error = None
+
+        def fetch_api_json(self, path: str):
+            self._source_request_count += 1
+            self._last_tls_error = errors.pop(0)
+            return None
+
+    adaptive = safari_capture.SofascoreAdaptiveCapture(
+        proxy={"server": "http://gw:8080"},
+        safari_factory=lambda **kw: _MixedNoneSafari([], used_browser=False),
+        camoufox_factory=lambda **kw: pytest.fail("non-consecutive TLS errors must stay on Safari"),
+    )
+    with adaptive:
+        adaptive.warm_exact_json("https://www.sofascore.com/")
+        for _ in range(3):
+            assert adaptive.fetch_api_json("/api/v1/player/1") is None
+        assert adaptive.used_browser is False

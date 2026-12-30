@@ -1146,7 +1146,7 @@ def _verified_deleted_player_404_ids(replayed) -> set[str]:
             or getattr(key, "endpoint", None) != "player_profile"
             or getattr(manifest, "status", None) != ManifestStatus.NOT_SUPPORTED
             or getattr(manifest, "http_status", None) != 404
-            or not getattr(manifest, "raw_blob_key", None)
+            or not str(getattr(manifest, "raw_blob_key", "") or "").strip()
         ):
             continue
         deleted.add(str(key.target_id))
@@ -3140,13 +3140,13 @@ def _run_player_capture(
             merged_redirect_ids = _verified_merged_player_redirect_ids(
                 capture_runtime, replayed
             )
-            deleted_404_ids = _verified_deleted_player_404_ids(replayed)
             all_player_ids = {str(player_id) for player_id in player_ids}
             expected_profile_ids = (
                 all_player_ids - merged_redirect_ids
                 if merged_redirect_ids and (all_player_ids - merged_redirect_ids)
                 else all_player_ids
             )
+            deleted_404_ids = _verified_deleted_player_404_ids(replayed) & expected_profile_ids
             if deleted_404_ids:
                 results["not_supported_player_profiles"] = len(deleted_404_ids)
             # For small rosters (< 20 players), one deleted HTTP-404 profile drops

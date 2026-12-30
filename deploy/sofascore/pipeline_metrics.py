@@ -30,7 +30,7 @@ AUX_LANES = {
 }
 AUX_POOLS = {
     "players": "sofascore_players_pool",
-    "heatmaps": "ingest_scraper_pool",
+    "heatmaps": "sofascore_players_pool",
 }
 _HEATMAPS_HOURS_UTC = (0, 3, 6, 8, 10, 12, 14, 16, 18, 22)
 _DEPLOY_DONE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\]\s+DONE\b")
@@ -144,9 +144,9 @@ def _detect_delivery_since(runtime: Path, now: datetime) -> str | None:
                 try:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return datetime.fromtimestamp(
-                        lock_path.stat().st_mtime, timezone.utc
-                    ).isoformat()
+                    # deploy.lock is opened with `>>` and never written/unlinked,
+                    # so its mtime reflects original file creation, not lock start.
+                    return now.isoformat()
                 else:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         except OSError:
@@ -168,7 +168,7 @@ def _detect_delivery_since(runtime: Path, now: datetime) -> str | None:
                     if 0 <= (now - done_ts).total_seconds() <= _DEPLOY_DONE_GRACE_SECONDS:
                         return done_ts.isoformat()
                     break
-        except OSError:
+        except (OSError, ValueError):
             pass
     return None
 
@@ -195,15 +195,14 @@ def lane_sql(lane: str) -> str:
     all_lanes = {**LANES, **AUX_LANES}
     all_pools = {**POOLS, **AUX_POOLS}
     dag = all_lanes[lane]
+    pool = all_pools[lane]
+    closed_expr = (
+        f"(SELECT is_paused FROM dag WHERE dag_id = '{dag}') OR "
+        f"(SELECT slots = 0 FROM slot_pool WHERE pool = '{pool}')"
+    )
     if lane == "heatmaps":
-        closed_expr = f"(SELECT is_paused FROM dag WHERE dag_id = '{dag}')"
-        task_filter = "t.task_id IN ('plan_heatmaps','collect_heatmaps','validate_heatmaps_run')"
+        task_filter = "t.task_id IN ('plan_heatmaps','prepare_heatmaps_run','collect_heatmaps','validate_heatmaps_run')"
     else:
-        pool = all_pools[lane]
-        closed_expr = (
-            f"(SELECT is_paused FROM dag WHERE dag_id = '{dag}') OR "
-            f"(SELECT slots = 0 FROM slot_pool WHERE pool = '{pool}')"
-        )
         task_filter = (
             "(t.task_id LIKE 'run\\_%\\_scope' ESCAPE '\\' OR t.task_id IN "
             "('plan_historical_batch','plan_refresh_batch','plan_players_batch',"
