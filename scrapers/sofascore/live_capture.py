@@ -286,6 +286,8 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         self._proxy_exit_hash: Optional[str] = None
         self._browser_started = False
         self._browser_reported = False
+        self._last_teardown_browser_sessions = 0
+        self._last_teardown_navigations = 0
         self._upstream_fingerprint: Optional[str] = None
         self._observed_upstream_repins = 0
         self._endpoint_request_provider_bytes: dict[str, list[int]] = {}
@@ -437,17 +439,36 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         return self
 
     def _new_capture(self):
-        if self._capture_factory is None:
-            from scrapers.sofascore.camoufox_capture import SofascoreCamoufoxCapture
-
-            capture_factory = SofascoreCamoufoxCapture
-        else:
-            capture_factory = self._capture_factory
         # Keep the bearer token out of URLs, exception text and browser logs.
         # The control client validates the unauthenticated proxy URL returned by
         # the filter and exposes Playwright's split credential representation.
         proxy = self._client.playwright_proxy(self._lease)
-        return capture_factory(
+        if self._capture_factory is not None:
+            return self._capture_factory(
+                proxy=proxy,
+                request_limiter=self.engine.rate_limiter.acquire,
+            )
+        from scrapers.sofascore.safari_capture import (
+            SofascoreAdaptiveCapture,
+            capture_transport_mode,
+            safari_rate_limiter,
+        )
+
+        if (
+            not self.exit_probe_enabled
+            and capture_transport_mode(os.environ) == "safari_with_fallback"
+        ):
+            limiter = getattr(self.engine, "_sofascore_safari_limiter", None)
+            if limiter is None:
+                limiter = safari_rate_limiter(os.environ)
+                self.engine._sofascore_safari_limiter = limiter
+            return SofascoreAdaptiveCapture(
+                proxy=proxy,
+                rate_limiter_obj=limiter,
+            )
+        from scrapers.sofascore.camoufox_capture import SofascoreCamoufoxCapture
+
+        return SofascoreCamoufoxCapture(
             proxy=proxy,
             request_limiter=self.engine.rate_limiter.acquire,
         )
@@ -566,9 +587,13 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                     retryable=False,
                 )
             self._capture_cm = self._new_capture()
-            # A fresh launch is a new, not-yet-counted browser session; a prior
-            # dead-exit attempt already reported its own via ``request``.
-            self._browser_started = True
+            # Only a browser-backed capture counts as a browser session; adaptive
+            # captures expose a monotonic ``_browser_session_count`` counter.
+            self._browser_started = (
+                False
+                if hasattr(self._capture_cm, "_browser_session_count")
+                else bool(getattr(self._capture_cm, "used_browser", True))
+            )
             self._browser_reported = False
             try:
                 self._capture = self._capture_cm.__enter__()
@@ -588,6 +613,13 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                 self._broken = True
                 raise
             self._needs_rewarm = False
+            if hasattr(self._capture, "_browser_session_count"):
+                return 0, int(getattr(self._capture, "_navigation_count", 0) or 0)
+            used_browser = bool(getattr(self._capture, "used_browser", True))
+            if not used_browser:
+                self._browser_started = False
+                self._browser_reported = False
+                return 0, 0
             sessions = int(self._browser_started and not self._browser_reported)
             self._browser_reported = self._browser_reported or bool(sessions)
             return sessions, 1
@@ -607,6 +639,17 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
 
     def _teardown_capture(self) -> None:
         """Best-effort browser teardown that leaves the transport re-launchable."""
+        active = self._capture if self._capture is not None else self._capture_cm
+        if active is not None:
+            if hasattr(active, "_browser_session_count"):
+                self._last_teardown_browser_sessions = max(
+                    self._last_teardown_browser_sessions,
+                    int(getattr(active, "_browser_session_count", 0) or 0),
+                )
+            self._last_teardown_navigations = max(
+                self._last_teardown_navigations,
+                int(getattr(active, "_navigation_count", 0) or 0),
+            )
         if self._capture_cm is not None:
             try:
                 self._capture_cm.__exit__(None, None, None)
@@ -841,6 +884,11 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         source_before = int(
             getattr(self._capture, "_source_request_count", 0) or 0
         )
+        browser_sessions_before = int(
+            getattr(self._capture, "_browser_session_count", 0) or 0
+        )
+        self._last_teardown_browser_sessions = 0
+        self._last_teardown_navigations = 0
         try:
             if self._retains_tail_owner:
                 prepared = self._prepared_boundary
@@ -855,20 +903,50 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                     endpoint_path=path,
                 )
             sessions, navigations = self._ensure_capture()
+            tracks_browser_sessions = hasattr(self._capture, "_browser_session_count")
+            used_browser_before = bool(getattr(self._capture, "used_browser", True))
             nav_before = int(getattr(self._capture, "_navigation_count", 0) or 0)
             record = self._capture.fetch_api_json(path)
             nav_after = int(getattr(self._capture, "_navigation_count", 0) or 0)
             navigations += max(0, nav_after - nav_before)
+            if tracks_browser_sessions:
+                browser_sessions_after = int(
+                    getattr(self._capture, "_browser_session_count", 0) or 0
+                )
+                sessions = max(0, browser_sessions_after - browser_sessions_before)
+            elif (
+                not used_browser_before
+                and bool(getattr(self._capture, "used_browser", False))
+                and not self._browser_reported
+            ):
+                self._browser_started = True
+                sessions += 1
+                self._browser_reported = True
         except (BudgetAccountingError, ProxyBudgetExceeded):
             raise
         except BaseException as exc:
             if isinstance(exc, AnchorChallengeError) and not self._anchor_attempts:
                 self._anchor_attempts = 1
-            if self._browser_started and not self._browser_reported:
-                sessions = 1
-                self._browser_reported = True
-            navigation_after = int(
-                getattr(self._capture, "_navigation_count", navigation_before) or 0
+            active_capture = self._capture if self._capture is not None else self._capture_cm
+            if active_capture is not None and hasattr(active_capture, "_browser_session_count"):
+                browser_sessions_after = int(
+                    getattr(active_capture, "_browser_session_count", 0) or 0
+                )
+                sessions = max(0, browser_sessions_after - browser_sessions_before)
+            elif self._last_teardown_browser_sessions > 0:
+                sessions = max(
+                    sessions,
+                    max(0, self._last_teardown_browser_sessions - browser_sessions_before),
+                )
+            else:
+                if bool(getattr(active_capture, "used_browser", self._browser_started)):
+                    self._browser_started = True
+                if self._browser_started and not self._browser_reported:
+                    sessions = 1
+                    self._browser_reported = True
+            navigation_after = max(
+                int(getattr(self._capture, "_navigation_count", navigation_before) or 0),
+                self._last_teardown_navigations,
             )
             # ``_ensure_capture`` normally returns the warm-up delta.  When the
             # warm itself fails, it cannot return, but the attempted navigation

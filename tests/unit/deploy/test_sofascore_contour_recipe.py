@@ -424,3 +424,12 @@ def test_every_lane_has_a_watchdog_bound_to_its_own_gateway_and_state_dir() -> N
         assert "dpf-release" not in unit, unit_path.name
         seen.add((gateway["container_name"], state))
     assert len(seen) == 3, seen
+
+
+@pytest.mark.unit
+def test_stage3_airflow_compose_defaults_pyiceberg_and_safari_transport() -> None:
+    env = _load(AIRFLOW_COMPOSE)["services"]["airflow-scheduler"]["environment"]
+    assert env["SOFASCORE_BRONZE_WRITER"] == "${SOFASCORE_BRONZE_WRITER:-pyiceberg}"
+    assert env["SOFASCORE_DISCOVERY_TRANSPORT"] == "${SOFASCORE_DISCOVERY_TRANSPORT:-safari_with_fallback}"
+    assert env["SOFASCORE_CAPTURE_TRANSPORT"] == "${SOFASCORE_CAPTURE_TRANSPORT:-safari_with_fallback}"
+    assert env["SOFASCORE_SAFARI_RATE_LIMIT_PER_MINUTE"] == "${SOFASCORE_SAFARI_RATE_LIMIT_PER_MINUTE:-120}"

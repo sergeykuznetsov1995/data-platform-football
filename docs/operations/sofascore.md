@@ -42,8 +42,12 @@
 | [dag_replay_sofascore_raw](../../dags/dag_replay_sofascore_raw.py) | нет | offline replay, без трафика |
 
 - Трафик ограничен суточными потолками шлюзов (400 + 1500 + 1100 МБ = 3 ГБ/сутки), политика —
-  [workload_policy.json](../../configs/sofascore/workload_policy.json). Коммиты всех полос
-  сериализует общий writer-lock.
+  [workload_policy.json](../../configs/sofascore/workload_policy.json). По умолчанию запись в Bronze
+  идёт через `pyiceberg` (`SOFASCORE_BRONZE_WRITER=pyiceberg`), блокировки разделены по непересекающимся
+  группам таблиц (`season`, `matches`, `players`, `rejected_rows`, `manifest`, `heatmaps`).
+  Основной транспорт сбора и discovery — лёгкий `curl_cffi` (`safari184`, до 120 req/мин,
+  `SOFASCORE_CAPTURE_TRANSPORT` / `SOFASCORE_DISCOVERY_TRANSPORT=safari_with_fallback`) с автоматическим
+  откатом на Camoufox (20 req/мин) при 403/challenge.
 - Доставка — ротация релиза: [freeze_release.sh](../../deploy/sofascore/freeze_release.sh) →
   [deploy.sh](../../deploy/sofascore/deploy.sh) (ждёт drain, пересоздаёт сервисы с `--no-deps`) →
   [postdeploy_checks.sh](../../deploy/sofascore/postdeploy_checks.sh). Автомат

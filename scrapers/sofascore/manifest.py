@@ -14,11 +14,12 @@ import logging
 import os
 import threading
 import uuid
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Iterable, Mapping, Optional, Protocol
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Protocol
 
 
 logger = logging.getLogger(__name__)
@@ -231,11 +232,18 @@ class BatchingManifestStore:
     restores the previous record-at-a-time behaviour.
     """
 
-    def __init__(self, inner: ManifestStore, *, max_pending: int = 200) -> None:
+    def __init__(
+        self,
+        inner: ManifestStore,
+        *,
+        max_pending: int = 200,
+        commit_lock: Optional[Callable[[], Any]] = None,
+    ) -> None:
         if max_pending < 1:
             raise ValueError("max_pending must be >= 1")
         self.inner = inner
         self.max_pending = max_pending
+        self._commit_lock = commit_lock
         self._pending: Dict[ManifestKey, EndpointManifest] = {}
         self._lock = threading.RLock()
 
@@ -292,23 +300,25 @@ class BatchingManifestStore:
             return
         records = list(self._pending.values())
         upsert_many = getattr(self.inner, "upsert_many", None)
-        if callable(upsert_many):
-            try:
-                upsert_many(records)
-                self._pending.clear()
-                return
-            except Exception:
-                # One bulk MERGE failed as a unit. Fall back to per-record
-                # upserts so healthy records still commit; a record that fails
-                # again stays pending and the error propagates to the task.
-                logger.warning(
-                    "bulk manifest flush of %d records failed; retrying per record",
-                    len(records),
-                    exc_info=True,
-                )
-        for record in records:
-            self.inner.upsert(record)
-            del self._pending[record.key]
+        lock_ctx = self._commit_lock() if self._commit_lock is not None else nullcontext()
+        with lock_ctx:
+            if callable(upsert_many):
+                try:
+                    upsert_many(records)
+                    self._pending.clear()
+                    return
+                except Exception:
+                    # One bulk MERGE failed as a unit. Fall back to per-record
+                    # upserts so healthy records still commit; a record that fails
+                    # again stays pending and the error propagates to the task.
+                    logger.warning(
+                        "bulk manifest flush of %d records failed; retrying per record",
+                        len(records),
+                        exc_info=True,
+                    )
+            for record in records:
+                self.inner.upsert(record)
+                del self._pending[record.key]
 
 
 class JsonFileManifestStore:

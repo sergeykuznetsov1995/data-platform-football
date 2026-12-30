@@ -31,6 +31,7 @@ from scrapers.sofascore.manifest import (
     utc_now_iso,
 )
 from scrapers.sofascore.rate_control import production_rate_limiter
+from scrapers.sofascore.writer_lock import optional_manifest_writer_lock
 from scrapers.sofascore.raw_store import (
     PayloadTarget,
     RawPayloadNotFound,
@@ -128,6 +129,7 @@ def build_manifest_store(manifest_backend: Optional[str] = None) -> ManifestStor
         store = BatchingManifestStore(
             PyIcebergManifestStore(),
             max_pending=batch_size,
+            commit_lock=optional_manifest_writer_lock,
         )
     elif backend == 'trino':
         from scrapers.base.trino_manager import TrinoTableManager
@@ -136,6 +138,7 @@ def build_manifest_store(manifest_backend: Optional[str] = None) -> ManifestStor
         store = BatchingManifestStore(
             TrinoManifestStore(TrinoTableManager()),
             max_pending=batch_size,
+            commit_lock=optional_manifest_writer_lock,
         )
     elif backend == 'json':
         path = os.environ.get(

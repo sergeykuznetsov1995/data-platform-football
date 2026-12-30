@@ -47,7 +47,6 @@ from dags.scripts.run_sofascore_scraper import (  # noqa: E402
     REPLACE_GUARD_MARKER,
     main as run_capture,
 )
-from scrapers.base.base_scraper import ReplaceGuardError  # noqa: E402
 from scrapers.base.pyiceberg_writer import (  # noqa: E402
     _normalize_scalar,
     _or_expressions,
@@ -61,7 +60,14 @@ from scrapers.sofascore.manifest import (  # noqa: E402
     ManifestStore,
 )
 from scrapers.sofascore.pipeline import build_manifest_store  # noqa: E402
-from scrapers.sofascore.writer_lock import bronze_writer_lock  # noqa: E402
+from scrapers.sofascore.writer_lock import (  # noqa: E402
+    optional_manifest_writer_lock,
+    scoped_bronze_writer_lock,
+)
+
+
+def _season_writer_lock():
+    return scoped_bronze_writer_lock("season")
 
 logger = logging.getLogger(__name__)
 
@@ -370,7 +376,7 @@ def execute_season_fields_batch(
     commit_deadline_epoch: Optional[float] = None,
     manifest_store: Optional[ManifestStore] = None,
     iceberg_writer: Optional[SofaScoreIcebergWriter] = None,
-    lock_factory=bronze_writer_lock,
+    lock_factory=_season_writer_lock,
     dq_runner=run_scope_bronze_dq,
 ) -> dict[str, Any]:
     """Capture due season_fields scopes to raw, commit Bronze+manifest in one lock, then run Bronze DQ."""
@@ -678,12 +684,13 @@ def execute_season_fields_batch(
                     for item in valid_staged:
                         all_dirty_manifests.extend(item["dirty_manifests"])
                     if all_dirty_manifests:
-                        upsert_many = getattr(backing_store, "upsert_many", None)
-                        if callable(upsert_many):
-                            upsert_many(all_dirty_manifests)
-                        else:
-                            for rec in all_dirty_manifests:
-                                backing_store.upsert(rec)
+                        with optional_manifest_writer_lock():
+                            upsert_many = getattr(backing_store, "upsert_many", None)
+                            if callable(upsert_many):
+                                upsert_many(all_dirty_manifests)
+                            else:
+                                for rec in all_dirty_manifests:
+                                    backing_store.upsert(rec)
 
                     committed_items = valid_staged
             except Exception as exc:

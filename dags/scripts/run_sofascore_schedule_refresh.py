@@ -59,7 +59,11 @@ from scrapers.sofascore.discovery import (  # noqa: E402
     DISCOVERY_LEASE_TTL_SECONDS,
     DiscoveryError,
     LeaseBrowserSofaScoreClient,
+    LeaseSafariFallbackSofaScoreClient,
 )
+from scrapers.sofascore.safari_capture import discovery_transport_mode  # noqa: E402
+
+_DEFAULT_DISCOVERY_CLIENT = LeaseBrowserSofaScoreClient
 from scrapers.sofascore.lease_client import SofascoreLeaseRejected  # noqa: E402
 from dags.utils.sofascore_dq import SofaScoreDQViolation  # noqa: E402
 from dags.utils.sofascore_all_mens_state import (  # noqa: E402
@@ -773,7 +777,7 @@ def write_schedule_rows(rows: list[dict]) -> str:
 
     from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
     from scrapers.sofascore.scraper import SofaScoreScraper
-    from scrapers.sofascore.writer_lock import bronze_writer_lock
+    from scrapers.sofascore.writer_lock import scoped_bronze_writer_lock
 
     with SofaScoreScraper() as scraper:
         # Keep the shared writer and its metadata/schema/atomic-write guards.
@@ -808,7 +812,7 @@ def write_schedule_rows(rows: list[dict]) -> str:
         # The lock is held per batch (one bounded MERGE), never across all of
         # them: the global key has a hold limit (#2062).
         for batch in batches:
-            with bronze_writer_lock():
+            with scoped_bronze_writer_lock("season"):
                 table = scraper.save_to_iceberg(
                     df=batch,
                     table_name="sofascore_schedule",
@@ -1695,7 +1699,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"sweep plan is empty for {len(all_targets)} campaign seasons "
                 f"(known={len(known)}, due={len(due)}, cursors={cursors})"
             )
-        client = LeaseBrowserSofaScoreClient(
+        client_cls = (
+            LeaseSafariFallbackSofaScoreClient
+            if (
+                LeaseBrowserSofaScoreClient is _DEFAULT_DISCOVERY_CLIENT
+                and discovery_transport_mode(os.environ) == "safari_with_fallback"
+            )
+            else LeaseBrowserSofaScoreClient
+        )
+        client = client_cls(
             control_url=str(args.control_url).strip(),
             budget_cap_bytes=budget_cap_bytes,
             per_lease_max_bytes=args.per_lease_max_bytes,

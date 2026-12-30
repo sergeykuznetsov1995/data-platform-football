@@ -66,6 +66,27 @@ HEATMAPS_WRITER_LOCK_KEY = int.from_bytes(
     "big",
     signed=True,
 )
+DEFAULT_MANIFEST_LOCK_TIMEOUT_SECONDS = 120
+
+
+def _group_lock_key(name: str) -> int:
+    return int.from_bytes(
+        hashlib.blake2b(f"sofascore-bronze-writer:{name}".encode("ascii"), digest_size=8).digest(),
+        "big",
+        signed=True,
+    )
+
+
+WRITER_LOCK_GROUP_KEYS: dict[str, int] = {
+    "global": WRITER_LOCK_KEY,
+    "heatmaps": HEATMAPS_WRITER_LOCK_KEY,
+    "season": _group_lock_key("season"),
+    "matches": _group_lock_key("matches"),
+    "players": _group_lock_key("players"),
+    "rejected_rows": _group_lock_key("rejected_rows"),
+    "manifest": _group_lock_key("manifest"),
+}
+MANIFEST_WRITER_LOCK_KEY = WRITER_LOCK_GROUP_KEYS["manifest"]
 _SQLALCHEMY_PREFIX = "postgresql+psycopg2://"
 
 
@@ -262,4 +283,94 @@ def heatmaps_writer_lock(
         _abort=_abort,
         _timer=_timer,
     ) as acquired:
+        yield acquired
+
+
+_DEFAULT_BRONZE_WRITER_LOCK = bronze_writer_lock
+
+
+@contextmanager
+def scoped_bronze_writer_lock(
+    group: str,
+    environ: Optional[Mapping[str, str]] = None,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], float] = time.time,
+    _abort: Callable[[str], None] = _abort_stuck_holder,
+    _timer: Optional[Callable[..., threading.Timer]] = None,
+) -> Iterator[bool]:
+    """Acquire a disjoint table-group Bronze advisory lock.
+
+    Delegates to ``bronze_writer_lock()`` when a test monkeypatches the module
+    attribute with a zero-arg fake context manager.
+    """
+    if group not in WRITER_LOCK_GROUP_KEYS:
+        raise ValueError(
+            f"unknown SofaScore writer lock group {group!r}; "
+            f"expected one of {sorted(WRITER_LOCK_GROUP_KEYS)}"
+        )
+    if bronze_writer_lock is not _DEFAULT_BRONZE_WRITER_LOCK:
+        with bronze_writer_lock() as acquired:
+            yield acquired
+        return
+    with bronze_writer_lock(
+        environ,
+        sleep=sleep,
+        clock=clock,
+        wall_clock=wall_clock,
+        _lock_key=WRITER_LOCK_GROUP_KEYS[group],
+        _bounded_hold=True,
+        _abort=_abort,
+        _timer=_timer,
+    ) as acquired:
+        yield acquired
+
+
+@contextmanager
+def manifest_writer_lock(
+    environ: Optional[Mapping[str, str]] = None,
+    *,
+    timeout_seconds: int = DEFAULT_MANIFEST_LOCK_TIMEOUT_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], float] = time.time,
+    _abort: Callable[[str], None] = _abort_stuck_holder,
+    _timer: Optional[Callable[..., threading.Timer]] = None,
+) -> Iterator[bool]:
+    """Bounded writer lock serializing ``iceberg.ops.sofascore_capture_manifest`` commits."""
+    env = dict(os.environ if environ is None else environ)
+    raw_timeout = str(env.get(WRITER_LOCK_TIMEOUT_ENV, "")).strip()
+    effective_timeout = int(timeout_seconds)
+    if raw_timeout:
+        effective_timeout = min(int(raw_timeout), effective_timeout)
+    env[WRITER_LOCK_TIMEOUT_ENV] = str(max(0, effective_timeout))
+    with bronze_writer_lock(
+        env,
+        sleep=sleep,
+        clock=clock,
+        wall_clock=wall_clock,
+        _lock_key=MANIFEST_WRITER_LOCK_KEY,
+        _bounded_hold=True,
+        _abort=_abort,
+        _timer=_timer,
+    ) as acquired:
+        yield acquired
+
+
+@contextmanager
+def optional_manifest_writer_lock(
+    environ: Optional[Mapping[str, str]] = None,
+    *,
+    timeout_seconds: int = DEFAULT_MANIFEST_LOCK_TIMEOUT_SECONDS,
+) -> Iterator[bool]:
+    """Take ``manifest_writer_lock`` in Airflow/DB contexts; no-op in pure offline tests."""
+    env = os.environ if environ is None else environ
+    if (
+        not str(env.get(WRITER_LOCK_DSN_ENV, "")).strip()
+        and not str(env.get("AIRFLOW_CTX_DAG_ID", "")).strip()
+    ):
+        yield False
+        return
+    with manifest_writer_lock(env, timeout_seconds=timeout_seconds) as acquired:
         yield acquired

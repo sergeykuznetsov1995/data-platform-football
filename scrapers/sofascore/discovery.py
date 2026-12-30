@@ -840,6 +840,7 @@ class LeaseBrowserSofaScoreClient:
         self._upstream_repins = 0
         self._accounting_status = "verified"
         self._unmeasured_charge_bytes = 0
+        self._capture_browser_reported = False
         self._close_failures: list[dict[str, Any]] = []
 
     @staticmethod
@@ -927,10 +928,39 @@ class LeaseBrowserSofaScoreClient:
             self._lease = lease
             self._capture_cm = capture_cm
             self._lease_count += 1
-            self._browser_sessions += 1
-            self._capture = capture_cm.__enter__()
-            self._browser_navigations += 1
-            self._capture.warm_exact_json("https://www.sofascore.com/")
+            tracks_browser_sessions = hasattr(capture_cm, "_browser_session_count")
+            sessions_before = int(getattr(capture_cm, "_browser_session_count", 0) or 0)
+            used_browser_before = bool(getattr(capture_cm, "used_browser", True))
+            if not tracks_browser_sessions and used_browser_before:
+                self._browser_sessions += 1
+                self._capture_browser_reported = True
+            else:
+                self._capture_browser_reported = False
+            try:
+                self._capture = capture_cm.__enter__()
+                if tracks_browser_sessions:
+                    sessions_after = int(
+                        getattr(self._capture, "_browser_session_count", 0) or 0
+                    )
+                    self._browser_sessions += max(0, sessions_after - sessions_before)
+                    sessions_before = sessions_after
+                    if sessions_after > 0:
+                        self._browser_navigations += 1
+                else:
+                    used_browser_after = bool(getattr(self._capture, "used_browser", True))
+                    if used_browser_after and not self._capture_browser_reported:
+                        self._browser_sessions += 1
+                        self._capture_browser_reported = True
+                    if used_browser_after:
+                        self._browser_navigations += 1
+                self._capture.warm_exact_json("https://www.sofascore.com/")
+            except BaseException:
+                if tracks_browser_sessions:
+                    sessions_after = int(
+                        getattr(capture_cm, "_browser_session_count", 0) or 0
+                    )
+                    self._browser_sessions += max(0, sessions_after - sessions_before)
+                raise
             self._lease_provider_bytes = 0
             return self._capture
         except Exception as exc:
@@ -957,6 +987,7 @@ class LeaseBrowserSofaScoreClient:
         self._capture = None
         self._capture_cm = None
         self._lease_provider_bytes = 0
+        self._capture_browser_reported = False
         if capture_cm is not None:
             try:
                 capture_cm.__exit__(None, None, None)
@@ -1064,7 +1095,13 @@ class LeaseBrowserSofaScoreClient:
                 self._sleeper(min(2 ** (attempt - 1), 4))
                 continue
             self._requests += 1
-            self._browser_navigations += 1
+            tracks_browser_sessions = hasattr(capture, "_browser_session_count")
+            sessions_before = int(getattr(capture, "_browser_session_count", 0) or 0)
+            used_browser_before = bool(getattr(capture, "used_browser", True))
+            nav_before = int(getattr(capture, "_navigation_count", 0) or 0)
+            has_used_browser = hasattr(capture, "used_browser")
+            if not has_used_browser:
+                self._browser_navigations += 1
             try:
                 record = capture.fetch_api_json(api_path)
                 self._refresh_live_bytes()
@@ -1077,6 +1114,22 @@ class LeaseBrowserSofaScoreClient:
                     break
                 self._sleeper(min(2 ** (attempt - 1), 4))
                 continue
+            finally:
+                if has_used_browser:
+                    nav_after = int(getattr(capture, "_navigation_count", 0) or 0)
+                    self._browser_navigations += max(0, nav_after - nav_before)
+                    if tracks_browser_sessions:
+                        sessions_after = int(
+                            getattr(capture, "_browser_session_count", 0) or 0
+                        )
+                        self._browser_sessions += max(0, sessions_after - sessions_before)
+                    elif (
+                        not used_browser_before
+                        and bool(getattr(capture, "used_browser", False))
+                        and not self._capture_browser_reported
+                    ):
+                        self._browser_sessions += 1
+                        self._capture_browser_reported = True
 
             if record is None:
                 last_error = DiscoveryHTTPError(
@@ -1152,6 +1205,34 @@ class LeaseBrowserSofaScoreClient:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         self.close()
         return False
+
+
+class LeaseSafariFallbackSofaScoreClient(LeaseBrowserSofaScoreClient):
+    """Discovery client preferring ``curl_cffi`` Safari TLS with Camoufox fallback.
+
+    Zero browser sessions or warm-up bytes are consumed while Safari answers
+    cleanly.  On HTTP 403/challenge, the adaptive capture switches to a warmed
+    Camoufox session on the same lease and drops pacing to ``20/60``.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        from scrapers.sofascore.safari_capture import (
+            SofascoreAdaptiveCapture,
+            safari_rate_limiter,
+        )
+
+        limiter = kwargs.get("rate_limiter") or safari_rate_limiter(os.environ)
+        kwargs["rate_limiter"] = limiter
+        if kwargs.get("capture_factory") is None:
+            kwargs["capture_factory"] = lambda proxy, request_limiter: (
+                SofascoreAdaptiveCapture(
+                    proxy=proxy,
+                    request_limiter=request_limiter,
+                    rate_limiter_obj=limiter,
+                    allow_process_latch=True,
+                )
+            )
+        super().__init__(*args, **kwargs)
 
 
 def parse_categories_payload(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
