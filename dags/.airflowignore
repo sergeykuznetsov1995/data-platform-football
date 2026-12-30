@@ -14,3 +14,18 @@
 
 # Изолированный контур слоя identity (#2888, deploy/identity/airflow.compose.yaml).
 ^dag_identity_daily\.py$
+
+# Остальные DAG, живущие только в изолированных контурах (stage1 infra review 30.12.2026).
+^dag_orchestrate_fotmob\.py$
+^dag_collect_fotmob_players\.py$
+^dag_ingest_sofifa_v2\.py$
+
+# Служебные пакеты и подкаталоги под dags/ (не DAG; RE2-совместимо, без negative lookahead).
+# Убирает холостое перечитывание scripts/ (47 файлов), utils/ (89), plugins/ (2) общим scheduler.
+^__init__\.py$
+^__pycache__/
+^configs/
+^plugins/
+^scripts/
+^sql/
+^utils/
