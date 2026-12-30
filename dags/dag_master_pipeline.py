@@ -882,6 +882,7 @@ with DAG(
         execution_date='{{ ds }}',
         conf={
             **fotmob_consumer_trigger_conf('dag_master_pipeline'),
+            'fbref_source_dag_id': 'dag_ingest_fbref',
             'fbref_control_run_id': (
                 "{{ ti.xcom_pull(task_ids="
                 "'resolve_fbref_publication_scope') }}"

@@ -51,6 +51,7 @@ def test_reads_bronze_understat_only():
 
 def test_canonical_id_uses_source_scoped_prefix():
     body = _strip_comments(_read_sql())
+    assert re.search(r"b\.player_id\s+IS\s+NOT\s+NULL", body, re.IGNORECASE)
     assert re.search(
         r"'us_'\s*\|\|\s*CAST\s*\(\s*b\.player_id\s+AS\s+varchar\s*\)\s+AS\s+canonical_id",
         body,

@@ -398,14 +398,12 @@ def test_master_cleanup_releases_unstarted_path_but_preserves_failed_verdict(
     monkeypatch.setattr(
         fbref_pipeline_tasks, "release_fbref_publication_lock", release
     )
-    publication_ids = {
-        "trigger_xref_transforms",
+    publication_ids = (
         "trigger_e3_transforms",
         "trigger_e4_transforms",
         "trigger_silver_transfermarkt",
         "trigger_silver_sofifa",
-        "trigger_fbref_gold",
-    }
+    )
     instances = [
         SimpleNamespace(
             task_id="wait_for_scheduled_fbref", state="success"

@@ -58,6 +58,7 @@ bronze_dedup AS (
           ON m.league = b.league
          AND m.season = CAST(b.season AS varchar)
         WHERE b.player IS NOT NULL
+          AND b.player_id IS NOT NULL
           AND b.league IN (
               'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
               'ITA-Serie A', 'FRA-Ligue 1'

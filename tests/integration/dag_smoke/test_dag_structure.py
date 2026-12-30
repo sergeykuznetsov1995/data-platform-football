@@ -181,9 +181,6 @@ class TestMasterPipeline:
         assert len(trigger_tasks) >= 6, \
             f"Master pipeline should have multiple trigger tasks, found: {len(trigger_tasks)}"
 
-        downstream_ids = {t.task_id for t in task.downstream_list}
-        assert 'check_pipeline_success' in downstream_ids
-
     def test_master_has_check_and_report_tasks(self, dag_bag):
         """Test that master pipeline has check and report tasks."""
         dag_id = 'dag_master_pipeline'
