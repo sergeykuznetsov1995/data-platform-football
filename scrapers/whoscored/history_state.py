@@ -231,6 +231,12 @@ class HistoryState:
                 "user_agent TEXT NOT NULL DEFAULT '', "
                 "updated_at REAL NOT NULL)"
             )
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS runtime_kv ("
+                "key TEXT PRIMARY KEY, "
+                "value_json TEXT NOT NULL, "
+                "expires_at REAL NOT NULL)"
+            )
 
     @contextmanager
     def _connect(self):
@@ -470,10 +476,83 @@ class HistoryState:
     def bad_proxy_members(self, *, now: float) -> set[str]:
         with self._connect() as con:
             rows = con.execute(
-                "SELECT member_hash FROM proxy_health WHERE bad_until > ?",
+                "SELECT member_hash FROM proxy_health "
+                "WHERE bad_until > ? AND last_error != 'direct_http_403'",
                 (float(now),),
             ).fetchall()
         return {str(r[0]) for r in rows}
+
+    def get_coverage_cache(
+        self, snaps_key: str, *, now: float
+    ) -> dict[tuple[str, str], dict[str, Any]] | None:
+        cache_key = f"coverage:{snaps_key}"
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT value_json FROM runtime_kv WHERE key=? AND expires_at>?",
+                (cache_key, float(now)),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            decoded = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(decoded, list):
+            return None
+        restored: dict[tuple[str, str], dict[str, Any]] = {}
+        for item in decoded:
+            if not isinstance(item, list) or len(item) != 3 or not isinstance(item[2], dict):
+                return None
+            entry = dict(item[2])
+            for tuple_key in ("stage_ids", "checked_stage_ids"):
+                if tuple_key in entry and isinstance(entry[tuple_key], list):
+                    entry[tuple_key] = tuple(int(x) for x in entry[tuple_key])
+            restored[(str(item[0]), str(item[1]))] = entry
+        return restored
+
+    def put_coverage_cache(
+        self,
+        snaps_key: str,
+        coverage: dict[tuple[str, str], dict[str, Any]] | Any,
+        *,
+        now: float,
+        ttl_seconds: float = 55.0,
+    ) -> None:
+        cache_key = f"coverage:{snaps_key}"
+        payload = json.dumps(
+            [[str(lg), str(sn), dict(row)] for (lg, sn), row in coverage.items()],
+            separators=(",", ":"),
+        )
+        expires_at = float(now) + float(ttl_seconds)
+        with self._connect() as con:
+            con.execute(
+                "DELETE FROM runtime_kv WHERE key LIKE 'coverage:%' AND key != ? AND expires_at <= ?",
+                (cache_key, float(now)),
+            )
+            con.execute(
+                "INSERT INTO runtime_kv(key, value_json, expires_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
+                "expires_at=excluded.expires_at",
+                (cache_key, payload, expires_at),
+            )
+
+    def schema_ready(self, signature: str, *, now: float) -> bool:
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT 1 FROM runtime_kv WHERE key=? AND expires_at>?",
+                (f"schema:{signature}", float(now)),
+            ).fetchone()
+        return row is not None
+
+    def mark_schema_ready(
+        self, signature: str, *, now: float, ttl_seconds: float = 21600.0
+    ) -> None:
+        with self._connect() as con:
+            con.execute(
+                "INSERT INTO runtime_kv(key, value_json, expires_at) VALUES(?, '1', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json='1', expires_at=excluded.expires_at",
+                (f"schema:{signature}", float(now) + float(ttl_seconds)),
+            )
 
     def get_proxy_cookies(
         self,

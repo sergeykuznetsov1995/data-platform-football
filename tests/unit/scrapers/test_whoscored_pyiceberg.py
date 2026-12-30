@@ -2684,3 +2684,123 @@ def test_whoscored_writer_append_arrow_fast_path_handles_nullable_float_ints(tmp
         {"game_id": 10, "minute": 1, "label": "goal"},
         {"game_id": 11, "minute": None, "label": "card"},
     ]
+
+
+def test_history_coverage_sqlite_cache_round_trip_and_batch_pruning(tmp_path):
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+    from scrapers.whoscored.history_state import HistoryState
+
+    repo = _make_repo(tmp_path)
+    hs = HistoryState(tmp_path / "history.sqlite")
+    now_ts = 1_800_000_000.0
+    sample = {
+        ("ENG-Premier League", "2526"): {
+            "schedule_ready": True,
+            "closeable": 10,
+            "closed": 8,
+            "unknown_stages": 0,
+            "closed_day": 2,
+            "stage_ids": (101, 102),
+            "checked_stage_ids": (101,),
+            "deferred_stages": 1,
+        }
+    }
+    hs.put_coverage_cache("1:2:3:2026-12-30T10:00:00", sample, now=now_ts, ttl_seconds=55.0)
+    got = hs.get_coverage_cache("1:2:3:2026-12-30T10:00:00", now=now_ts + 10.0)
+    assert got == sample
+    assert isinstance(got[("ENG-Premier League", "2526")]["stage_ids"], tuple)
+    assert isinstance(got[("ENG-Premier League", "2526")]["checked_stage_ids"], tuple)
+    assert hs.get_coverage_cache("1:2:3:2026-12-30T10:00:00", now=now_ts + 60.0) is None
+    assert hs.get_coverage_cache("9:2:3:2026-12-30T10:00:00", now=now_ts + 10.0) is None
+
+    # Verify _current_schedule_rows_pyiceberg passes in_filters for _scope_batch_id.
+    repo.writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "league": "ENG-Premier League",
+                    "season": "2526",
+                    "game_id": 1,
+                    "status": 6,
+                    "date": datetime(2026, 1, 1, tzinfo=timezone.utc).replace(tzinfo=None),
+                    "is_lineup_confirmed": True,
+                    "stage_id": 101,
+                    "_scope_batch_id": "wss2-live",
+                    "_ingested_at": datetime(2026, 1, 2, tzinfo=timezone.utc).replace(tzinfo=None),
+                },
+                {
+                    "league": "ENG-Premier League",
+                    "season": "2526",
+                    "game_id": 1,
+                    "status": 6,
+                    "date": datetime(2026, 1, 1, tzinfo=timezone.utc).replace(tzinfo=None),
+                    "is_lineup_confirmed": True,
+                    "stage_id": 101,
+                    "_scope_batch_id": "wss2-dead",
+                    "_ingested_at": datetime(2026, 1, 1, tzinfo=timezone.utc).replace(tzinfo=None),
+                },
+            ]
+        ),
+        database=repo.schema,
+        table="whoscored_schedule",
+        mode="append",
+        partition_spec=[("league", "identity"), ("season", "identity")],
+        source="whoscored",
+    )
+    with patch.object(
+        repo,
+        "_latest_scope_batches_by_group",
+        return_value={"schedule": {"batch_id": "wss2-live"}},
+    ), patch.object(
+        repo, "_scan_projected", wraps=repo._scan_projected
+    ) as scan_spy:
+        rows = repo._current_schedule_rows_pyiceberg(
+            "ENG-Premier League", "2526", ("game_id", "status", "stage_id")
+        )
+    assert len(rows) == 1 and rows[0]["_scope_batch_id"] == "wss2-live"
+    assert scan_spy.call_args.kwargs["in_filters"] == {"_scope_batch_id": ["wss2-live"]}
+
+
+def test_match_manifest_incremental_update_tracks_na_counts_and_concurrent_writes(tmp_path):
+    from datetime import datetime, timezone
+
+    repo = _make_repo(tmp_path)
+    t0 = datetime(2026, 12, 30, 10, 0, 0)
+    t1 = datetime(2026, 12, 30, 10, 5, 0)
+    base_row = {
+        "league": "ENG-Premier League",
+        "season": "2526",
+        "game_id": 77,
+        "batch_id": "wsna2-1",
+        "state": "not_available",
+        "raw_uri": "s3://raw/1",
+        "payload_sha256": "a" * 64,
+        "fetched_at": t0,
+        "completed_at": t0,
+        "_ingested_at": t0,
+    }
+    repo.write_failure_rows([base_row])
+    full = repo._match_manifest_all_scopes()
+    assert full[("ENG-Premier League", "2526")][2][77] == 1
+    assert repo._match_manifest_all_loaded is True
+
+    # Sequential append keeps cache hot and increments na_counts accurately.
+    prev_snap = repo._match_manifest_snap_id
+    second_row = {**base_row, "batch_id": "wsna2-2", "fetched_at": t1, "completed_at": t1, "_ingested_at": t1}
+    repo.write_failure_rows([second_row])
+    assert repo._match_manifest_all_loaded is True
+    assert repo._match_manifest_snap_id != prev_snap
+    assert repo._match_manifest_by_scope[("ENG-Premier League", "2526")][2][77] == 2
+
+    # External/concurrent append changes parent_snapshot_id -> invalidates cleanly.
+    stale_snap = repo._match_manifest_snap_id
+    ext_row = {**base_row, "game_id": 88, "batch_id": "wsna2-ext", "fetched_at": t1, "completed_at": t1, "_ingested_at": t1}
+    repo._write_pyiceberg_table("whoscored_match_ingest_manifest", pd.DataFrame([ext_row]), mode="append")
+    repo._match_manifest_snap_id = stale_snap  # simulate sibling worker winning commit race
+    repo._match_manifest_all_loaded = True
+    third_row = {**base_row, "game_id": 99, "batch_id": "wsna2-3", "fetched_at": t1, "completed_at": t1, "_ingested_at": t1}
+    repo.write_failure_rows([third_row])
+    assert repo._match_manifest_all_loaded is False
+    reloaded = repo._match_manifest_all_scopes()
+    assert set(reloaded[("ENG-Premier League", "2526")][0]) == {77, 88, 99}

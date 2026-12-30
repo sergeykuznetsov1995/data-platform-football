@@ -574,3 +574,74 @@ def test_timed_out_sigkilled_worker_browser_session_is_cleaned_up_by_parent(
     assert len(cleaned_owners) >= 1
     assert len(destroyed_sessions) >= 1
     assert list(tmp_path.glob("*.resources.jsonl")) == []
+
+
+def test_worker_steals_unleased_scope_when_own_shard_is_empty(tmp_path, monkeypatch):
+    kwargs, s, repo, args = _worker_env(tmp_path, monkeypatch, {})
+    owner = state.share(s.scope.spec, 3)
+    other = (owner + 1) % 3
+    report = runner._new_report("history", [])
+    runner._run_history_chunk(
+        args,
+        kwargs["service_cls"],
+        report,
+        repo,
+        kwargs["checkpoint"],
+        (other, 3),
+    )
+    assert report["history"]["scope"] == s.scope.spec
+    assert report["history"]["attempted"] == 25
+
+
+def test_run_chunk_prefers_own_shard_before_stealing(tmp_path):
+    from tests.unit.scrapers.test_whoscored_history import catalog, coverage, season
+
+    s1 = season(league="L-OTHER", label="2526", source=200)
+    s2 = season(league="L-OWNED", label="2526", source=100)
+    kwargs, _, repo, service = setup_chunk(tmp_path)
+    kwargs["catalog"] = catalog(
+        (s1.scope.competition_id, 2, [s1]),
+        (s2.scope.competition_id, 3, [s2]),
+    )
+    repo.history_coverage.return_value = {
+        (s1.scope.competition_id, s1.scope.season_id): coverage(),
+        (s2.scope.competition_id, s2.scope.season_id): coverage(),
+    }
+    report = history.run_chunk(
+        **kwargs,
+        owns=lambda _key: True,
+        prefer=lambda key: key == s2.scope.spec,
+    )
+    assert report["scope"] == s2.scope.spec
+
+
+def test_history_parent_caches_schema_ready_and_prewarms_coverage(tmp_path, monkeypatch):
+    state_db = tmp_path / "history.sqlite"
+    repo = MagicMock(schema="bronze", uses_pyiceberg=True)
+    repo.history_coverage.return_value = {}
+    monkeypatch.setattr(runner, "_new_repository", lambda: repo)
+    monkeypatch.setattr(runner, "HISTORY_STATE_PATH", state_db)
+    monkeypatch.delenv("WHOSCORED_SCHEMA_READY", raising=False)
+    monkeypatch.delenv("WHOSCORED_PROXY_FILE", raising=False)
+    def _spawn(_args, index, _count, output):
+        Path(output).write_text(json.dumps(_child(index)), encoding="utf-8")
+        return SimpleNamespace(wait=lambda: 0)
+
+    monkeypatch.setattr(runner, "_spawn_history_worker", _spawn)
+    args = runner._build_parser().parse_args(
+        ["history", "--split-lanes", "true", "--workers", "2",
+         "--transport-policy", "direct_only", "--output", str(tmp_path / "r1.json")]
+    )
+    assert runner._run_history(args, MagicMock(), runner._new_report("history", [])) == 0
+    assert repo.ensure_schema.call_count == 1
+    assert repo.history_coverage.call_count == 1
+
+    # Second run within TTL skips redundant ensure_schema across 32 tables.
+    monkeypatch.delenv("WHOSCORED_SCHEMA_READY", raising=False)
+    args2 = runner._build_parser().parse_args(
+        ["history", "--split-lanes", "true", "--workers", "2",
+         "--transport-policy", "direct_only", "--output", str(tmp_path / "r2.json")]
+    )
+    assert runner._run_history(args2, MagicMock(), runner._new_report("history", [])) == 0
+    assert repo.ensure_schema.call_count == 1
+    assert repo.history_coverage.call_count == 2

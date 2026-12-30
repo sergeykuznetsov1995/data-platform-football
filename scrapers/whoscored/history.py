@@ -85,13 +85,16 @@ def final_feeds(repository, season, *, moment) -> bool:
 
 
 def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
-              current_running, consume, collect_traffic=None, now=None, owns=None):
+              current_running, consume, collect_traffic=None, now=None, owns=None,
+              prefer=None):
     """Scan deferred/closed scopes without source calls; run one due scope.
 
     Leases remember scheduling only. Neither an empty due query nor a green
     result can mark a scope complete. Every new chunk reselects from Bronze.
     ``owns(key)`` is re-read before every reservation, so a worker leaves at
-    a scope boundary once its share changes (#1481).
+    a scope boundary once its share changes (#1481). ``prefer(key)`` orders
+    eligible scopes so a worker drains its own shard before stealing unleased
+    work from other shards.
     """
     if not enabled():
         return {"reason": "disabled", "attempted": 0}
@@ -122,6 +125,7 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
             moment=moment,
             now_kwargs=now_kwargs,
             owns=owns,
+            prefer=prefer,
         )
     finally:
         if callable(roster_binder):
@@ -157,14 +161,24 @@ def _run_chunk_with_repository(
     moment,
     now_kwargs,
     owns,
+    prefer=None,
 ):
     scopes = inventory(catalog, repository, today=moment.date(), **now_kwargs)
     gate = state.first_wave_ready(scopes)
     eligible = [s for s in scopes if s["wave"] == 1 or (gate and s["wave"] == 2)]
     # Missing schedules and wave-1 gate blockers first: a scope after ever-busy
     # current seasons is never reached, and one keeps the wave gate shut (#2140).
-    eligible.sort(key=lambda s: s["coverage"]["schedule_ready"] and not (
-        s["wave"] == 1 and s["coverage"]["unknown_stages"]))
+    # Within each priority tier, prefer the worker's own shard before stealing
+    # unleased work from idle/busy sibling shards.
+    eligible.sort(
+        key=lambda s: (
+            bool(
+                s["coverage"]["schedule_ready"]
+                and not (s["wave"] == 1 and s["coverage"]["unknown_stages"])
+            ),
+            0 if (prefer is None or prefer(s["key"])) else 1,
+        )
+    )
     while eligible:
         mine = [s for s in eligible if owns is None or owns(s["key"])]
         if not mine:

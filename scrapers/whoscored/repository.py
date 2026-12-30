@@ -2865,10 +2865,18 @@ class WhoScoredRepository:
                 )
             )
         )
+        sched_in_filters = None
+        if visible_batches:
+            sched_target, _ = self._load_table_with_snapshot_id("whoscored_schedule")
+            if sched_target is not None:
+                sched_fields = {f.name for f in sched_target.schema().fields}
+                if "_scope_batch_id" in sched_fields:
+                    sched_in_filters = {"_scope_batch_id": list(visible_batches)}
         raw_rows = self._scan_projected(
             "whoscored_schedule",
             proj_cols,
             scope_filter={"league": league, "season": season},
+            in_filters=sched_in_filters,
         )
         if visible_batches:
             visible = [
@@ -6964,6 +6972,60 @@ class WhoScoredRepository:
             for item in filtered
         ]
 
+    def _refresh_match_manifest_cache_after_append(
+        self,
+        appended_rows: Sequence[Mapping[str, Any]],
+        *,
+        prev_snap: Optional[int],
+        was_all_loaded: bool,
+    ) -> None:
+        if not appended_rows or not was_all_loaded or prev_snap is None:
+            return
+        target, new_snap = self._load_table_with_snapshot_id(MATCH_MANIFEST_TABLE)
+        if target is None or new_snap is None or new_snap == prev_snap:
+            return
+        current_snapshot = target.current_snapshot()
+        parent_snap = (
+            getattr(current_snapshot, "parent_snapshot_id", None)
+            if current_snapshot is not None
+            else None
+        )
+        if parent_snap != prev_snap:
+            self._match_manifest_snap_id = new_snap
+            self._match_manifest_all_loaded = False
+            self._match_manifest_by_scope = {}
+            return
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in appended_rows:
+            lg = row.get("league")
+            sn = row.get("season")
+            if lg is not None and sn is not None:
+                grouped.setdefault((str(lg), str(sn)), []).append(dict(row))
+        for sk, srows in grouped.items():
+            prev_entry = self._match_manifest_by_scope.get(sk)
+            if prev_entry is None:
+                self._match_manifest_by_scope[sk] = self._index_match_manifest_rows(
+                    srows
+                )
+                continue
+            best_all, best_succ, na_counts = prev_entry
+            combined: list[dict[str, Any]] = []
+            seen_obj_ids: set[int] = set()
+            for r in (*best_all.values(), *best_succ.values()):
+                if id(r) not in seen_obj_ids:
+                    seen_obj_ids.add(id(r))
+                    combined.append(r)
+            new_all, new_succ, _ = self._index_match_manifest_rows(
+                [*combined, *srows]
+            )
+            _, _, delta_na = self._index_match_manifest_rows(srows)
+            merged_na = dict(na_counts)
+            for gid, cnt in delta_na.items():
+                merged_na[gid] = merged_na.get(gid, 0) + cnt
+            self._match_manifest_by_scope[sk] = (new_all, new_succ, merged_na)
+        self._match_manifest_snap_id = new_snap
+        self._match_manifest_all_loaded = True
+
     def _history_coverage_pyiceberg(
         self,
         *,
@@ -6972,6 +7034,9 @@ class WhoScoredRepository:
     ) -> dict[tuple[str, str], dict[str, Any]]:
         moment = _naive_utc(now) or _utc_now()
         minute_bucket = moment.replace(second=0, microsecond=0)
+        if refresh:
+            self._match_manifest_all_loaded = False
+            self._schedule_cache_all_visible_loaded = False
         snaps = (
             self._iceberg_snapshot_id(SCOPE_MANIFEST_TABLE),
             self._iceberg_snapshot_id("whoscored_schedule"),
@@ -6985,6 +7050,32 @@ class WhoScoredRepository:
             and cached[1] == minute_bucket
         ):
             return {k: dict(v) for k, v in cached[2].items()}
+
+        roster_cache = self._history_roster_cache
+        roster_clock = self._history_roster_clock
+        get_cov_cache = (
+            getattr(roster_cache, "get_coverage_cache", None)
+            if not refresh and roster_cache is not None
+            else None
+        )
+        put_cov_cache = (
+            getattr(roster_cache, "put_coverage_cache", None)
+            if roster_cache is not None
+            else None
+        )
+        snaps_key = (
+            f"{snaps[0]}:{snaps[1]}:{snaps[2]}:{minute_bucket.isoformat()}"
+        )
+        if callable(get_cov_cache):
+            now_ts = float(roster_clock()) if callable(roster_clock) else time.time()
+            persisted = get_cov_cache(snaps_key, now=now_ts)
+            if isinstance(persisted, dict):
+                self._history_coverage_cache = (
+                    snaps,
+                    minute_bucket,
+                    {k: dict(v) for k, v in persisted.items()},
+                )
+                return {k: dict(v) for k, v in persisted.items()}
 
         pubs_by_scope = self._scope_manifest_all_scopes()
         if not pubs_by_scope:
@@ -7053,9 +7144,17 @@ class WhoScoredRepository:
             )
             visible_sched_rows: list[dict[str, Any]] = []
             if sched_target is not None and all_vis_union:
+                sched_fields = {f.name for f in sched_target.schema().fields}
+                sched_in_filters = (
+                    {"_scope_batch_id": list(all_vis_union)}
+                    if "_scope_batch_id" in sched_fields
+                    else None
+                )
                 arrow_tbl, _req, missing, _num_rows = (
                     self._scan_target_projected_arrow(
-                        sched_target, _VISIBLE_SCHEDULE_CACHE_COLUMNS
+                        sched_target,
+                        _VISIBLE_SCHEDULE_CACHE_COLUMNS,
+                        in_filters=sched_in_filters,
                     )
                 )
                 if (
@@ -7233,6 +7332,12 @@ class WhoScoredRepository:
             minute_bucket,
             {k: dict(v) for k, v in out.items()},
         )
+        if callable(put_cov_cache):
+            now_ts = float(roster_clock()) if callable(roster_clock) else time.time()
+            try:
+                put_cov_cache(snaps_key, out, now=now_ts)
+            except Exception:
+                logger.debug("Could not persist history coverage cache", exc_info=True)
         return out
 
     def history_coverage(
@@ -10911,10 +11016,17 @@ class WhoScoredRepository:
             )
         if new_manifests:
             if self.uses_pyiceberg:
+                prev_snap = self._match_manifest_snap_id
+                was_all_loaded = self._match_manifest_all_loaded
                 self._write_pyiceberg_table(
                     MATCH_MANIFEST_TABLE,
                     pd.DataFrame(new_manifests),
                     mode="append",
+                )
+                self._refresh_match_manifest_cache_after_append(
+                    new_manifests,
+                    prev_snap=prev_snap,
+                    was_all_loaded=was_all_loaded,
                 )
             else:
                 self.writer.write_dataframe(
@@ -11003,7 +11115,14 @@ class WhoScoredRepository:
             return
         df = pd.DataFrame([dict(row) for row in rows])
         if self.uses_pyiceberg:
+            prev_snap = self._match_manifest_snap_id
+            was_all_loaded = self._match_manifest_all_loaded
             self._write_pyiceberg_table(MATCH_MANIFEST_TABLE, df, mode="append")
+            self._refresh_match_manifest_cache_after_append(
+                rows,
+                prev_snap=prev_snap,
+                was_all_loaded=was_all_loaded,
+            )
             return
         self.writer.write_dataframe(
             df,
