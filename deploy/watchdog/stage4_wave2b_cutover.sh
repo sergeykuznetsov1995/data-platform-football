@@ -268,6 +268,20 @@ apply_clubelo_gw_mode() {
     echo "ERROR: refusing ClubElo gateway cutover — active /opt/clubelo-repo mount missing (${old_repo:-empty})" >&2
     exit 1
   fi
+  if [ -z "$old_state" ] || [ ! -d "$old_state" ]; then
+    echo "ERROR: refusing ClubElo gateway cutover — active /var/lib/clubelo-gw mount missing (${old_state:-empty})" >&2
+    exit 1
+  fi
+
+  env_src=""
+  if [ -r "$CLUBELO_GW_ENV" ]; then
+    env_src="$CLUBELO_GW_ENV"
+  elif [ -r "$LEGACY_CLUBELO_RUNTIME/gateway/gateway.env" ]; then
+    env_src="$LEGACY_CLUBELO_RUNTIME/gateway/gateway.env"
+  else
+    echo "ERROR: refusing ClubElo gateway cutover — no readable gateway env file" >&2
+    exit 1
+  fi
 
   sha=$(git -C "$old_repo" --no-optional-locks rev-parse HEAD 2>/dev/null || true)
   if [[ ! "$sha" =~ ^[0-9a-f]{7,40}$ ]]; then
@@ -298,27 +312,19 @@ apply_clubelo_gw_mode() {
   fi
   atomic_symlink "release-$sha" "$NEW_CLUBELO_RELEASES/current"
 
-  if [ -d "$old_state" ] && [ "$old_state" != "$NEW_CLUBELO_GW_STATE" ]; then
+  if [ "$old_state" != "$NEW_CLUBELO_GW_STATE" ]; then
     cp -a --update=none "$old_state"/. "$NEW_CLUBELO_GW_STATE"/
   fi
   chown 50000:0 "$NEW_CLUBELO_GW_STATE" 2>/dev/null || true
   chmod 0750 "$NEW_CLUBELO_GW_STATE"
 
-  env_src=""
-  if [ -r "$CLUBELO_GW_ENV" ]; then
-    env_src="$CLUBELO_GW_ENV"
-  elif [ -r "$LEGACY_CLUBELO_RUNTIME/gateway/gateway.env" ]; then
-    env_src="$LEGACY_CLUBELO_RUNTIME/gateway/gateway.env"
-  else
-    echo "ERROR: refusing ClubElo gateway cutover — no readable gateway env file" >&2
-    exit 1
-  fi
   env_bak="${CLUBELO_GW_ENV}.prev-stage4-wave2b-$ts"
   cp -p "$env_src" "$env_bak"
   chmod 0600 "$env_bak"
   printf '%s\n' "$env_bak" | atomic_write "$bk/clubelo_env_backup_path.txt" 0600
 
   old_compose=$(docker inspect "$CLUBELO_GW_CONTAINER" --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' 2>/dev/null || true)
+  old_workdir=$(docker inspect "$CLUBELO_GW_CONTAINER" --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null || true)
   [ -n "$old_compose" ] && printf '%s\n' "$old_compose" | atomic_write "$bk/clubelo_old_compose.txt" 0644
 
   CLUBELO_ROLLBACK_ARMED=1
@@ -330,10 +336,14 @@ apply_clubelo_gw_mode() {
       cp -p "$env_bak" "$CLUBELO_GW_ENV"
       chmod 0600 "$CLUBELO_GW_ENV"
       local rb_compose="$REPO/deploy/clubelo/gateway.compose.yaml"
+      local rb_workdir="$REPO"
       if [ -n "$old_compose" ] && [ -f "$old_compose" ]; then
         rb_compose="$old_compose"
+        if [ -n "$old_workdir" ] && [ -d "$old_workdir" ]; then
+          rb_workdir="$old_workdir"
+        fi
       fi
-      docker compose -p clubelo-gw --project-directory "$REPO" \
+      docker compose -p clubelo-gw --project-directory "$rb_workdir" \
         -f "$rb_compose" --env-file "$CLUBELO_GW_ENV" \
         up -d --no-deps --force-recreate clubelo_proxy_filter >&2
     fi
@@ -349,7 +359,7 @@ apply_clubelo_gw_mode() {
   set_env_key "$CLUBELO_GW_ENV" CLUBELO_GATEWAY_STATE_HOST_DIR "$NEW_CLUBELO_GW_STATE"
 
   docker stop "$CLUBELO_GW_CONTAINER" >/dev/null
-  if [ -d "$old_state" ] && [ "$old_state" != "$NEW_CLUBELO_GW_STATE" ]; then
+  if [ "$old_state" != "$NEW_CLUBELO_GW_STATE" ]; then
     cp -af "$old_state"/. "$NEW_CLUBELO_GW_STATE"/
   fi
   chown 50000:0 "$NEW_CLUBELO_GW_STATE" 2>/dev/null || true
@@ -547,12 +557,13 @@ apply_transfermarkt_mode() {
     fi
     [ -f "$LEGACY_TM_RUNTIME/deploy.log" ] && cp -af "$LEGACY_TM_RUNTIME/deploy.log" "$NEW_TM_RUNTIME/deploy.log"
     if [ -d "$LEGACY_TM_RUNTIME/logs" ]; then
-      if [ -n "$(find "$LEGACY_TM_RUNTIME/logs" -newer "$bk/precopy.stamp" \( -type f -o -type l \) -print -quit 2>/dev/null)" ]; then
+      if [ -n "$(find "$LEGACY_TM_RUNTIME/logs" -newer "$bk/precopy.stamp" \( -type d -o -type f -o -type l \) -print -quit 2>/dev/null)" ]; then
         (
           cd "$LEGACY_TM_RUNTIME/logs"
-          find . -newer "$bk/precopy.stamp" \( -type f -o -type l \) -print0 \
-            | tar --null --files-from=- -cf -
+          find . -newer "$bk/precopy.stamp" \( -type d -o -type f -o -type l \) -print0 \
+            | tar --null --no-recursion --files-from=- -cf -
         ) | tar -xf - -C "$NEW_TM_RUNTIME/logs"
+        find "$NEW_TM_RUNTIME/logs" -newer "$bk/precopy.stamp" -type d -exec chown 50000:0 {} + 2>/dev/null || true
       fi
     fi
   fi
@@ -654,11 +665,19 @@ cleanup_legacy_mode() {
     exit 1
   fi
 
-  if [ -r "$TM_ENV_FILE" ] && grep -qF "$LEGACY_TM_RUNTIME" "$TM_ENV_FILE"; then
+  if [ ! -r "$TM_ENV_FILE" ]; then
+    echo "ERROR: refusing cleanup — unreadable $TM_ENV_FILE" >&2
+    exit 1
+  fi
+  if grep -qF "$LEGACY_TM_RUNTIME" "$TM_ENV_FILE"; then
     echo "ERROR: refusing cleanup — $TM_ENV_FILE still references $LEGACY_TM_RUNTIME" >&2
     exit 1
   fi
-  if [ -r "$CLUBELO_GW_ENV" ] && grep -qF "$LEGACY_CLUBELO_RUNTIME" "$CLUBELO_GW_ENV"; then
+  if [ ! -r "$CLUBELO_GW_ENV" ]; then
+    echo "ERROR: refusing cleanup — unreadable $CLUBELO_GW_ENV" >&2
+    exit 1
+  fi
+  if grep -qF "$LEGACY_CLUBELO_RUNTIME" "$CLUBELO_GW_ENV"; then
     echo "ERROR: refusing cleanup — $CLUBELO_GW_ENV still references $LEGACY_CLUBELO_RUNTIME" >&2
     exit 1
   fi
@@ -681,9 +700,15 @@ cleanup_legacy_mode() {
       echo "ERROR: refusing cleanup — docker inspect failed (rc=$rc)" >&2
       exit 1
     fi
-    bad_mounts=$(printf '%s\n' "$inspect_out" | grep -E -F -e "$LEGACY_TM_RUNTIME" -e "$LEGACY_CLUBELO_RUNTIME" || true)
-    if [ -n "$bad_mounts" ]; then
+    set +e
+    bad_mounts=$(printf '%s\n' "$inspect_out" | grep -F -e "$LEGACY_TM_RUNTIME" -e "$LEGACY_CLUBELO_RUNTIME")
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] && [ -n "$bad_mounts" ]; then
       echo "ERROR: refusing cleanup — container(s) still mount legacy paths: $bad_mounts" >&2
+      exit 1
+    elif [ "$rc" -ne 1 ]; then
+      echo "ERROR: refusing cleanup — grep failed while checking legacy mounts (rc=$rc)" >&2
       exit 1
     fi
   fi
@@ -693,7 +718,13 @@ cleanup_legacy_mode() {
   mkdir -p "$bk"
   # Archive non-secret files only (never copy env or proxy-pool JSON files into /var/lib/dpf).
   for d in "$LEGACY_CLUBELO_RUNTIME"/backup-*; do
-    [ -d "$d" ] && cp -a "$d" "$bk/"
+    if [ -d "$d" ]; then
+      (
+        cd "$LEGACY_CLUBELO_RUNTIME"
+        tar --exclude='*.env*' --exclude='*proxy-pool*' --exclude='*.key' --exclude='*.pem' --exclude='*.token' \
+          -cf - "$(basename "$d")"
+      ) | tar -xf - -C "$bk"
+    fi
   done
   [ -d "$LEGACY_TM_RUNTIME/auto-deliver" ] && cp -a "$LEGACY_TM_RUNTIME/auto-deliver" "$bk/tm-auto-deliver"
   [ -f "$LEGACY_TM_RUNTIME/deploy.log" ] && cp -a "$LEGACY_TM_RUNTIME/deploy.log" "$bk/tm-deploy.log"
@@ -722,6 +753,9 @@ rollback_mode() {
       cp -p "$env_bak" "$CLUBELO_GW_ENV"
       chmod 0600 "$CLUBELO_GW_ENV"
       echo "RESTORED_CLUBELO_ENV=OK"
+    else
+      echo "ERROR: missing recorded ClubElo env backup: $env_bak" >&2
+      exit 1
     fi
   fi
   if [ -f "$bk/tm_env_backup_path.txt" ]; then
@@ -730,6 +764,9 @@ rollback_mode() {
       cp -p "$env_bak" "$TM_ENV_FILE"
       chmod 0600 "$TM_ENV_FILE"
       echo "RESTORED_TM_ENV=OK"
+    else
+      echo "ERROR: missing recorded Transfermarkt env backup: $env_bak" >&2
+      exit 1
     fi
   fi
   echo "NOTE: if containers still mount new paths, recreate clubelo-gw via docker compose -p clubelo-gw and/or run old release deploy.sh for Transfermarkt"

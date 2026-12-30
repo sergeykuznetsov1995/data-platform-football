@@ -216,6 +216,9 @@ echo "$sha" > "$dst/.sha"
     (legacy_ce / "gateway/state").mkdir(parents=True)
     (legacy_ce / "gateway/state/bytes.json").write_text("{}\n", encoding="utf-8")
     (legacy_ce / "backup-old").mkdir(parents=True)
+    (legacy_ce / "backup-old/notes.txt").write_text("keep\n", encoding="utf-8")
+    (legacy_ce / "backup-old/leak.env").write_text("SECRET=1\n", encoding="utf-8")
+    (legacy_ce / "backup-old/proxy-pool.json").write_text("{}\n", encoding="utf-8")
     (legacy_ce / "gateway/gateway.cfg").write_text("PROXY_POOL_JSON={}\n", encoding="utf-8")
     (legacy_ce / "gateway/gateway.cfg").chmod(0o600)
     ce_env_file = etc_dpf / "clubelo-gateway.cfg"
@@ -270,6 +273,17 @@ echo "$sha" > "$dst/.sha"
     )
     r = subprocess.run(["bash", str(WAVE2B_SH), "--apply-clubelo-gw"], env=env, capture_output=True, text=True)
     assert r.returncode == 1 and "next scheduled run" in r.stderr
+
+    # Fail-closed when /var/lib/clubelo-gw mount is missing.
+    _make_stub(
+        stubs / "docker",
+        f'if [ "$1" = exec ] && [[ "$*" == *"count(*)"* ]]; then echo 0; exit 0; fi\n'
+        f'if [ "$1" = exec ] && [[ "$*" == *"next_dagrun"* ]]; then echo {now_s + 3600}; exit 0; fi\n'
+        f'if [ "$1" = inspect ] && [[ "$*" == *"/opt/clubelo-repo"* ]]; then echo "{ce_rel}"; exit 0; fi\n'
+        f'if [ "$1" = inspect ] && [[ "$*" == *"/var/lib/clubelo-gw"* ]]; then echo ""; exit 0; fi\nexit 0\n',
+    )
+    r = subprocess.run(["bash", str(WAVE2B_SH), "--apply-clubelo-gw"], env=env, capture_output=True, text=True)
+    assert r.returncode == 1 and "/var/lib/clubelo-gw mount missing" in r.stderr
 
     # --- Happy-path ClubElo cutover ---
     ce_dest = new_ce_releases / ("release-" + "a" * 40)
@@ -369,6 +383,34 @@ exit 0
     r = subprocess.run(["bash", str(WAVE2B_SH), "--cleanup-legacy"], env=env, capture_output=True, text=True)
     assert r.returncode == 1 and "docker inspect failed" in r.stderr
 
+    # Fail-closed when any container still mounts a legacy path (catches grep -E -F regression).
+    _make_stub(
+        stubs / "docker",
+        f'''if [ "$1" = inspect ] && [[ "$*" == *"/opt/airflow/logs/proxy_filter"* ]]; then echo "{new_tm}/gateway-state"; exit 0; fi
+if [ "$1" = inspect ] && [[ "$*" == *"/opt/airflow/logs"* ]]; then echo "{new_tm}/logs"; exit 0; fi
+if [ "$1" = inspect ] && [[ "$*" == *"/opt/airflow/gateway-state"* ]]; then echo "{new_tm}/gateway-state"; exit 0; fi
+if [ "$1" = inspect ] && [[ "$*" == *"/opt/clubelo-repo"* ]]; then echo "{ce_dest}"; exit 0; fi
+if [ "$1" = inspect ] && [[ "$*" == *"/var/lib/clubelo-gw"* ]]; then echo "{new_ce_state}"; exit 0; fi
+if [ "$1" = ps ]; then echo c1; exit 0; fi
+if [ "$1" = inspect ]; then echo "/other-ctr {legacy_tm}/logs"; exit 0; fi
+exit 0
+''',
+    )
+    r = subprocess.run(["bash", str(WAVE2B_SH), "--cleanup-legacy"], env=env, capture_output=True, text=True)
+    assert r.returncode == 1 and "still mount legacy paths" in r.stderr
+
+    # Fail-closed when env file is missing/unreadable.
+    bad_env = {**env, "TM_ENV_FILE": str(tmp_path / "missing.cfg")}
+    r = subprocess.run(["bash", str(WAVE2B_SH), "--cleanup-legacy"], env=bad_env, capture_output=True, text=True)
+    assert r.returncode == 1 and "unreadable" in r.stderr
+
+    # Fail-closed --rollback when recorded env backup file is missing.
+    fake_bk = tmp_path / "fake-bk"
+    fake_bk.mkdir()
+    (fake_bk / "tm_env_backup_path.txt").write_text(str(tmp_path / "gone.prev") + "\n", encoding="utf-8")
+    r = subprocess.run(["bash", str(WAVE2B_SH), "--rollback", str(fake_bk)], env=env, capture_output=True, text=True)
+    assert r.returncode == 1 and "missing recorded Transfermarkt env backup" in r.stderr
+
     # Happy-path cleanup.
     _make_stub(
         stubs / "docker",
@@ -389,5 +431,7 @@ exit 0
     # Secrets must NOT be copied into legacy backup dir under /var/lib/dpf.
     legacy_bks = list((tmp_path / "varlib/watchdog/backups").glob("stage4-wave2b-legacy-*"))
     assert len(legacy_bks) == 1
+    assert (legacy_bks[0] / "backup-old/notes.txt").read_text(encoding="utf-8") == "keep\n"
     assert not list(legacy_bks[0].rglob("*proxy-pool*"))
     assert not list(legacy_bks[0].rglob("*.cfg"))
+    assert not list(legacy_bks[0].rglob("*.env*"))
