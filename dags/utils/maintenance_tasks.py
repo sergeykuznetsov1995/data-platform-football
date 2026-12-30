@@ -91,6 +91,7 @@ COMPACTION_SMALL_FILE_MAX_BYTES = 64 * 1024 * 1024
 COMPACTION_DISCOVERY_MAX_FILES = 256
 COMPACTION_MAX_FILES_PER_TABLE = 64
 COMPACTION_MAX_FILES_PER_PORTION = 1024
+COMPACTION_MAX_PARTITIONS_PER_PORTION = 32
 COMPACTION_MAX_INPUT_BYTES_PER_TABLE = 512 * 1024 * 1024
 COMPACTION_MAX_TABLES_PER_RUN = 4
 COMPACTION_MAX_INPUT_BYTES_PER_RUN = 2 * 1024 * 1024 * 1024
@@ -1562,7 +1563,8 @@ def _run_compaction_probe_query(
 
 
 def _run_multi_partition_probe(conn, *, schema_sql, files_sql, budget, max_files,
-                               partition_cursor, partitioned=True):
+                               partition_cursor, partitioned=True,
+                               max_partitions=COMPACTION_MAX_PARTITIONS_PER_PORTION):
     # JSON gives the complete Iceberg partition tuple a stable, serializable key.
     key = "json_format(CAST(partition AS JSON))" if partitioned else "'[]'"
     cursor_sql = _path_sql_literal(partition_cursor) if partition_cursor is not None else "''"
@@ -1581,15 +1583,24 @@ def _run_multi_partition_probe(conn, *, schema_sql, files_sql, budget, max_files
                        count_if(content IS DISTINCT FROM 0) AS delete_count
                 FROM inventory GROUP BY partition_key
             ),
+            eligible_partitions AS (
+                SELECT partition_key,
+                       CASE WHEN partition_key > {cursor_sql} THEN 0 ELSE 1 END AS turn,
+                       row_number() OVER (
+                           ORDER BY CASE WHEN partition_key > {cursor_sql} THEN 0 ELSE 1 END,
+                                    partition_key
+                       ) AS partition_rank
+                FROM partition_inventory
+                WHERE small_count >= 2 AND delete_count = 0
+            ),
             candidate_files AS (
-                SELECT f.file_path, f.file_size_in_bytes, f.partition_key,
-                       CASE WHEN f.partition_key > {cursor_sql} THEN 0 ELSE 1 END AS turn
-                FROM inventory f JOIN partition_inventory p
+                SELECT f.file_path, f.file_size_in_bytes, f.partition_key, p.turn
+                FROM inventory f JOIN eligible_partitions p
                     ON f.partition_key = p.partition_key
-                WHERE p.small_count >= 2 AND p.delete_count = 0
+                WHERE p.partition_rank <= {max_partitions}
                   AND f.content = 0 AND f.file_size_in_bytes > 0
                   AND f.file_size_in_bytes < {COMPACTION_SMALL_FILE_MAX_BYTES}
-                ORDER BY turn, f.partition_key, f.file_path
+                ORDER BY p.turn, f.partition_key, f.file_path
                 LIMIT {max(COMPACTION_DISCOVERY_MAX_FILES, max_files)}
             ),
             bounded_files AS (
@@ -1639,6 +1650,7 @@ def _compaction_candidates(
     max_files: int = COMPACTION_MAX_FILES_PER_TABLE,
     multi_partition: bool = False,
     partition_cursor: Optional[str] = None,
+    max_partitions: int = COMPACTION_MAX_PARTITIONS_PER_PORTION,
 ) -> _CompactionProbeResult:
     """Return a bounded exact-path set from clean small-file partitions.
 
@@ -1660,6 +1672,8 @@ def _compaction_candidates(
 
     if type(max_files) is not int or not 2 <= max_files <= COMPACTION_MAX_FILES_PER_PORTION:
         raise ValueError("max_files exceeds the portion bound")
+    if type(max_partitions) is not int or not 1 <= max_partitions <= COMPACTION_MAX_PARTITIONS_PER_PORTION:
+        raise ValueError("max_partitions exceeds the portion bound")
     if type(partition_offset) is not int or partition_offset < 0:
         raise ValueError("partition_offset must be a non-negative integer")
     if type(max_input_bytes) is not int or max_input_bytes <= 0:
@@ -1675,7 +1689,8 @@ def _compaction_candidates(
         _run_multi_partition_probe if multi_partition else _run_compaction_probe_query
     )
     position = (
-        {"partition_cursor": partition_cursor} if multi_partition
+        {"partition_cursor": partition_cursor, "max_partitions": max_partitions}
+        if multi_partition
         else {"partition_offset": partition_offset}
     )
     try:
@@ -1700,7 +1715,11 @@ def _compaction_candidates(
             files_sql=files_sql,
             budget=budget,
             partitioned=False,
-            **({"partition_cursor": partition_cursor} if multi_partition else {}),
+            **(
+                {"partition_cursor": partition_cursor, "max_partitions": max_partitions}
+                if multi_partition
+                else {}
+            ),
             max_files=max_files,
         )
 
@@ -1753,6 +1772,9 @@ def _compaction_candidates(
         raise RuntimeError("Iceberg compaction metadata exceeded its SQL bounds")
     if skipped_delete_partitions is None:
         raise RuntimeError("Iceberg compaction delete-file summary is missing")
+
+    if multi_partition and len(partition_counts) > max_partitions:
+        raise RuntimeError("Iceberg compaction metadata exceeded its SQL bounds")
 
     if multi_partition and (
         any(n < 2 for n in partition_counts.values())
