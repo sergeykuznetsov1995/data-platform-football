@@ -1023,6 +1023,10 @@ def migrate_daily_state_json_to_sqlite(
                 raise RuntimeError("Players canonical digest mismatch after migration")
             if _digest_records(actual_queue) != expected_queue_digest:
                 raise RuntimeError("Changed queue canonical digest mismatch after migration")
+            if exported.get("last_scan_at") != raw.get("last_scan_at"):
+                raise RuntimeError("last_scan_at mismatch after migration")
+            if exported.get("last_refresh_at") != raw.get("last_refresh_at"):
+                raise RuntimeError("last_refresh_at mismatch after migration")
 
             store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         for suffix in ("-wal", "-shm"):
@@ -1851,9 +1855,8 @@ def _refresh_changed_players_sqlite(
                     break
             if pending_chunk:
                 _flush_pending()
-        finally:
-            if pending_chunk and stopped_reason is not None:
-                _flush_pending()
+        except BaseException:
+            raise
 
     snap = _traffic_snapshot(client)
     return RefreshSummary(

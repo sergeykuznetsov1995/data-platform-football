@@ -7077,7 +7077,9 @@ async def main() -> None:
     ap.add_argument('--transfermarkt-requests-per-minute', type=int,
                     default=int(os.environ.get('TM_REQUESTS_PER_MINUTE', '12')))
     ap.add_argument('--transfermarkt-tmapi-requests-per-minute', type=int,
-                    default=int(os.environ.get('TM_TMAPI_REQUESTS_PER_MINUTE', '0')))
+                    default=(int(os.environ['TM_TMAPI_REQUESTS_PER_MINUTE'])
+                             if os.environ.get('TM_TMAPI_REQUESTS_PER_MINUTE', '').strip()
+                             else None))
     ap.add_argument(
         "--sofascore-max-active-leases",
         type=int,
@@ -7410,7 +7412,9 @@ async def main() -> None:
                 state_path=TRANSFERMARKT_PERMIT_STATE_PATH)
             # The API origin paces and stops on its own: a WAF pause of the
             # site never slows or holds it.
-            tmapi_rpm = getattr(args, 'transfermarkt_tmapi_requests_per_minute', 0) or TRANSFERMARKT_STREAMS.requests_per_minute
+            tmapi_rpm = getattr(args, 'transfermarkt_tmapi_requests_per_minute', None)
+            if tmapi_rpm is None:
+                tmapi_rpm = TRANSFERMARKT_STREAMS.requests_per_minute
             TRANSFERMARKT_TMAPI_REQUEST_PERMITS = TransfermarktStreamPermitController(
                 streams=TRANSFERMARKT_STREAMS,
                 requests_per_minute=tmapi_rpm,
@@ -7420,7 +7424,8 @@ async def main() -> None:
             TRANSFERMARKT_STREAMS = None
             TRANSFERMARKT_TMAPI_REQUEST_PERMITS = None
             if (getattr(args, 'transfermarkt_history_streams', 0) != 0
-                    or getattr(args, 'transfermarkt_requests_per_minute', 12) != 12):
+                    or getattr(args, 'transfermarkt_requests_per_minute', 12) != 12
+                    or getattr(args, 'transfermarkt_tmapi_requests_per_minute', None) is not None):
                 raise ValueError('TM parallel streams require the dedicated Transfermarkt gateway')
             TRANSFERMARKT_REQUEST_PERMITS = TransfermarktRequestPermitController(
                 requests_per_minute=TRANSFERMARKT_REQUESTS_PER_MINUTE,

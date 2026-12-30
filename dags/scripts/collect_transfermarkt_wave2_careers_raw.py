@@ -407,8 +407,14 @@ def _collect_careers_raw_dual_lane(
 
                 if client is None or monotonic() - client_started > lease_refresh_seconds:
                     if client is not None:
-                        close_client(client)
-                    client = factory()
+                        old_client = client
+                        client = None
+                        close_client(old_client)
+                    try:
+                        client = factory()
+                    except Exception as exc:
+                        lane_stop = f"stop_signal: {type(exc).__name__}: {exc}"
+                        break
                     client_started = monotonic()
 
                 with lock:

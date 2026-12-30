@@ -1243,23 +1243,6 @@ def test_sqlite_wal_concurrent_scan_and_refresh_preserves_overlapping_reason(tmp
             scan_updated.set()
             mark_scan_finished(sqlite_path, run_id)
 
-    # Refresh pops signal-only attributes_changed item after scan adds market_value_changed!
-    def _run_refresh():
-        # Wait right inside fetch-phase simulation by using a 2nd queued item or monkeypatch?
-        # Here we call complete_queue_items directly via monkeypatch? No — exercise full refresh_changed_players
-        # with real SQLite WAL concurrency by running refresh right as scan executes.
-        client = _StubClient(raw_store, lambda _u, _l: {"success": True, "data": []})
-        return refresh_changed_players(
-            state_path=sqlite_path,
-            client=client,
-            raw_store=raw_store,
-            writer=writer,
-            cycle_id=run_id,
-            players_per_commit=1,
-            await_scan_run_id=run_id,
-            poll_interval_seconds=0.05,
-        )
-
     # Test deterministic overlapping revision bump directly on the WAL store first
     with DailyRefreshSqliteStore(sqlite_path) as store:
         claimed = store.fetch_due_queue()[0]

@@ -50,10 +50,6 @@ def run_scan_task(**context: Any) -> dict[str, Any]:
     require_scheduled_writes()
     run_id = str(context.get("run_id") or context["dag_run"].run_id)
     state_path = STATE_DIR / DEFAULT_STATE_FILE
-    writer = PyIcebergBronzeWriter()
-    universe = load_player_universe(writer)
-    raw_store = RawResponseStore.from_env()
-
     min_rescan_hours = _float_env("TM_DAILY_REFRESH_MIN_RESCAN_HOURS", 20.0)
     max_packets = _int_env("TM_DAILY_REFRESH_MAX_PACKETS", 2500)
     packets_per_lease = max(1, _int_env("TM_DAILY_REFRESH_PACKETS_PER_LEASE", 500))
@@ -62,7 +58,7 @@ def run_scan_task(**context: Any) -> dict[str, Any]:
     started = time.monotonic()
 
     totals: dict[str, Any] = {
-        "universe_total": len(universe),
+        "universe_total": 0,
         "due_players": 0,
         "packets_planned": 0,
         "packets_fetched": 0,
@@ -81,6 +77,10 @@ def run_scan_task(**context: Any) -> dict[str, Any]:
     chunk_idx = 0
     mark_scan_started(state_path, run_id)
     try:
+        writer = PyIcebergBronzeWriter()
+        universe = load_player_universe(writer)
+        totals["universe_total"] = len(universe)
+        raw_store = RawResponseStore.from_env()
         while totals["packets_fetched"] < max_packets:
             remaining_packets = max_packets - totals["packets_fetched"]
             remaining_seconds = max_duration_seconds - (time.monotonic() - started)
@@ -185,6 +185,7 @@ def run_refresh_task(**context: Any) -> dict[str, Any]:
             players_per_commit=_int_env("TM_DAILY_REFRESH_PLAYERS_PER_COMMIT", 100),
             max_duration_seconds=_float_env("TM_DAILY_REFRESH_MAX_REFRESH_MINUTES", 120.0) * 60.0,
             await_scan_run_id=run_id,
+            scan_startup_grace_seconds=_float_env("TM_DAILY_REFRESH_SCAN_STARTUP_GRACE_SECONDS", 120.0),
         )
     finally:
         client.close()

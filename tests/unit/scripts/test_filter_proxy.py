@@ -10156,10 +10156,14 @@ def test_transfermarkt_tmapi_lane_coexists_with_web_and_enforces_origin_and_rpm(
     assert tmapi_lease.stream_id == "current-0" and tmapi_lease.lane == "tmapi"
     assert web_lease.upstream != tmapi_lease.upstream
 
-    # Second web lease on default lane is still refused.
+    # Second web lease on default lane AND second tmapi lease on tmapi lane are both refused.
     with pytest.raises(RuntimeError, match="reserved stream concurrency limit"):
         shared_mod._create_lease(
             mgr, max_bytes=1024, ttl_seconds=60, metadata=web_meta, require_context=True
+        )
+    with pytest.raises(RuntimeError, match="reserved stream concurrency limit"):
+        shared_mod._create_lease(
+            mgr, max_bytes=1024, ttl_seconds=60, metadata=tmapi_meta, require_context=True
         )
 
     # tmapi lane cannot request web host tunnels or use a web canonical_url.
