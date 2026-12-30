@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly SoFIFA v2 Bronze collection (Sun 05:20 UTC / 08:20 MSK; disabled by default)
+
+[Timer]
+OnCalendar=Sun *-*-* 05:20:00 UTC
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

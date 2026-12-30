@@ -1,0 +1,123 @@
+# One-shot runner for the isolated identity layer (Stage 3, zero 24/7 metadb/scheduler).
+# Runs the exact 3 steps of dag_identity_daily.py (preflight -> run -> sync-views)
+# via systemd timer dpf-identity-daily.timer and exits immediately, freeing RAM & CPU.
+name: identity-oneshot
+
+x-id-logging: &id-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+services:
+  identity-runner:
+    image: ${IDENTITY_AIRFLOW_IMAGE:?set the pinned identity Airflow image}
+    entrypoint: ["/usr/bin/dumb-init", "--"]
+    shm_size: '512m'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID, SYS_PTRACE]
+    logging: *id-logging
+    restart: "no"
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits:
+          memory: 6G
+        reservations:
+          memory: 1G
+    memswap_limit: 6656M
+    environment:
+      PYTHONPATH: /opt/airflow:/opt/airflow/dags
+      IDENTITY_RUNNER_PYTHON: /opt/identity-runner-venv/bin/python
+      # Iceberg REST + SeaweedFS S3 (via dp-storage)
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3 access key}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3 secret key}
+      S3_ENDPOINT: ${IDENTITY_S3_ENDPOINT:-seaweedfs:8333}
+      S3_SCHEME: ${IDENTITY_S3_SCHEME:-http}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE:?set warehouse bucket}
+      ICEBERG_REST_WAREHOUSE: ${ICEBERG_REST_WAREHOUSE:-football}
+      ICEBERG_REST_URI: ${ICEBERG_REST_URI:-http://lakekeeper:8181/catalog}
+      # Trino HTTPS 8443 (Silver slice extraction & identity.current_* view sync)
+      TRINO_HOST: ${IDENTITY_TRINO_HOST:-trino}
+      TRINO_PORT: ${IDENTITY_TRINO_PORT:-8443}
+      TRINO_USER: ${IDENTITY_TRINO_USER:-airflow}
+      TRINO_PASSWORD: ${IDENTITY_TRINO_PASSWORD:?set the Trino password for HTTPS 8443}
+      TRINO_HTTP_SCHEME: ${IDENTITY_TRINO_HTTP_SCHEME:-https}
+      TRINO_CATALOG: ${IDENTITY_TRINO_CATALOG:-iceberg}
+      # Durable runtime directories & DuckDB resource budget
+      IDENTITY_DATABASE: ${IDENTITY_DATABASE:-identity}
+      IDENTITY_STATE_DB: /opt/airflow/state/identity.duckdb
+      IDENTITY_SPILL_DIR: /opt/airflow/spill
+      IDENTITY_HUMAN_BACKUP_DIR: /opt/airflow/human_backup
+      IDENTITY_MONITORING_PATH: /opt/airflow/monitoring/latest.json
+      IDENTITY_SLICES_DIR: /opt/airflow/slices
+      IDENTITY_DUCKDB_MEMORY_LIMIT: ${IDENTITY_DUCKDB_MEMORY_LIMIT:-4GB}
+      IDENTITY_DUCKDB_THREADS: ${IDENTITY_DUCKDB_THREADS:-4}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      ALERT_ENV: identity-oneshot
+    volumes:
+      - type: bind
+        source: ${IDENTITY_RELEASE_ROOT:?set the absolute frozen identity release root}/dags
+        target: /opt/airflow/dags
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${IDENTITY_RELEASE_ROOT:?set the absolute frozen identity release root}/identity
+        target: /opt/airflow/identity
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${IDENTITY_RELEASE_ROOT:?set the absolute frozen identity release root}/scrapers
+        target: /opt/airflow/scrapers
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${IDENTITY_RELEASE_ROOT:?set the absolute frozen identity release root}/configs
+        target: /opt/airflow/configs
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/logs
+        target: /opt/airflow/logs
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/state
+        target: /opt/airflow/state
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/spill
+        target: /opt/airflow/spill
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/human_backup
+        target: /opt/airflow/human_backup
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/monitoring
+        target: /opt/airflow/monitoring
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/slices
+        target: /opt/airflow/slices
+        bind:
+          create_host_path: false
+    networks:
+      - dp-storage
+
+networks:
+  dp-storage:
+    external: true
+    name: dp-storage

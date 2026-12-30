@@ -51,7 +51,12 @@ ACTIVE_FILES: dict[str, tuple[str, ...]] = {
     "deploy/clubelo/gateway.compose.yaml": ("clubelo_proxy_filter",),
 }
 
-ALL_CHECKED_FILES = (*ACTIVE_FILES, "compose.seaweedfs-supervised.yaml")
+ALL_CHECKED_FILES = (
+    *ACTIVE_FILES,
+    "compose.seaweedfs-supervised.yaml",
+    "deploy/identity/oneshot.compose.yaml",
+    "deploy/sofifa/oneshot.compose.yaml",
+)
 
 
 def _parse_bytes(raw: object) -> int:

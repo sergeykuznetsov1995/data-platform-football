@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily one-shot identity layer pipeline (preflight, run, sync-views)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/dpf/identity-releases/current/deploy/identity/run_oneshot.sh
+TimeoutStartSec=4h
+NoNewPrivileges=yes

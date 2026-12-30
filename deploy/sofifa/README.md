@@ -33,3 +33,6 @@
 | `deploy.sh` | Безопасный выкат/откат с паузой, проверкой простоя, `--no-deps` и приёмкой |
 | `postdeploy_checks.sh` | Read-only проверка маунтов, сетей, `import_error=0`, пула и прав `uid 50000` |
 | `safe_auto_deliver_guard.py` | Классификатор `AUTO_SAFE` / `NEEDS_OWNER` по [контракту автодоставки](../shared/auto_deliver_contract.md) |
+| `oneshot.compose.yaml` | Одиночный сервис `sofifa-runner` (4 ГБ RAM, Zero-Trino, Zero-Proxy, без `metadb`/`scheduler`) |
+| `run_oneshot.sh` | Разовый запуск `run_sofifa_v2_scraper.py` с fail-closed проверкой квитанции и `timer_last.json` |
+| `dpf-sofifa-collect.service` / `.timer` | Воскресенье `05:20 UTC` (`08:20 МСК`), `Persistent=false`, **выключен по умолчанию** |

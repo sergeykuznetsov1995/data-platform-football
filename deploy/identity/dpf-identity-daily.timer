@@ -1,0 +1,10 @@
+[Unit]
+Description=Run daily identity layer pipeline at 07:30 UTC (10:30 MSK)
+
+[Timer]
+OnCalendar=*-*-* 07:30:00 UTC
+Persistent=false
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

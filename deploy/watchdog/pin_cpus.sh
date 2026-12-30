@@ -27,7 +27,7 @@ esac
 desired_shares() {
   local name="$1"
   case "$name" in
-    identity-airflow-*|sofifa-airflow-*|openmetadata-*|opensearch|superset*|redis|claude-desktop-*) echo 256 ;;
+    identity-*|sofifa-*|openmetadata-*|opensearch|superset*|redis|claude-desktop-*) echo 256 ;;
     trino|*webserver*|keycloak|jupyterhub|whoscored-release-registry) echo 1024 ;;
     *) echo 2048 ;;
   esac

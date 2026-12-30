@@ -389,3 +389,93 @@ class StatusPageUnitTests(unittest.TestCase):
             )
             self.assertTrue(any("Сбой полного бэкапа" in r for r in red3))
             self.assertTrue(any("старше 9 дн." in y for y in yellow3))
+
+    def test_collect_timer_contours_states_and_render(self) -> None:
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            id_dir = root / "identity"
+            sf_dir = root / "sofifa"
+            id_dir.mkdir()
+            sf_dir.mkdir()
+
+            # 1. Healthy enabled identity timer + disabled sofifa timer (0 MB RAM)
+            (id_dir / "timer_last.json").write_text(
+                '{"status":"success","finished_at_utc":"2026-12-30T07:45:00Z"}',
+                encoding="utf-8",
+            )
+            (id_dir / "latest.json").write_text(
+                '{"generated_at_utc":"2026-12-30T07:44:00Z","invariants":{"all_ok":true},'
+                '"lifecycle":{"circuit_breaker_ok":true,"active_entities_total":67935},'
+                '"review_queue":{"open_total":11169}}',
+                encoding="utf-8",
+            )
+            cards = status_page.collect_timer_contours(
+                now,
+                all_containers={},
+                identity_monitoring_dir=id_dir,
+                sofifa_logs_dir=sf_dir,
+                unit_state_fn=lambda u: "enabled" if "identity" in u else "disabled",
+            )
+            by_id = {c["id"]: c for c in cards}
+            self.assertEqual(by_id["timer_identity"]["level"], "green")
+            self.assertEqual(by_id["timer_sofifa"]["level"], "pause")
+            html_out = status_page.render_timer_contours_html(cards)
+            self.assertIn("Редкие контуры (systemd-таймеры)", html_out)
+            self.assertIn("Identity (суточная склейка)", html_out)
+            self.assertIn("0 МБ RAM", html_out)
+
+            # 2. Failed identity timer receipt -> red
+            (id_dir / "timer_last.json").write_text(
+                '{"status":"failed","failed_step":"run","finished_at_utc":"2026-12-30T07:45:00Z"}',
+                encoding="utf-8",
+            )
+            cards_red = status_page.collect_timer_contours(
+                now,
+                all_containers={},
+                identity_monitoring_dir=id_dir,
+                sofifa_logs_dir=sf_dir,
+                unit_state_fn=lambda u: "enabled" if "identity" in u else "disabled",
+            )
+            self.assertEqual(cards_red[0]["level"], "red")
+            self.assertIn("run", cards_red[0]["summary"])
+
+            # 3. Overdue > 36h on running legacy scheduler -> yellow
+            (id_dir / "timer_last.json").unlink()
+            (id_dir / "latest.json").write_text(
+                '{"generated_at_utc":"2026-12-28T07:44:00Z","invariants":{"all_ok":true},'
+                '"lifecycle":{"circuit_breaker_ok":true}}',
+                encoding="utf-8",
+            )
+            cards_old = status_page.collect_timer_contours(
+                now,
+                all_containers={"identity-airflow-scheduler": {"status": "running"}},
+                identity_monitoring_dir=id_dir,
+                sofifa_logs_dir=sf_dir,
+                unit_state_fn=lambda _u: "disabled",
+            )
+            self.assertEqual(cards_old[0]["level"], "yellow")
+            self.assertIn("36 ч", cards_old[0]["summary"])
+
+            # 4. Telegram & fallback summary include active red/yellow timer alerts (not disabled pause)
+            snap = {
+                "generated_at_utc": "2026-12-30T12:00:00Z",
+                "generated_at_msk": status_page.fmt_msk(now),
+                "generated_epoch": int(now.timestamp()),
+                "overall": "red",
+                "counts": {"green": 1, "yellow": 0, "red": 1},
+                "server": {
+                    "id": "server",
+                    "title": "Сервер",
+                    "level": "green",
+                    "summary": "OK",
+                    "meta": [],
+                },
+                "sites": [],
+                "timer_contours": cards_red,
+            }
+            fb = status_page.fallback_two_sentences(snap)
+            tg = status_page.format_telegram_message(snap, fb)
+            self.assertIn("Identity (суточная склейка)", fb)
+            self.assertIn("Identity (суточная склейка)", tg)
+            self.assertNotIn("SoFIFA v2", tg)
