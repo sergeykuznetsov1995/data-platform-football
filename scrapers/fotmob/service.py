@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
@@ -49,6 +50,7 @@ from .domain import (
 )
 from .field_map import INTENTIONAL_EXCLUSIONS, classify_paths
 from .parsers import (
+    _parse_standings,
     inventory_json_paths,
     parse_leaderboards,
     parse_season_bundle,
@@ -85,6 +87,9 @@ from .heatmap_service import (
     sync_match_heatmap as _sync_match_heatmap,
 )
 from .transport import FetchOutcome, FetchResult, FotMobTransport, canonicalize_target
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 # A dropped catalog/query connection is not FotMob changing its payload. Both
@@ -197,11 +202,89 @@ def _is_unavailable_fixtures_stub(block: Any) -> bool:
     return all(isinstance(block[key], bool) for key in extra)
 
 
+def _is_table_only_calendar_stub(
+    payload: Mapping[str, Any], overview: Mapping[str, Any]
+) -> bool:
+    """Historical season page with standings table but no match calendar (e.g. 273=2013 - Apertura)."""
+    if (
+        payload.get("stats") != {}
+        or payload.get("transfers") is not None
+        or payload.get("playoff") is not None
+        or payload.get("matches") is not None
+        or overview.get("leagueOverviewMatches") is not None
+    ):
+        return False
+    qa_data = payload.get("QAData")
+    if qa_data is not None and not isinstance(qa_data, list):
+        return False
+    if qa_data:
+        return False
+    allowed_overview = {
+        "season",
+        "selectedSeason",
+        "table",
+        "topPlayers",
+        "hasTotw",
+        "hasOngoingMatch",
+        "shotMap",
+        "matches",
+        "leagueOverviewMatches",
+    }
+    if not set(overview) <= allowed_overview:
+        return False
+    if (
+        overview.get("shotMap") is not None
+        or overview.get("hasOngoingMatch") is not False
+        or overview.get("hasTotw") is not False
+    ):
+        return False
+    previews = overview.get("topPlayers")
+    if previews is not None:
+        if not isinstance(previews, Mapping):
+            return False
+        for key, value in previews.items():
+            if key == "seeAllUrl":
+                if not isinstance(value, str):
+                    return False
+                continue
+            if (
+                not isinstance(value, Mapping)
+                or set(value) != {"seeAllLink"}
+                or not isinstance(value["seeAllLink"], str)
+                or not value["seeAllLink"]
+            ):
+                return False
+    table = payload.get("table")
+    overview_table = overview.get("table")
+    if (
+        not isinstance(table, list)
+        or not table
+        or not isinstance(overview_table, list)
+        or not overview_table
+    ):
+        return False
+    try:
+        details = payload.get("details") if isinstance(payload.get("details"), Mapping) else {}
+        comp_id = details.get("id")
+        season_key = details.get("selectedSeason") or overview.get("selectedSeason")
+        probe_scope = ScopeRef(
+            int(comp_id) if isinstance(comp_id, int) and comp_id > 0 else 1,
+            str(season_key) if season_key else "__probe__",
+        )
+        standings, _, issues = _parse_standings(payload, probe_scope)
+    except Exception:
+        return False
+    if not standings:
+        return False
+    return not any(issue.code in _BLOCKING_PARSE_ISSUES for issue in issues)
+
+
 def _is_calendar_unavailable_stub(payload: Mapping[str, Any]) -> bool:
     """Recognize the retained metadata-only source page, never an empty list.
 
     This shape was observed for six included competitions before #1288 and
-    with only a seasons tab (#1812) or an index of stats links (221=2020).
+    with only a seasons tab (#1812), an index of stats links (221=2020), or
+    historical standings without fixtures (273=2013 - Apertura).
     From 2026-12-08 FotMob also sends a boolean ``hasNationalTeams`` flag inside
     ``fixtures`` and ``overview.matches`` on those metadata-only stubs.
     Extra calendar fields and malformed explicit lists remain schema drift.
@@ -210,18 +293,27 @@ def _is_calendar_unavailable_stub(payload: Mapping[str, Any]) -> bool:
     overview = payload.get("overview")
     fixtures = payload.get("fixtures")
     overview_matches = overview.get("matches") if isinstance(overview, Mapping) else None
-    return (
+    if not (
         isinstance(overview, Mapping)
         and _is_unavailable_fixtures_stub(fixtures)
-        and "matches" not in payload
-        and "leagueOverviewMatches" not in overview
         and _is_unavailable_fixtures_stub(overview_matches)
-        and payload.get("table") is None
         and payload.get("playoff") is None
+    ):
+        return False
+    tabs = payload.get("tabs")
+    if (
+        "matches" not in payload
+        and "leagueOverviewMatches" not in overview
+        and payload.get("table") is None
         and (
-            (payload.get("tabs") in ([], ["seasons"]) and payload.get("stats") == {})
-            or (payload.get("tabs") == ["stats"] and _is_stats_links_only(payload, overview))
+            (tabs in ([], ["seasons"]) and payload.get("stats") == {})
+            or (tabs == ["stats"] and _is_stats_links_only(payload, overview))
         )
+    ):
+        return True
+    return (
+        tabs == ["overview", "table", "seasons"]
+        and _is_table_only_calendar_stub(payload, overview)
     )
 
 
@@ -744,15 +836,22 @@ class FotMobIngestService:
         run_id: Optional[str] = None,
         max_workers: int = 4,
         preload_target_types: Optional[Iterable[str]] = None,
+        field_inventory_sample_rate: float = 1.0,
+        strict_unknown_paths: bool = True,
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be at least one")
+        sample_rate = float(field_inventory_sample_rate)
+        if not 0.0 <= sample_rate <= 1.0:
+            raise ValueError("field_inventory_sample_rate must be between 0.0 and 1.0")
         self.transport = transport
         self.repository = repository
         self.mode = RunMode(mode)
         self.run_id = run_id or utc_run_id()
         self.ledger = BudgetLedger(budget or TransportBudget())
         self.max_workers = min(int(max_workers), 16)
+        self.field_inventory_sample_rate = sample_rate
+        self.strict_unknown_paths = bool(strict_unknown_paths)
         self._late_match_requests = 0
         self._late_heatmap_requests = 0
         self._heatmap_budget_error = None
@@ -1134,6 +1233,77 @@ class FotMobIngestService:
             "error": fetch.error,
         }
         FotMobIngestService._record_failure(result, fetch.url, fetch)
+
+    def _should_collect_field_inventory(self, target_key: str) -> bool:
+        if self.mode == RunMode.REPLAY or self.field_inventory_sample_rate >= 1.0:
+            return True
+        if self.field_inventory_sample_rate <= 0.0:
+            return False
+        bucket = int(
+            hashlib.sha256(str(target_key).encode("utf-8")).hexdigest()[:8],
+            16,
+        )
+        return bucket < int(self.field_inventory_sample_rate * 0x100000000)
+
+    def _collect_inventory(
+        self,
+        target_type: str,
+        payload: Any,
+        *,
+        target_key: str,
+        precomputed_paths: Optional[Iterable[str]] = None,
+        competition_id: Optional[int] = None,
+        source_season_key: Optional[str] = None,
+    ) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
+        if not self._should_collect_field_inventory(target_key):
+            return [], ()
+        paths = (
+            precomputed_paths
+            if precomputed_paths is not None
+            else inventory_json_paths(payload)
+        )
+        inventory, unknown = self._inventory_rows(
+            target_type,
+            paths,
+            competition_id=competition_id,
+            source_season_key=source_season_key,
+        )
+        if unknown and not self.strict_unknown_paths:
+            LOGGER.warning(
+                "FotMob additive/unclassified %s JSON paths (non-blocking): %s",
+                target_type,
+                list(unknown),
+            )
+            return inventory, ()
+        return inventory, unknown
+
+    def _can_fast_path_not_modified(
+        self,
+        fetch: FetchResult,
+        *,
+        target_type: str,
+        force_dataset_write: bool = False,
+    ) -> Optional[Mapping[str, Any]]:
+        """Return prior manifest row when a 304 can skip re-parsing and dedup."""
+        if (
+            force_dataset_write
+            or fetch.outcome != FetchOutcome.NOT_MODIFIED
+            or not fetch.content_hash
+        ):
+            return None
+        previous = self.repository.latest_success(fetch.target_key)
+        if not isinstance(previous, Mapping):
+            return None
+        if previous.get("parser_version") != PARSER_VERSION:
+            return None
+        expected_batch_id = deterministic_target_batch_id(
+            fetch.target_key,
+            fetch.content_hash,
+            PARSER_VERSION,
+        )
+        if previous.get("batch_id") != expected_batch_id:
+            return None
+        return previous
 
     @staticmethod
     def _inventory_rows(
@@ -1519,8 +1689,17 @@ class FotMobIngestService:
                     "invalid catalog entries: "
                     + "; ".join(issue.message for issue in discovery.issues)
                 )
-            paths = inventory_json_paths(fetch.data)
-            inventory, unknown = self._inventory_rows("all_leagues", paths)
+            paths = (
+                inventory_json_paths(fetch.data)
+                if self._should_collect_field_inventory(fetch.target_key)
+                else ()
+            )
+            inventory, unknown = self._collect_inventory(
+                "all_leagues",
+                fetch.data,
+                target_key=fetch.target_key,
+                precomputed_paths=paths,
+            )
             if unknown:
                 raise CatalogShapeError(
                     f"unclassified allLeagues JSON paths: {list(unknown)}"
@@ -1910,7 +2089,13 @@ class FotMobIngestService:
             calendar_available = True
             try:
                 bundle = (
-                    parse_season_bundle(fetch.data, ScopeRef.from_season(selected))
+                    parse_season_bundle(
+                        fetch.data,
+                        ScopeRef.from_season(selected),
+                        include_json_paths=self._should_collect_field_inventory(
+                            fetch.target_key
+                        ),
+                    )
                     if selected is not None
                     else None
                 )
@@ -1929,9 +2114,15 @@ class FotMobIngestService:
                     for issue in (bundle.issues if bundle is not None else ())
                     if issue.code in _BLOCKING_PARSE_ISSUES
                 ]
-                inventory, unknown = self._inventory_rows(
+                inventory, unknown = self._collect_inventory(
                     "league_season",
-                    bundle.json_paths if bundle is not None else inventory_json_paths(fetch.data),
+                    fetch.data,
+                    target_key=fetch.target_key,
+                    precomputed_paths=(
+                        bundle.json_paths
+                        if bundle is not None and bundle.json_paths
+                        else None
+                    ),
                     competition_id=competition.competition_id,
                     source_season_key=selected.source_season_key,
                 )
@@ -2211,7 +2402,9 @@ class FotMobIngestService:
             try:
                 bundle = (
                     parse_season_bundle(
-                        replayed.data, ScopeRef.from_season(selected)
+                        replayed.data,
+                        ScopeRef.from_season(selected),
+                        include_json_paths=False,
                     )
                     if selected is not None
                     else None
@@ -2397,6 +2590,39 @@ class FotMobIngestService:
 
 
         bounded = wave_store is not None
+        reused_fresh: dict[int, Optional[CompetitionDiscoveryResult]] = {}
+        if fresh_reuse_ttl is not None and fresh_now is not None:
+            fresh_items = [
+                item
+                for item in classifications
+                if item.decision == ScopeDecision.INCLUDED
+                and item.competition.competition_id in fresh_candidate_ids
+            ]
+            if len(fresh_items) > 1:
+                workers = min(max(self.max_workers, 8), len(fresh_items))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {
+                        pool.submit(
+                            self._try_reuse_fresh_competition,
+                            item,
+                            fresh_reuse_ttl=fresh_reuse_ttl,
+                            now=fresh_now,
+                        ): item.competition.competition_id
+                        for item in fresh_items
+                    }
+                    for future in as_completed(futures):
+                        cid = futures[future]
+                        try:
+                            reused_fresh[cid] = future.result()
+                        except Exception:
+                            reused_fresh[cid] = None
+            elif len(fresh_items) == 1:
+                item = fresh_items[0]
+                reused_fresh[item.competition.competition_id] = (
+                    self._try_reuse_fresh_competition(
+                        item, fresh_reuse_ttl=fresh_reuse_ttl, now=fresh_now
+                    )
+                )
         for item in classifications:
             if item.decision != ScopeDecision.INCLUDED:
                 operation = OperationResult(
@@ -2421,9 +2647,7 @@ class FotMobIngestService:
                 and fresh_reuse_ttl is not None
                 and fresh_now is not None
             ):
-                reused_result = self._try_reuse_fresh_competition(
-                    item, fresh_reuse_ttl=fresh_reuse_ttl, now=fresh_now
-                )
+                reused_result = reused_fresh.get(competition_id)
                 if reused_result is not None:
                     yield reused_result
                     continue
@@ -2626,11 +2850,21 @@ class FotMobIngestService:
                         self._record_season_fetch_failure(result, fetch)
                         return result, None
             try:
-                bundle = parse_season_bundle(fetch.data, scope)
+                bundle = parse_season_bundle(
+                    fetch.data,
+                    scope,
+                    include_json_paths=self._should_collect_field_inventory(
+                        fetch.target_key
+                    ),
+                )
             except CalendarMissingError:
                 if self.mode == RunMode.REPLAY or not _is_calendar_unavailable_stub(fetch.data):
                     raise
-                _, unknown = self._inventory_rows("league_season", inventory_json_paths(fetch.data))
+                _, unknown = self._collect_inventory(
+                    "league_season",
+                    fetch.data,
+                    target_key=fetch.target_key,
+                )
                 if unknown:
                     raise CatalogShapeError(f"unclassified calendar JSON paths: {list(unknown)}")
                 try:
@@ -2699,9 +2933,11 @@ class FotMobIngestService:
             blocking = [
                 issue for issue in bundle.issues if issue.code in _BLOCKING_PARSE_ISSUES
             ]
-            inventory, unknown = self._inventory_rows(
+            inventory, unknown = self._collect_inventory(
                 "league_season",
-                bundle.json_paths,
+                fetch.data,
+                target_key=fetch.target_key,
+                precomputed_paths=bundle.json_paths or None,
                 competition_id=competition_id,
                 source_season_key=source_season_key,
             )
@@ -2961,6 +3197,23 @@ class FotMobIngestService:
                 self._record_failure(result, fetch.url, fetch)
                 continue
             try:
+                if (
+                    self._can_fast_path_not_modified(
+                        fetch, target_type="leaderboard"
+                    )
+                    is not None
+                ):
+                    paths = self._commit_for_fetch(
+                        fetch,
+                        target_type="leaderboard",
+                        competition_id=bundle.scope.competition_id,
+                        source_season_key=bundle.scope.source_season_key,
+                        entity_id=descriptor.name,
+                        datasets=(),
+                    )
+                    result.tables.extend(paths)
+                    result.succeeded += 1
+                    continue
                 rows = parse_leaderboards(
                     fetch.data,
                     participant_type=descriptor.participant_type,
@@ -2980,9 +3233,10 @@ class FotMobIngestService:
                         "leaderboard row completeness mismatch: "
                         f"parsed={len(rows)} expected={expected_rows}"
                     )
-                inventory, unknown = self._inventory_rows(
+                inventory, unknown = self._collect_inventory(
                     "leaderboard",
-                    inventory_json_paths(fetch.data),
+                    fetch.data,
+                    target_key=fetch.target_key,
                     competition_id=bundle.scope.competition_id,
                     source_season_key=bundle.scope.source_season_key,
                 )
@@ -2990,21 +3244,25 @@ class FotMobIngestService:
                     raise CatalogShapeError(
                         f"unclassified leaderboard JSON paths: {list(unknown)}"
                     )
+                lb_datasets = [
+                    TableRows("fotmob_leaderboards", rows, "leaderboards"),
+                ]
+                if inventory:
+                    lb_datasets.append(
+                        TableRows(
+                            "fotmob_field_inventory",
+                            inventory,
+                            "field_inventory",
+                            partition_cols=("target_type",),
+                        )
+                    )
                 paths = self._commit_for_fetch(
                     fetch,
                     target_type="leaderboard",
                     competition_id=bundle.scope.competition_id,
                     source_season_key=bundle.scope.source_season_key,
                     entity_id=descriptor.name,
-                    datasets=[
-                        TableRows("fotmob_leaderboards", rows, "leaderboards"),
-                        TableRows(
-                            "fotmob_field_inventory",
-                            inventory,
-                            "field_inventory",
-                            partition_cols=("target_type",),
-                        ),
-                    ],
+                    datasets=lb_datasets,
                     expected_counts={"leaderboards": expected_rows},
                     capabilities={"top_lists": len(fetch.data.get("TopLists") or [])},
                     unknown_paths=unknown,
@@ -3221,9 +3479,10 @@ class FotMobIngestService:
                     row["event_year"] = _event_year(
                         row.get("transfer_date"), fallback_year
                     )
-                inventory, unknown = self._inventory_rows(
+                inventory, unknown = self._collect_inventory(
                     "transfers",
-                    inventory_json_paths(payload),
+                    payload,
+                    target_key=fetch.target_key,
                     competition_id=competition_id,
                 )
                 if unknown:
@@ -3231,25 +3490,29 @@ class FotMobIngestService:
                         f"unclassified transfer JSON paths: {list(unknown)}"
                     )
                 if not replay_page:
+                    transfer_datasets = [
+                        TableRows(
+                            "fotmob_transfer_events",
+                            rows,
+                            "transfer_events",
+                        ),
+                    ]
+                    if inventory:
+                        transfer_datasets.append(
+                            TableRows(
+                                "fotmob_field_inventory",
+                                inventory,
+                                "field_inventory",
+                                partition_cols=("target_type",),
+                            )
+                        )
                     paths = self._commit_for_fetch(
                         fetch,
                         target_type="transfers_page",
                         competition_id=competition_id,
                         entity_id=f"{stream_window}:{page}",
                         observation_id=TRANSFER_PAGE_ROW_POLICY,
-                        datasets=[
-                            TableRows(
-                                "fotmob_transfer_events",
-                                rows,
-                                "transfer_events",
-                            ),
-                            TableRows(
-                                "fotmob_field_inventory",
-                                inventory,
-                                "field_inventory",
-                                partition_cols=("target_type",),
-                            ),
-                        ],
+                        datasets=transfer_datasets,
                         expected_counts={"transfer_events": len(rows)},
                         capabilities={
                             "page_row_policy": TRANSFER_PAGE_ROW_POLICY,
@@ -3638,6 +3901,39 @@ class FotMobIngestService:
                 })
                 continue
             try:
+                if (
+                    self._can_fast_path_not_modified(
+                        fetch, target_type="match"
+                    )
+                    is not None
+                ):
+                    paths_written = self._commit_for_fetch(
+                        fetch,
+                        target_type="match",
+                        status=ManifestStatus.NOT_MODIFIED,
+                        competition_id=bundle.scope.competition_id,
+                        source_season_key=bundle.scope.source_season_key,
+                        entity_id=key,
+                        datasets=(),
+                    )
+                    result.tables.extend(paths_written)
+                    result.succeeded += 1
+                    result.tables.extend(_sync_match_heatmap(
+                        self,
+                        match,
+                        fetch,
+                        result,
+                        late=kind == "late",
+                        single_attempt=force_refresh,
+                        cutoff_at=(
+                            match_time(match.get("utc_time"))
+                            + MATCH_SETTLE_MARGIN + LATE_MATCH_CUTOFF
+                            if kind == "late" else None
+                        ),
+                        observations=heatmap_observations,
+                        deferred=heatmap_deferred,
+                    ))
+                    continue
                 try:
                     row, coverage = self._match_payload_row(match, fetch.data)
                 except CatalogShapeError as shape_exc:
@@ -3650,10 +3946,10 @@ class FotMobIngestService:
                     )
                     continue
                 row["_observed_at"] = match_time(fetch.source_observed_at or fetch.fetched_at)
-                paths = inventory_json_paths(fetch.data)
-                inventory, unknown = self._inventory_rows(
+                inventory, unknown = self._collect_inventory(
                     "match",
-                    paths,
+                    fetch.data,
+                    target_key=fetch.target_key,
                     competition_id=bundle.scope.competition_id,
                     source_season_key=bundle.scope.source_season_key,
                 )
@@ -3663,19 +3959,21 @@ class FotMobIngestService:
                     if missing or unknown
                     else ManifestStatus.SUCCESS
                 )
-                datasets = (
-                    []
-                    if missing or unknown
-                    else [
+                if missing or unknown:
+                    datasets = []
+                else:
+                    datasets = [
                         TableRows("fotmob_match_payloads", [row], "match_payloads"),
-                        TableRows(
-                            "fotmob_field_inventory",
-                            inventory,
-                            "field_inventory",
-                            partition_cols=("target_type",),
-                        ),
                     ]
-                )
+                    if inventory:
+                        datasets.append(
+                            TableRows(
+                                "fotmob_field_inventory",
+                                inventory,
+                                "field_inventory",
+                                partition_cols=("target_type",),
+                            )
+                        )
                 # Preserve observed schema evidence even if writing its manifest
                 # fails: infrastructure recovery must not mask malformed data.
                 if missing or unknown:
@@ -3986,33 +4284,37 @@ class FotMobIngestService:
                     )
                     continue
                 player_ids.update(ids)
-                inventory, unknown = self._inventory_rows(
-                    "team", inventory_json_paths(fetch.data)
+                inventory, unknown = self._collect_inventory(
+                    "team", fetch.data, target_key=fetch.target_key
                 )
                 if unknown:
                     raise CatalogShapeError(
                         f"unclassified team JSON paths: {list(unknown)}"
                     )
-                paths = self._commit_for_fetch(
-                    fetch,
-                    target_type="team",
-                    entity_id=key,
-                    datasets=[
-                        TableRows(
-                            "fotmob_team_snapshots", [team_row], "team_snapshots"
-                        ),
-                        TableRows(
-                            "fotmob_squad_snapshots",
-                            squad_rows,
-                            "squad_snapshots",
-                        ),
+                team_datasets = [
+                    TableRows(
+                        "fotmob_team_snapshots", [team_row], "team_snapshots"
+                    ),
+                    TableRows(
+                        "fotmob_squad_snapshots",
+                        squad_rows,
+                        "squad_snapshots",
+                    ),
+                ]
+                if inventory:
+                    team_datasets.append(
                         TableRows(
                             "fotmob_field_inventory",
                             inventory,
                             "field_inventory",
                             partition_cols=("target_type",),
-                        ),
-                    ],
+                        )
+                    )
+                paths = self._commit_for_fetch(
+                    fetch,
+                    target_type="team",
+                    entity_id=key,
+                    datasets=team_datasets,
                     expected_counts={
                         "team_snapshots": 1,
                         "squad_snapshots": len(squad_rows),
@@ -4263,196 +4565,271 @@ class FotMobIngestService:
             chunks = [due]
 
         cached_build = build_id
-        for chunk_index, chunk in enumerate(chunks):
-            if deadline_active and utc_now() >= deadline:
-                defer_remaining(
-                    pid for rest in chunks[chunk_index:] for pid in rest
-                )
-                break
-            if self.mode == RunMode.REPLAY and build_id is None:
-                target_keys: dict[str, Mapping[str, Any]] = {}
-                fetched: dict[str, FetchResult | Exception] = {}
-                for player_id in chunk:
-                    previous = self.repository.latest_entity_raw_target(
-                        "player", player_id
-                    )
-                    target_key = (
-                        str(previous.get("target_key") or "")
-                        if isinstance(previous, Mapping)
-                        else ""
-                    )
-                    if not re.fullmatch(r"[0-9a-f]{64}", target_key):
-                        missing_raw_player_ids.add(player_id)
-                        fetched[str(player_id)] = RuntimeError(
-                            "no raw-bearing v1/v2 player manifest for offline replay"
-                        )
-                    else:
-                        target_keys[str(player_id)] = previous
-                fetched.update(self._replay_many_target_keys(target_keys))
-                current_build = None
-            else:
-                try:
-                    current_build = cached_build or self._resolve_next_build_id()
-                    cached_build = current_build
-                except Exception as exc:
-                    if deadline_active and is_deadline_error(exc):
-                        defer_remaining(
-                            pid for rest in chunks[chunk_index:] for pid in rest
-                        )
-                        break
-                    result.record_exception(
-                        f"Next build discovery: {type(exc).__name__}: {exc}", exc
-                    )
-                    for pid in (pid for rest in chunks[chunk_index:] for pid in rest):
-                        terminal_outcomes[str(pid)] = "build_discovery_failure"
-                    return finalize_result()
-                try:
-                    fetched = self._fetch_many(requests_for(chunk, current_build))
-                except Exception as exc:
-                    if deadline_active and is_deadline_error(exc):
-                        defer_remaining(
-                            pid for rest in chunks[chunk_index:] for pid in rest
-                        )
-                        break
-                    raise
-            rotated: list[int] = []
-            for key, outcome in fetched.items():
-                if (
-                    not isinstance(outcome, Exception)
-                    and outcome.outcome == FetchOutcome.NOT_AVAILABLE
-                    and build_id is None
-                    and self.mode != RunMode.REPLAY
-                ):
-                    rotated.append(int(key))
-            hit_chunk_deadline = False
-            if rotated:
+        prefetch_pool = (
+            ThreadPoolExecutor(max_workers=1)
+            if len(chunks) > 1 and not (self.mode == RunMode.REPLAY and build_id is None)
+            else None
+        )
+        prefetched_future = None
+        prefetched_index: Optional[int] = None
+        prefetched_build: Optional[str] = None
+        try:
+            for chunk_index, chunk in enumerate(chunks):
                 if deadline_active and utc_now() >= deadline:
-                    hit_chunk_deadline = True
-                    for pid in rotated:
-                        fetched.pop(str(pid), None)
-                    defer_remaining(rotated)
-                else:
-                    try:
-                        refreshed_build = self._resolve_next_build_id(force=True)
-                        cached_build = refreshed_build
-                        if refreshed_build != current_build:
-                            fetched.update(
-                                self._fetch_many(
-                                    requests_for(rotated, refreshed_build)
-                                )
-                            )
-                    except Exception as exc:
-                        if deadline_active and is_deadline_error(exc):
-                            hit_chunk_deadline = True
-                            for pid in rotated:
-                                fetched.pop(str(pid), None)
-                            defer_remaining(rotated)
-                        else:
-                            result.record_exception(
-                                f"Next build refresh: {type(exc).__name__}: {exc}", exc
-                            )
-            for key, outcome in fetched.items():
-                if isinstance(outcome, Exception):
-                    if deadline_active and is_deadline_error(outcome):
-                        hit_chunk_deadline = True
-                        defer_remaining([int(key)])
-                        continue
-                    result.record_exception(f"player {key}: {outcome}", outcome)
-                    terminal_outcomes[str(key)] = (
-                        "missing_raw_input"
-                        if int(key) in missing_raw_player_ids
-                        else "error"
+                    defer_remaining(
+                        pid for rest in chunks[chunk_index:] for pid in rest
                     )
-                    continue
-                fetch = outcome
-                if not fetch.ok:
-                    self._commit_for_fetch(fetch, target_type="player", entity_id=key)
-                    self._record_failure(result, key, fetch)
-                    terminal_outcomes[str(key)] = fetch.outcome.value
-                    continue
-                if _is_source_missing_player(fetch.data):
-                    self._commit_for_fetch(
-                        fetch,
-                        target_type="player",
-                        status=ManifestStatus.NOT_AVAILABLE,
-                        entity_id=key,
-                        error_code="source_player_no_data",
-                        error="player Next payload has null pageProps.data",
-                    )
-                    result.not_available += 1
-                    result.metadata["intentional_not_available"] = (
-                        int(result.metadata.get("intentional_not_available", 0)) + 1
-                    )
-                    terminal_outcomes[str(key)] = ManifestStatus.NOT_AVAILABLE.value
-                    continue
-                try:
-                    observed = _aware_datetime(fetch.fetched_at) or utc_now()
-                    row = self._player_snapshot_row(int(key), fetch.data, observed)
-                    inventory, unknown = self._inventory_rows(
-                        "player", inventory_json_paths(fetch.data)
-                    )
-                    if unknown:
-                        raise CatalogShapeError(
-                            f"unclassified player JSON paths: {list(unknown)}"
+                    break
+                if self.mode == RunMode.REPLAY and build_id is None:
+                    target_keys: dict[str, Mapping[str, Any]] = {}
+                    fetched: dict[str, FetchResult | Exception] = {}
+                    for player_id in chunk:
+                        previous = self.repository.latest_entity_raw_target(
+                            "player", player_id
                         )
-                    paths = self._commit_for_fetch(
-                        fetch,
-                        target_type="player",
-                        entity_id=key,
-                        datasets=[
+                        target_key = (
+                            str(previous.get("target_key") or "")
+                            if isinstance(previous, Mapping)
+                            else ""
+                        )
+                        if not re.fullmatch(r"[0-9a-f]{64}", target_key):
+                            missing_raw_player_ids.add(player_id)
+                            fetched[str(player_id)] = RuntimeError(
+                                "no raw-bearing v1/v2 player manifest for offline replay"
+                            )
+                        else:
+                            target_keys[str(player_id)] = previous
+                    fetched.update(self._replay_many_target_keys(target_keys))
+                    current_build = None
+                else:
+                    if prefetched_future is not None and prefetched_index == chunk_index:
+                        current_build = prefetched_build
+                        try:
+                            fetched = prefetched_future.result()
+                        except Exception as exc:
+                            if deadline_active and is_deadline_error(exc):
+                                defer_remaining(
+                                    pid for rest in chunks[chunk_index:] for pid in rest
+                                )
+                                break
+                            raise
+                        finally:
+                            prefetched_future = None
+                            prefetched_index = None
+                            prefetched_build = None
+                    else:
+                        try:
+                            current_build = cached_build or self._resolve_next_build_id()
+                            cached_build = current_build
+                        except Exception as exc:
+                            if deadline_active and is_deadline_error(exc):
+                                defer_remaining(
+                                    pid for rest in chunks[chunk_index:] for pid in rest
+                                )
+                                break
+                            result.record_exception(
+                                f"Next build discovery: {type(exc).__name__}: {exc}", exc
+                            )
+                            for pid in (pid for rest in chunks[chunk_index:] for pid in rest):
+                                terminal_outcomes[str(pid)] = "build_discovery_failure"
+                            return finalize_result()
+                        try:
+                            fetched = self._fetch_many(requests_for(chunk, current_build))
+                        except Exception as exc:
+                            if deadline_active and is_deadline_error(exc):
+                                defer_remaining(
+                                    pid for rest in chunks[chunk_index:] for pid in rest
+                                )
+                                break
+                            raise
+                rotated: list[int] = []
+                for key, outcome in fetched.items():
+                    if (
+                        not isinstance(outcome, Exception)
+                        and outcome.outcome == FetchOutcome.NOT_AVAILABLE
+                        and build_id is None
+                        and self.mode != RunMode.REPLAY
+                    ):
+                        rotated.append(int(key))
+                hit_chunk_deadline = False
+                if rotated:
+                    if deadline_active and utc_now() >= deadline:
+                        hit_chunk_deadline = True
+                        for pid in rotated:
+                            fetched.pop(str(pid), None)
+                        defer_remaining(rotated)
+                    else:
+                        try:
+                            refreshed_build = self._resolve_next_build_id(force=True)
+                            cached_build = refreshed_build
+                            if refreshed_build != current_build:
+                                fetched.update(
+                                    self._fetch_many(
+                                        requests_for(rotated, refreshed_build)
+                                    )
+                                )
+                        except Exception as exc:
+                            if deadline_active and is_deadline_error(exc):
+                                hit_chunk_deadline = True
+                                for pid in rotated:
+                                    fetched.pop(str(pid), None)
+                                defer_remaining(rotated)
+                            else:
+                                result.record_exception(
+                                    f"Next build refresh: {type(exc).__name__}: {exc}", exc
+                                )
+                # Overlap fetching the next chunk with parsing/flushing the current
+                # chunk when build id is stable and budget/deadline allow it.
+                next_index = chunk_index + 1
+                max_attempts = max(1, int(getattr(self.transport, "max_attempts", 1)))
+                if (
+                    prefetch_pool is not None
+                    and prefetched_future is None
+                    and next_index < len(chunks)
+                    and not hit_chunk_deadline
+                    and not rotated
+                    and cached_build is not None
+                    and getattr(self.transport, "stop_reason", None) != "ban"
+                    and (not deadline_active or utc_now() < deadline)
+                    and self.ledger.remaining_requests >= max_attempts
+                ):
+                    prefetched_build = cached_build
+                    prefetched_index = next_index
+                    prefetched_future = prefetch_pool.submit(
+                        self._fetch_many,
+                        requests_for(chunks[next_index], prefetched_build),
+                    )
+                for key, outcome in fetched.items():
+                    if isinstance(outcome, Exception):
+                        if deadline_active and is_deadline_error(outcome):
+                            hit_chunk_deadline = True
+                            defer_remaining([int(key)])
+                            continue
+                        result.record_exception(f"player {key}: {outcome}", outcome)
+                        terminal_outcomes[str(key)] = (
+                            "missing_raw_input"
+                            if int(key) in missing_raw_player_ids
+                            else "error"
+                        )
+                        continue
+                    fetch = outcome
+                    if not fetch.ok:
+                        self._commit_for_fetch(fetch, target_type="player", entity_id=key)
+                        self._record_failure(result, key, fetch)
+                        terminal_outcomes[str(key)] = fetch.outcome.value
+                        continue
+                    if _is_source_missing_player(fetch.data):
+                        self._commit_for_fetch(
+                            fetch,
+                            target_type="player",
+                            status=ManifestStatus.NOT_AVAILABLE,
+                            entity_id=key,
+                            error_code="source_player_no_data",
+                            error="player Next payload has null pageProps.data",
+                        )
+                        result.not_available += 1
+                        result.metadata["intentional_not_available"] = (
+                            int(result.metadata.get("intentional_not_available", 0)) + 1
+                        )
+                        terminal_outcomes[str(key)] = ManifestStatus.NOT_AVAILABLE.value
+                        continue
+                    if (
+                        self._can_fast_path_not_modified(
+                            fetch,
+                            target_type="player",
+                            force_dataset_write=repair_missing_snapshot,
+                        )
+                        is not None
+                    ):
+                        paths = self._commit_for_fetch(
+                            fetch,
+                            target_type="player",
+                            status=ManifestStatus.NOT_MODIFIED,
+                            entity_id=key,
+                            datasets=(),
+                        )
+                        result.tables.extend(paths)
+                        result.succeeded += 1
+                        result.counts["players"] = result.counts.get("players", 0) + 1
+                        terminal_outcomes[str(key)] = ManifestStatus.NOT_MODIFIED.value
+                        continue
+                    try:
+                        observed = _aware_datetime(fetch.fetched_at) or utc_now()
+                        row = self._player_snapshot_row(int(key), fetch.data, observed)
+                        inventory, unknown = self._collect_inventory(
+                            "player", fetch.data, target_key=fetch.target_key
+                        )
+                        if unknown:
+                            raise CatalogShapeError(
+                                f"unclassified player JSON paths: {list(unknown)}"
+                            )
+                        player_datasets = [
                             TableRows(
                                 "fotmob_player_snapshots",
                                 [row],
                                 "player_snapshots",
                             ),
-                            TableRows(
-                                "fotmob_field_inventory",
-                                inventory,
-                                "field_inventory",
-                                partition_cols=("target_type",),
-                            ),
-                        ],
-                        expected_counts={"player_snapshots": 1},
-                        capabilities={
-                            "has_market_values": bool(row.get("market_values_json")),
-                            "has_career_history": bool(row.get("career_history_json")),
-                        },
-                        unknown_paths=unknown,
-                        # The missing-player collector selects identities by a
-                        # typed-table anti-join. A byte-identical successful
-                        # manifest is therefore evidence of the gap, not proof
-                        # that this dataset may be suppressed.
-                        force_dataset_write=repair_missing_snapshot,
+                        ]
+                        if inventory:
+                            player_datasets.append(
+                                TableRows(
+                                    "fotmob_field_inventory",
+                                    inventory,
+                                    "field_inventory",
+                                    partition_cols=("target_type",),
+                                )
+                            )
+                        paths = self._commit_for_fetch(
+                            fetch,
+                            target_type="player",
+                            entity_id=key,
+                            datasets=player_datasets,
+                            expected_counts={"player_snapshots": 1},
+                            capabilities={
+                                "has_market_values": bool(row.get("market_values_json")),
+                                "has_career_history": bool(row.get("career_history_json")),
+                            },
+                            unknown_paths=unknown,
+                            # The missing-player collector selects identities by a
+                            # typed-table anti-join. A byte-identical successful
+                            # manifest is therefore evidence of the gap, not proof
+                            # that this dataset may be suppressed.
+                            force_dataset_write=repair_missing_snapshot,
+                        )
+                        result.tables.extend(paths)
+                        result.succeeded += 1
+                        result.counts["players"] = result.counts.get("players", 0) + 1
+                        if repair_missing_snapshot:
+                            result.metadata["typed_snapshot_writes"] = int(
+                                result.metadata["typed_snapshot_writes"]
+                            ) + 1
+                        terminal_outcomes[str(key)] = ManifestStatus.SUCCESS.value
+                    except Exception as exc:
+                        result.record_exception(
+                            f"player {key} parse: {type(exc).__name__}: {exc}", exc
+                        )
+                        failure_status = _failure_status(exc)
+                        self._commit_for_fetch(
+                            fetch,
+                            target_type="player",
+                            status=failure_status,
+                            entity_id=key,
+                            error_code=type(exc).__name__,
+                            error=str(exc),
+                        )
+                        terminal_outcomes[str(key)] = failure_status.value
+                if hit_chunk_deadline or (
+                    deadline_active and utc_now() >= deadline
+                ):
+                    defer_remaining(
+                        pid for rest in chunks[chunk_index + 1 :] for pid in rest
                     )
-                    result.tables.extend(paths)
-                    result.succeeded += 1
-                    result.counts["players"] = result.counts.get("players", 0) + 1
-                    if repair_missing_snapshot:
-                        result.metadata["typed_snapshot_writes"] = int(
-                            result.metadata["typed_snapshot_writes"]
-                        ) + 1
-                    terminal_outcomes[str(key)] = ManifestStatus.SUCCESS.value
-                except Exception as exc:
-                    result.record_exception(
-                        f"player {key} parse: {type(exc).__name__}: {exc}", exc
-                    )
-                    failure_status = _failure_status(exc)
-                    self._commit_for_fetch(
-                        fetch,
-                        target_type="player",
-                        status=failure_status,
-                        entity_id=key,
-                        error_code=type(exc).__name__,
-                        error=str(exc),
-                    )
-                    terminal_outcomes[str(key)] = failure_status.value
-            if hit_chunk_deadline or (
-                deadline_active and utc_now() >= deadline
-            ):
-                defer_remaining(
-                    pid for rest in chunks[chunk_index + 1 :] for pid in rest
-                )
-                break
+                    break
+        finally:
+            if prefetch_pool is not None:
+                if prefetched_future is not None:
+                    prefetched_future.cancel()
+                prefetch_pool.shutdown(wait=True, cancel_futures=True)
         return finalize_result()
 
     @staticmethod

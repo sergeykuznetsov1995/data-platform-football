@@ -1204,7 +1204,18 @@ def _build_native_service(args, run_id: str):
         max_direct_bytes=int(args.max_direct_mib * 1024 * 1024),
         max_proxy_bytes=int(args.max_proxy_mib * 1024 * 1024),
     )
-    service_kwargs: dict[str, Any] = {}
+    service_kwargs: dict[str, Any] = {
+        "field_inventory_sample_rate": (
+            1.0
+            if args.mode == "replay"
+            else getattr(args, "field_inventory_sample_rate", 0.01)
+        ),
+        "strict_unknown_paths": (
+            True
+            if args.mode == "replay"
+            else bool(getattr(args, "strict_unknown_paths", False))
+        ),
+    }
     if args.mode == TRANSFER_MODE:
         service_kwargs["preload_target_types"] = (
             "all_leagues",
@@ -3999,6 +4010,24 @@ def _argument_parser() -> argparse.ArgumentParser:
             "(N1/N2 table budgets allow <=1 commit/min). 0 disables pacing."
         ),
     )
+    parser.add_argument(
+        "--field-inventory-sample-rate",
+        type=float,
+        default=0.01,
+        help=(
+            "Deterministic sampling rate (0.0-1.0) for recursive "
+            "fotmob_field_inventory path scanning in live modes."
+        ),
+    )
+    parser.add_argument(
+        "--strict-unknown-paths",
+        action="store_true",
+        default=False,
+        help=(
+            "Fail targets on unclassified additive JSON paths instead of "
+            "logging a warning and recording them."
+        ),
+    )
     parser.add_argument("--competition-limit", type=int, default=0)
     parser.add_argument("--season-limit", type=int, default=0)
     parser.add_argument("--match-limit", type=int, default=0)
@@ -4055,6 +4084,8 @@ def _validate_args(
     for name, value in positive.items():
         if value <= 0:
             parser.error(f"{name} must be positive")
+    if not 0.0 <= args.field_inventory_sample_rate <= 1.0:
+        parser.error("--field-inventory-sample-rate must be between 0.0 and 1.0")
     for name, value in {
         "--competition-limit": args.competition_limit,
         "--season-limit": args.season_limit,

@@ -93,6 +93,7 @@ FIELD_RULES: Mapping[str, tuple[FieldRule, ...]] = {
         FieldRule("allAvailableSeasons[]", FieldDisposition.TYPED, "competition_seasons", "exact source season keys", ("fotmob_competition_seasons.source_season_key",)),
         FieldRule("allAvailableSeasons", FieldDisposition.RAW_ONLY, "competition_seasons", "unprojected fields retained raw; explicit child projections are typed"),
         FieldRule("fixtures.*", FieldDisposition.RAW_ONLY, "matches", "unprojected fields retained raw; explicit child projections are typed"),
+        FieldRule("matches", FieldDisposition.RAW_ONLY, "season_raw", "null sentinel on historical season stubs without fixtures (e.g. 273=2013 - Apertura)"),
         FieldRule("table.*", FieldDisposition.RAW_ONLY, "standings", "unprojected fields retained raw; explicit child projections are typed"),
         FieldRule("playoff.*", FieldDisposition.RAW_ONLY, "season_stages", "unprojected fields retained raw; explicit child projections are typed"),
         FieldRule("stats", FieldDisposition.RAW_ONLY, "season_raw", "statistics container"),

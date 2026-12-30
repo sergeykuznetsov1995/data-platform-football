@@ -653,6 +653,7 @@ def parse_season_bundle(
     scope: Optional[ScopeRef] = None,
     *,
     strict_selected_season: bool = True,
+    include_json_paths: bool = True,
 ) -> SeasonBundle:
     """Parse a league response once into all season-level entity shapes."""
 
@@ -724,7 +725,7 @@ def parse_season_bundle(
         teams=teams,
         player_categories=player_categories,
         team_categories=team_categories,
-        json_paths=inventory_json_paths(payload),
+        json_paths=inventory_json_paths(payload) if include_json_paths else (),
         issues=issues,
     )
 
