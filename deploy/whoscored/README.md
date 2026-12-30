@@ -14,6 +14,7 @@
 | `.airflowignore` | белый список DagBag: только `dag_ingest_whoscored.py` и `dag_backfill_whoscored.py` (RE2, дополнением — см. шапку файла) |
 | `whoscored.env.example` | имена переменных compose, без значений |
 | `auto_deliver.sh` | автомат доставки (ниже) |
+| `safe_auto_deliver_guard.py` | read-only классификатор `AUTO_SAFE` / `NEEDS_OWNER` по [контракту автодоставки](../shared/auto_deliver_contract.md) |
 | `gateway.compose.yaml` | платный шлюз #954 — **к контуру не относится**; скрипт шлюза и выдача daily (`systemd/`) удалены в #1487, сам файл уходит в PR-C (#1489) |
 
 ## Раскладка контура
@@ -68,14 +69,15 @@ $RUNTIME/{logs,spool,circuit}   состояние контура
 3. **Висящая доставка** (`whoscored-inflight`):
    - фаза `deploying` (автомат умер между checkout и перечитыванием) → откат на прежний SHA;
    - фаза `delivered` → ждём первый прогон `dag_ingest_whoscored`, стартовавший после доставки, до его
-     конца. Провал = `discover_catalog` или задача матчей (`ingest_matches`, до #1474 — `ingest_daily`) не `success`, либо `import_error` > 0, либо
-     у DAG `has_import_errors` → **откат** на прежний SHA + 🔴 (SHA помечается `rejected`).
-     Задачи `success` → прирост = строки `whoscored_matches` и `whoscored_events` с `_ingested_at`
-     позже доставки (манифест — только в отчёт). Есть строки → ✅, SHA принят. Нет ни матчей, ни
+     конца. Провал = любая из задач `discover_catalog`, `ingest_matches`, `ingest_stages`,
+     `validate_bronze_freshness`, `validate_data` (или legacy `discover_catalog`/`ingest_daily`/`validate_data`) не `success`,
+     либо `import_error` > 0, либо у DAG `has_import_errors` → **откат** на прежний SHA + 🔴 (SHA помечается `rejected`).
+     Задачи `success` → прирост = строки `whoscored_matches` и `whoscored_events` в окне `[start_date, end_date]`
+     этого запуска `dag_ingest_whoscored` (манифест — только в отчёт; ограничение окном запуска исключает
+     примешивание фоновой истории). Есть строки → ✅, SHA принят. Нет ни матчей, ни
      событий → ⚠️ «НУЖНЫ РУКИ» **без отката** (источник мог быть пуст), но и **не принято**: доставка
-     остаётся висящей, следующий завершённый прогон разбирается заново (прирост — от момента
-     доставки). Принять руками: `echo <sha> > whoscored-accepted`, удалить `whoscored-inflight`;
-     отказаться — `--rollback`. `validate_data` в приёмку не входит до #1476 (сейчас красный всегда).
+     остаётся висящей, следующий завершённый прогон разбирается заново. Принять руками:
+     `echo <sha> > whoscored-accepted`, удалить `whoscored-inflight`; отказаться — `--rollback`.
    - Нет прогона 30 ч — напоминание раз в сутки. Trino не ответил — приёмка повторится следующим тиком.
    - Откат ждёт, пока контур занят.
 4. **Доставка** — только если висящей нет, в любой час (гриль 29.10; до ближайшего прогона по расписанию
@@ -93,21 +95,27 @@ $RUNTIME/{logs,spool,circuit}   состояние контура
    1. `git fetch`, пин = `origin/master`; пин = `rejected` → ждём новый коммит; в путях WhoScored
       (`scrapers/{whoscored,base,utils,__init__.py} dags/utils dags/dag_{ingest,backfill}_whoscored.py
       dags/scripts configs/medallion deploy/whoscored`) нет изменений → «без изменений», выход;
-   2. копия автомата = `deploy/whoscored/auto_deliver.sh` пина (иначе стоп: переустановить копию);
+   2. классификатор `safe_auto_deliver_guard.py` (до расхода защёлки `attempted` и до md5-сверки):
+      изменения общего ядра (`scrapers/base/**`, `scrapers/utils/**`, `dags/utils/**`, `deploy/shared_writer/**`,
+      `configs/medallion/**`), `deploy/whoscored/**` (кроме `README.md`), `runtime_limits.py`, `trino_budget.py`,
+      `PARSER_VERSION`/`SCHEMA_VERSION`, расписаний/пулов DAG, DDL/DML и схем таблиц ставят `NEEDS_OWNER`
+      (`whoscored-needs-owner.json` + однократное уведомление без отключения автомата);
+   3. проверка зелёного GitHub CI (`unit-suite` успешен, нет красных/висящих не-nightly проверок) на `$SHA`
+      (для не-GitHub remote пропускается; при pending/API-ошибке или красном CI защёлка не расходуется);
+   4. копия автомата = `deploy/whoscored/auto_deliver.sh` пина (иначе стоп: переустановить копию);
       Id образа по тегу из `airflow.compose.yaml` = образу работающего scheduler (тег мог быть
       пересобран); оба DAG пина компилируются;
-   3. `whoscored-inflight` (фаза `deploying`) — **до** checkout; не записался — бой не трогаем;
-   4. `checkout --detach <пин>` → копии двух DAG и `.airflowignore` → при смене `airflow.compose.yaml`
-      — `docker compose -p whoscored-airflow … up -d --no-deps --force-recreate airflow-scheduler`
-      **до** import-check (откат с compose, на котором scheduler не поднялся, иначе упёрся бы в
-      import-check неисправного контейнера); scheduler не запущен — `docker restart` до import-check →
+   5. `whoscored-inflight` (фаза `deploying`) — **до** checkout; не записался — бой не трогаем;
+   6. `checkout --detach <пин>` → копии двух DAG и `.airflowignore` → автоматическая прямая доставка
+      **не пересоздаёт** контейнер при изменении `airflow.compose.yaml` (пересоздание разрешено только
+      на `--rollback`/`auto_rollback`) → scheduler не запущен — `docker restart` до import-check →
       import-check в `whoscored-airflow-scheduler` (`python -c 'import dag_ingest_whoscored,
       dag_backfill_whoscored'` из `/opt/airflow/dags`) → при смене `dags/utils` — `docker restart
       whoscored-airflow-scheduler` (смена `gw.compose.yaml` — только уведомление, flaresolverr
       пересоздаётся руками) → ждём перечитывания по метабазе (до 10 мин): оба DAG
       `has_import_errors = f` и `last_parsed_time` > метки + 60 с, `import_error` = 0. airflow CLI не
       используем — он строит свой DagBag с диска;
-   5. успех → фаза `delivered`, 🚚; любой провал → откат на прежний SHA тем же порядком, 🔴;
+   7. успех → фаза `delivered`, 🚚; любой провал → откат на прежний SHA тем же порядком, 🔴;
       откат не подтвердился → 🆘, выключатель.
 
 ### Ручные режимы
