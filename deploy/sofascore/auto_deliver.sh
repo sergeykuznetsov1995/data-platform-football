@@ -107,11 +107,12 @@ WATCHDOG_UNITS="sofascore-gw-lease-watchdog.service
 sofascore-gw-lease-watchdog-history.service
 sofascore-gw-lease-watchdog-players.service"
 POOLS="ingest_scraper_pool sofascore_history_pool sofascore_players_pool"
-CORE_DAGS="dag_ingest_sofascore dag_backfill_sofascore_all_mens dag_refresh_sofascore_all_mens dag_players_sofascore_all_mens dag_sofascore_manifest_maintenance dag_sofascore_schedule_maintenance dag_replay_sofascore_raw"
+CORE_DAGS="dag_ingest_sofascore dag_backfill_sofascore_all_mens dag_refresh_sofascore_all_mens dag_players_sofascore_all_mens dag_heatmaps_sofascore_all_mens dag_sofascore_manifest_maintenance dag_sofascore_schedule_maintenance dag_replay_sofascore_raw"
 HIST=dag_backfill_sofascore_all_mens
 REFRESH=dag_refresh_sofascore_all_mens
 DAILY=dag_ingest_sofascore
 PLAYERS=dag_players_sofascore_all_mens
+HEATMAPS=dag_heatmaps_sofascore_all_mens
 MAINT=dag_sofascore_manifest_maintenance
 COMPACT=dag_sofascore_schedule_maintenance
 REPLAY=dag_replay_sofascore_raw
@@ -140,7 +141,7 @@ BUSY_RETRY=${BUSY_RETRY:-21600}    # rc=4: тот же sha — не раньше
 METADB_TIMEOUT=${METADB_TIMEOUT:-30}
 FAIL_NIGHTS_MAX=${FAIL_NIGHTS_MAX:-3}   # провальных попыток подряд до выключателя (имя — прежнее)
 HISTORY_SLOTS=${SOFASCORE_HISTORY_POOL_SLOTS:-3}
-PLAYERS_SLOTS=${SOFASCORE_PLAYERS_POOL_SLOTS:-1}
+PLAYERS_SLOTS=${SOFASCORE_PLAYERS_POOL_SLOTS:-4}
 
 # --- сообщения и маркеры -------------------------------------------------------------
 log(){
@@ -335,10 +336,18 @@ restore_state(){
 # откатывал бы бой при живом прогоне обслуживания. Инвариант: на разрушительном пути
 # обслуживание под паузой.
 restore_maint(){
-  local compact_want
+  local compact_want heatmaps_want players_want
   compact_want=$(snap_get COMPACT_PAUSED)
   if [ "$compact_want" = f ]; then
     restore_pause "$COMPACT" "$compact_want" || return 1
+  fi
+  heatmaps_want=$(snap_get HEATMAPS_PAUSED)
+  if [ "$heatmaps_want" = f ]; then
+    restore_pause "$HEATMAPS" "$heatmaps_want" || return 1
+  fi
+  players_want=$(snap_get PLAYERS_PAUSED)
+  if [ "$players_want" = f ]; then
+    restore_pause "$PLAYERS" "$players_want" || return 1
   fi
   local want
   want=$(snap_get MAINT_PAUSED)
@@ -384,10 +393,9 @@ acceptance_seen(){  # acceptance_seen <новое дерево> <StartedAt sched
   local new="$1" started="$2" dags errs gw n c line want got dag_sql="" dag_count=0
   for c in $CORE_DAGS; do
     # Необязательные для дерева DAG ($COMPACT — компакция расписаний, $REPLAY — перегрузка
-    # raw, $PLAYERS — полоса игроков): цель отката может быть старее их появления.
-    # Нет файла dags/<dag>.py в дереве —
-    # приёмка этот DAG от дерева не требует; на новом дереве требует всех.
-    case "$c" in "$COMPACT"|"$REPLAY"|"$PLAYERS") [ -f "$new/dags/$c.py" ] || continue ;; esac
+    # raw, $PLAYERS — полоса игроков, $HEATMAPS — тепловые карты): цель отката может быть
+    # старее их появления. Нет файла dags/<dag>.py в дереве — приёмка этот DAG не требует.
+    case "$c" in "$COMPACT"|"$REPLAY"|"$PLAYERS"|"$HEATMAPS") [ -f "$new/dags/$c.py" ] || continue ;; esac
     dag_sql="$dag_sql'$c',"
     dag_count=$(( dag_count + 1 ))
   done
@@ -465,6 +473,14 @@ snapshot_ok(){
     t|f|'') ;;
     *) log "снимок отката неполон: пауза $COMPACT не прочитана"; return 1 ;;
   esac
+  case "$(snap_get HEATMAPS_PAUSED)" in
+    t|f|'') ;;
+    *) log "снимок отката неполон: пауза $HEATMAPS не прочитана"; return 1 ;;
+  esac
+  case "$(snap_get PLAYERS_PAUSED)" in
+    t|f|'') ;;
+    *) log "снимок отката неполон: пауза $PLAYERS не прочитана"; return 1 ;;
+  esac
   for p in $POOLS; do
     case "$(snap_get "POOL_$p")" in
       ''|*[!0-9]*) log "снимок отката неполон: слоты пула $p не число"; return 1 ;;
@@ -529,6 +545,14 @@ rollback_to_old(){  # rollback_to_old <старое дерево> <StartedAt sch
     '') ;;  # First release: DAG is not registered on the old tree.
     *) return 1 ;;
   esac
+  local heatmaps_pause
+  heatmaps_pause=$(metadb "SELECT is_paused FROM dag WHERE dag_id='$HEATMAPS';")
+  case "$heatmaps_pause" in
+    t|f) sched airflow dags pause "$HEATMAPS"
+      [ "$(metadb "SELECT is_paused FROM dag WHERE dag_id='$HEATMAPS';")" = t ] || return 1 ;;
+    '') ;;  # First release: DAG is not registered on the old tree.
+    *) return 1 ;;
+  esac
   # Результат проверяем: без паузы прогон обслуживания стартует между проверкой «контур
   # свободен» и пересозданием контейнеров — и будет оборван молча, а откат отчитается как
   # штатный (Sol круг 2). Откат из-за этого не отменяем: бой на непринятом дереве хуже.
@@ -590,9 +614,10 @@ acceptance_rollback(){
 }
 contour_busy(){
   # Историю сюда НЕ включаем: ею занимается шаг drain внутри deploy.sh. Ручной ingest
-  # ($DAILY) — включаем: пересоздание scheduler'а оборвало бы его прогон. Полосу игроков
-  # (#1374) — тоже: динамическая доставка не должна обрывать её активный или ручной DagRun.
-  metadb "SELECT count(*) FROM dag_run WHERE dag_id IN ('$DAILY','$REFRESH','$MAINT','$COMPACT','$PLAYERS') AND state IN ('queued','running');"
+  # ($DAILY) — включаем: пересоздание scheduler'а оборвало бы его прогон. Полосы игроков
+  # (#1374) и тепловых карт (#1373) — тоже: динамическая доставка не должна обрывать их
+  # активный или ручной DagRun.
+  metadb "SELECT count(*) FROM dag_run WHERE dag_id IN ('$DAILY','$REFRESH','$MAINT','$COMPACT','$PLAYERS','$HEATMAPS') AND state IN ('queued','running');"
 }
 
 # --- дедлайн попытки (#1980) -------------------------------------------------------------
@@ -600,8 +625,9 @@ contour_busy(){
 # 1 — метабаза не ответила: дедлайна нет, тик пропускается (это не провал попытки).
 set_deadline(){
   local d nxt dag_sql="" dag_count=0
-  for d in $NEXT_RUN_DAGS "$PLAYERS"; do
+  for d in $NEXT_RUN_DAGS "$PLAYERS" "$HEATMAPS"; do
     [ "$d" = "$PLAYERS" ] && [ ! -f "$LIVE_ROOT/dags/$PLAYERS.py" ] && continue
+    [ "$d" = "$HEATMAPS" ] && [ ! -f "$LIVE_ROOT/dags/$HEATMAPS.py" ] && continue
     dag_sql="$dag_sql'$d',"
     dag_count=$(( dag_count + 1 ))
   done
@@ -1318,6 +1344,8 @@ fi
   printf 'REFRESH_PAUSED=%s\n' "$(metadb "SELECT is_paused FROM dag WHERE dag_id='$REFRESH';")"
   printf 'MAINT_PAUSED=%s\n' "$(metadb "SELECT is_paused FROM dag WHERE dag_id='$MAINT';")"
   printf 'COMPACT_PAUSED=%s\n' "$(metadb "SELECT is_paused FROM dag WHERE dag_id='$COMPACT';")"
+  printf 'HEATMAPS_PAUSED=%s\n' "$(metadb "SELECT is_paused FROM dag WHERE dag_id='$HEATMAPS';")"
+  printf 'PLAYERS_PAUSED=%s\n' "$(metadb "SELECT is_paused FROM dag WHERE dag_id='$PLAYERS';")"
   for p in $POOLS; do printf 'POOL_%s=%s\n' "$p" "$(metadb "SELECT slots FROM slot_pool WHERE pool='$p';")"; done
   printf 'SCHED_CREATED=%s\n' "$SCHED_CREATED_BEFORE"
 } >> "$SNAPSHOT" 2>/dev/null

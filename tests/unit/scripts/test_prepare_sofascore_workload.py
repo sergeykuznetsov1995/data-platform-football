@@ -1260,9 +1260,8 @@ def test_season_phase_still_fails_when_planning_fails_for_every_league(
 def test_player_universe_gap_does_not_drop_a_league_from_the_match_phase(
     tmp_path, monkeypatch, capsys
 ):
-    """#1351 (решение 8): a player-universe evidence gap gates only the player
-    phase. It used to drop the league from the match phase too — the history
-    scope then captured no matches and the season looked done."""
+    """#1351 (решение 8): a player-universe evidence gap never drops a league
+    from the match phase."""
     monkeypatch.setenv("SOFASCORE_PROXY_CONTROL_TOKEN", TOKEN)
     gap = "scheduled/participating team 42 has no usable squad evidence"
 
@@ -1274,6 +1273,66 @@ def test_player_universe_gap_does_not_drop_a_league_from_the_match_phase(
     )
 
     assert len([item for item in signed.allocations if item.scope == "match"]) == 2
+    assert "drops ENG-Premier League" not in stderr
+
+
+def test_player_universe_gap_plans_available_players_with_marker(
+    tmp_path, monkeypatch, capsys
+):
+    """Stage 1: when source /teams omits scheduled teams, players phase plans
+    the available universe and notes source-incomplete participants on stderr."""
+    monkeypatch.setenv("SOFASCORE_PROXY_CONTROL_TOKEN", TOKEN)
+    gap = "participants omitted scheduled team ids: 42"
+    patches = _common_patches(_season_plan())
+
+    def pending(_runtime, ids, builder):
+        specs = builder(next(iter(ids))) if ids else ()
+        if specs and specs[0].key.endpoint in {"event", "lineups"}:
+            return ()
+        return tuple(sorted(ids, key=int))
+
+    with (
+        patches[0],
+        patches[1],
+        patches[2],
+        patch(
+            "dags.scripts.prepare_sofascore_workload.plan_season_partition",
+            side_effect=[_season_plan(evidence_gaps=(gap,)), _season_plan()],
+        ),
+        patch(
+            "dags.scripts.prepare_sofascore_workload.squad_player_ids",
+            return_value=("1", "2"),
+        ),
+        patch(
+            "dags.scripts.prepare_sofascore_workload._observed_player_ids",
+            return_value={"3"},
+        ),
+        patch(
+            "dags.scripts.prepare_sofascore_workload._finished_match_ids",
+            return_value={"7"},
+        ),
+        patch(
+            "dags.scripts.prepare_sofascore_workload._pending_targets",
+            side_effect=pending,
+        ),
+    ):
+        path = prepare_workload_plan(
+            dag_id="dag_ingest_sofascore",
+            base_run_id="scheduled-1",
+            phase="players",
+            competition_seasons=[
+                CompetitionSeason("ENG-Premier League", "2526"),
+                CompetitionSeason("ESP-La Liga", "2526"),
+            ],
+            artifact_path=tmp_path / "artifact.json",
+            output_path=tmp_path / "players-plan.json",
+        )
+    signed = load_plan(path, control_token=TOKEN)
+    stderr = capsys.readouterr().err
+
+    assert len([item for item in signed.allocations if item.scope == "player"]) == 2
+    assert "source-incomplete participants for ENG-Premier League" in stderr
+    assert gap in stderr
     assert "drops ENG-Premier League" not in stderr
 
 
@@ -1646,11 +1705,7 @@ def test_all_dropped_guard_counts_candidates_not_the_whole_scope(
     a green run — the «зелёное, но пустое» failure mode.
     """
     monkeypatch.setenv("SOFASCORE_PROXY_CONTROL_TOKEN", TOKEN)
-    dead = _season_plan(
-        evidence_gaps=(
-            "scheduled/participating team 42 has no usable squad evidence",
-        ),
-    )
+    dead = _season_plan("schedule_last")
     patches = _common_patches(dead)
     with (
         patches[0],

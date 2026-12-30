@@ -849,14 +849,18 @@ def prepare_workload_plan(
             )
             if blocking_missing:
                 drop_reason = f"{len(blocking_missing)} missing raw keys"
-            elif phase == "players" and season_plan.player_universe_evidence_gaps:
-                # #1351 (решение 8): a gap in the player universe gates only
-                # the player phase; the match phase of the league still runs.
-                drop_reason = "player universe evidence gaps: " + "; ".join(
-                    season_plan.player_universe_evidence_gaps
-                )
             elif not season_plan.match_phase_ready:
                 drop_reason = "season manifest is not terminal"
+            elif phase == "players" and season_plan.player_universe_evidence_gaps:
+                # Proceed with the available universe (scheduled + participant
+                # + match evidence) and emit an explicit source-incompleteness
+                # marker so source /teams omissions do not loop forever.
+                print(
+                    f"SofaScore players plan notes source-incomplete participants "
+                    f"for {item.league} {canonical}: "
+                    + "; ".join(season_plan.player_universe_evidence_gaps),
+                    file=sys.stderr,
+                )
         if drop_reason is not None:
             # A league whose season raw is still incomplete simply has nothing
             # to capture yet — it resumes on the next run. Failing the phase

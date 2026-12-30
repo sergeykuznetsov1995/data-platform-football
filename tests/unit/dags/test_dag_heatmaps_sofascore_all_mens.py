@@ -55,7 +55,7 @@ def test_heatmaps_dag_topology_schedule_and_isolation(monkeypatch):
     operators = _operators()
 
     assert dag.dag_id == "dag_heatmaps_sofascore_all_mens"
-    assert dag.schedule == "30 0,3,8,10,12,14,16,22 * * *"
+    assert dag.schedule == "30 0,3,6,8,10,12,14,16,18,22 * * *"
     assert dag._dag_kwargs["max_active_runs"] == 1
     assert dag._dag_kwargs["max_active_tasks"] == 1
     assert dag._dag_kwargs["catchup"] is False
@@ -89,15 +89,16 @@ def test_heatmaps_dag_topology_schedule_and_isolation(monkeypatch):
     assert "pool" not in plan._init_kwargs
     assert "${MAX_MATCHES_ARGS[@]+\"${MAX_MATCHES_ARGS[@]}\"}" in plan.bash_command
 
-    # Schedule stays clear of Trino plan at 01:20-03:15, Sun 05:00-06:00, dag_players 06:05/07:05 squeeze,
-    # and 20:10-21:30 UTC windows, with >= 2h gap between runs and daily budget cap under gateway 400 MB limit.
+    # Schedule stays clear of Trino plan at 01:20-03:15, Sun 05:00-06:00, and 20:10-21:30 UTC
+    # backup/restore windows, with >= 2h gap between runs and daily budget cap <= 550 MB
+    # inside the rebalanced 1100 MB players gateway limit.
     minute_part, hour_part = dag.schedule.split()[:2]
     assert int(minute_part) == 30
     hours = sorted(int(h) for h in hour_part.split(","))
-    assert set(hours).isdisjoint({1, 2, 5, 6, 7, 18, 19, 20, 21})
+    assert set(hours).isdisjoint({1, 2, 5, 20, 21})
     gaps = [((hours[(i + 1) % len(hours)] - hours[i]) % 24) for i in range(len(hours))]
     assert min(gaps) >= 2
-    assert len(hours) * module.DEFAULT_BUDGET_CAP_MB <= 320
+    assert len(hours) * module.DEFAULT_BUDGET_CAP_MB <= 550
 
 
 @pytest.mark.unit
@@ -129,10 +130,10 @@ def test_prepare_and_validate_heatmaps_run(tmp_path: Path, monkeypatch):
         params={},
     )
     assert default_envs[0]["HEATMAP_SCOPE"] == "all"
-    assert default_envs[0]["HEATMAP_MAX_MATCHES"] == "2000"
-    assert default_envs[0]["HEATMAP_WORKERS"] == "1"
-    assert default_envs[0]["HEATMAP_RATE_LIMIT_PER_MINUTE"] == "180"
-    assert default_envs[0]["HEATMAP_BUDGET_CAP_MB"] == "35"
+    assert default_envs[0]["HEATMAP_MAX_MATCHES"] == "3000"
+    assert default_envs[0]["HEATMAP_WORKERS"] == "4"
+    assert default_envs[0]["HEATMAP_RATE_LIMIT_PER_MINUTE"] == "240"
+    assert default_envs[0]["HEATMAP_BUDGET_CAP_MB"] == "50"
     assert default_envs[0]["HEATMAP_FLUSH_MATCHES"] == "100"
 
     envs = module.prepare_heatmaps_run(

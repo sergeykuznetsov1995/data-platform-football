@@ -21,7 +21,7 @@ GATEWAY_SERVICES=(sofascore_proxy_filter sofascore_gw_history sofascore_gw_playe
 WATCHDOG_UNITS=(sofascore-gw-lease-watchdog.service sofascore-gw-lease-watchdog-history.service sofascore-gw-lease-watchdog-players.service)
 # Контур (#1374): список DAG — единственный источник, число выводится из него, а не
 # литералом рядом — рассинхрон списка и числа врал бы «5 из 5» на неполном контуре.
-CONTOUR_DAGS=(dag_ingest_sofascore dag_backfill_sofascore_all_mens dag_refresh_sofascore_all_mens dag_players_sofascore_all_mens dag_sofascore_manifest_maintenance dag_sofascore_schedule_maintenance dag_replay_sofascore_raw)
+CONTOUR_DAGS=(dag_ingest_sofascore dag_backfill_sofascore_all_mens dag_refresh_sofascore_all_mens dag_players_sofascore_all_mens dag_heatmaps_sofascore_all_mens dag_sofascore_manifest_maintenance dag_sofascore_schedule_maintenance dag_replay_sofascore_raw)
 CONTOUR_DAGS_SQL=""
 for d in "${CONTOUR_DAGS[@]}"; do CONTOUR_DAGS_SQL="$CONTOUR_DAGS_SQL'$d',"; done
 CONTOUR_DAGS_SQL=${CONTOUR_DAGS_SQL%,}
@@ -138,6 +138,17 @@ PY
 ls -1 "$CAMPAIGN/players-results" 2>/dev/null | wc -l | sed 's/^/players-results файлов: /'
 
 echo
+echo "== 5б. Тепловые карты (#1373): чекпойнт =="
+python3 - "$CAMPAIGN/heatmaps-checkpoint.json" <<'PY' || fail "heatmaps-checkpoint.json не читается"
+import json, sys, os
+p = sys.argv[1]
+if not os.path.exists(p):
+    print("heatmaps-checkpoint.json ещё нет — прогонов полосы не было"); raise SystemExit(0)
+d = json.load(open(p))
+print("completed_matches =", len(d.get("completed_matches", [])), "| updated_at:", d.get("updated_at"))
+PY
+
+echo
 echo "== 6. Вотчдоги аренд (по одному на шлюз) =="
 # Сверяем не только дерево, но и пару «контейнер / каталог состояния»: сторож,
 # перепутавший полосу, был бы active и рестартовал бы чужой шлюз по чужому WAL.
@@ -174,7 +185,7 @@ echo "== 8. Пулы полос =="
 $PSQL "SELECT pool, slots FROM slot_pool WHERE pool IN ('ingest_scraper_pool','sofascore_history_pool','sofascore_players_pool') ORDER BY 1;"
 for spec in "ingest_scraper_pool=${SOFASCORE_REFRESH_POOL_SLOTS:-2}" \
             "sofascore_history_pool=${SOFASCORE_HISTORY_POOL_SLOTS:-3}" \
-            "sofascore_players_pool=${SOFASCORE_PLAYERS_POOL_SLOTS:-3}"; do
+            "sofascore_players_pool=${SOFASCORE_PLAYERS_POOL_SLOTS:-4}"; do
   pool=${spec%%=*}; want=${spec#*=}
   got=$($PSQL "SELECT slots FROM slot_pool WHERE pool='$pool';")
   [ "$got" = "$want" ] && ok "пул $pool slots=$got" || fail "пул $pool slots='${got:-<нет пула>}' (ожидалось $want)"

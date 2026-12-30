@@ -166,12 +166,14 @@ class SeasonPartitionPlan:
 
     @property
     def player_universe_ready(self) -> bool:
-        """The player phase: the referee-tolerant view plus a proven universe.
+        """The player phase: the referee-tolerant view of season readiness.
 
-        The only place ``player_universe_evidence_gaps`` block anything (#1351).
+        ``player_universe_evidence_gaps`` remain recorded on the plan and in
+        phase reports as an explicit source-incompleteness marker rather than
+        blocking player capture after #1357 retired season-scoped ``squads``.
         """
 
-        return self.match_phase_ready and not self.player_universe_evidence_gaps
+        return self.match_phase_ready
 
 
 @dataclass(frozen=True)
@@ -1854,13 +1856,8 @@ def squad_player_ids(
     contributes none, and the universe then rests on match evidence. The current-only ``/team/{id}/players``
     route is deliberately not used for historical season attribution.
     """
-    if plan.player_universe_evidence_gaps:
-        raise SeasonPlanningError(
-            "player universe evidence is incomplete: "
-            + "; ".join(plan.player_universe_evidence_gaps)
-        )
     if not plan.team_ids:
-        raise SeasonPlanningError("season plan has no team evidence")
+        return ()
 
     player_ids: set[str] = set()
     for team_id in plan.team_ids:

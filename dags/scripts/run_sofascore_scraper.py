@@ -2822,6 +2822,9 @@ def _run_player_capture(
                 "season/squad manifest is incomplete; refusing a partial "
                 "player universe"
             )
+        gaps = list(getattr(season_plan, "player_universe_evidence_gaps", ()))
+        results["player_universe_gaps"] = gaps
+        results["source_incomplete"] = bool(gaps)
         registered_ids = set(squad_player_ids(capture_runtime.raw_store, season_plan))
         with SofaScoreScraper(
             leagues=[league],

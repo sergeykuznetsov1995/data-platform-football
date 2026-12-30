@@ -275,7 +275,7 @@ services:
           --email admin@example.com || true
         airflow pools set 'ingest_scraper_pool' "${SOFASCORE_REFRESH_POOL_SLOTS:-2}" 'Serialize heavy ingest scrapers (isolated sofascore stack #951)'
         airflow pools set 'sofascore_history_pool' "${SOFASCORE_HISTORY_POOL_SLOTS:-3}" 'SofaScore history lane'
-        airflow pools set 'sofascore_players_pool' "${SOFASCORE_PLAYERS_POOL_SLOTS:-3}" 'SofaScore players lane'
+        airflow pools set 'sofascore_players_pool' "${SOFASCORE_PLAYERS_POOL_SLOTS:-4}" 'SofaScore players lane'
         echo "sofascore-airflow init complete"
     environment:
       <<: *ss-airflow-env

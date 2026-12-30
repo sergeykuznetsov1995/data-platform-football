@@ -40,7 +40,7 @@ POOLS = ("ingest_scraper_pool", "sofascore_history_pool", "sofascore_players_poo
 POOL_SLOTS = {
     "ingest_scraper_pool": "1",
     "sofascore_history_pool": "3",
-    "sofascore_players_pool": "1",
+    "sofascore_players_pool": "4",
 }
 GATEWAYS = ("sofascore_gw_951", "sofascore_gw_history", "sofascore_gw_players")
 SCHEDULER = "sofascore-airflow-scheduler"
@@ -48,6 +48,7 @@ METADB = "sofascore-airflow-metadb"
 MAINT = "dag_sofascore_manifest_maintenance"
 COMPACT = "dag_sofascore_schedule_maintenance"
 PLAYERS = "dag_players_sofascore_all_mens"
+HEATMAPS = "dag_heatmaps_sofascore_all_mens"
 REPLAY = "dag_replay_sofascore_raw"
 # Список ядра контура — единственный источник счётчика приёмки стенда (#1374): число
 # выводится из списка, иначе тест знал бы литерал и рассинхрон увидел бы прод, а не тест.
@@ -208,7 +209,7 @@ exit "$rc"
         # Релиз везёт файлы DAG компакции, полосы игроков и raw replay (#1374): приёмка спрашивает ровно
         # те DAG, что несёт дерево, а дедлайн — те, что уже в живом дереве.
         (self.source / "dags").mkdir()
-        for dag in (COMPACT, PLAYERS, REPLAY):
+        for dag in (COMPACT, PLAYERS, HEATMAPS, REPLAY):
             (self.source / "dags" / f"{dag}.py").write_text("# stand probe\n", encoding="utf-8")
         for src in (AUTO, ENV_SH):
             copy = self.source / "deploy" / "sofascore" / src.name
@@ -2024,10 +2025,11 @@ def test_acceptance_requires_only_the_dags_the_release_carries(
     core = next(line for line in text.splitlines() if line.startswith("CORE_DAGS="))
     compact = next(line for line in text.splitlines() if line.startswith("COMPACT="))
     players = next(line for line in text.splitlines() if line.startswith("PLAYERS="))
+    heatmaps = next(line for line in text.splitlines() if line.startswith("HEATMAPS="))
     replay = next(line for line in text.splitlines() if line.startswith("REPLAY="))
     acceptance = text.split("acceptance_seen(){", 1)[1].split("\n}", 1)[0]
     sql_log = tmp_path / "sql"
-    script = core + '\n' + compact + '\n' + players + '\n' + replay + '\nacceptance_seen(){' + acceptance + '\n}\n' + r'''
+    script = core + '\n' + compact + '\n' + players + '\n' + heatmaps + '\n' + replay + '\nacceptance_seen(){' + acceptance + '\n}\n' + r'''
 CORE_DAGS_SQL=$(for d in $CORE_DAGS; do printf "'%s'," "$d"; done)
 CORE_DAGS_SQL=${CORE_DAGS_SQL%,}
 GATEWAY_CONTAINERS="gw1 gw2 gw3"
@@ -2129,13 +2131,13 @@ def test_the_busy_check_and_the_deadline_ask_the_metadb_about_the_right_dags(sta
     nxt = [c for c in sql if "next_dagrun_create_after" in c]
     busy = [c for c in sql if "FROM dag_run" in c]
     assert len(nxt) == 1 and len(busy) == 1, sql
-    for dag in (REFRESH, COMPACT, MAINT, PLAYERS):
+    for dag in (REFRESH, COMPACT, MAINT, PLAYERS, HEATMAPS):
         assert f"'{dag}'" in nxt[0], nxt[0]
     for retired in ("dag_trigger_sofascore_daily", "dag_trigger_sofascore_daily_tail"):
         assert f"'{retired}'" not in nxt[0], nxt[0]
     assert HIST not in nxt[0] and "'dag_ingest_sofascore'" not in nxt[0] and "NOT is_paused" in nxt[0]
     assert REPLAY not in nxt[0] and REPLAY not in busy[0], (nxt[0], busy[0])
-    for dag in ("dag_ingest_sofascore", REFRESH, MAINT, COMPACT, PLAYERS):
+    for dag in ("dag_ingest_sofascore", REFRESH, MAINT, COMPACT, PLAYERS, HEATMAPS):
         assert f"'{dag}'" in busy[0], busy[0]
     for retired in ("dag_trigger_sofascore_daily", "dag_trigger_sofascore_daily_tail"):
         assert f"'{retired}'" not in busy[0], busy[0]
@@ -2144,19 +2146,19 @@ def test_the_busy_check_and_the_deadline_ask_the_metadb_about_the_right_dags(sta
 
 @pytest.mark.unit
 def test_the_acceptance_dag_count_is_derived_from_the_core_dag_list() -> None:
-    """#1374: полоса игроков — в списке ядра контура. Число приёмки выводится из списка
-    (CORE_DAGS), а не литералом рядом: рассинхрон списка и числа принял бы неполный
-    контур за полный каждую ночь."""
+    """#1374/#1373: полосы игроков и тепловых карт — в списке ядра контура. Число приёмки
+    выводится из списка (CORE_DAGS), а не литералом рядом."""
     assert set(CORE_DAGS) == {
         "dag_ingest_sofascore",
         HIST,
         REFRESH,
         PLAYERS,
+        HEATMAPS,
         MAINT,
         COMPACT,
         REPLAY,
     }, CORE_DAGS
-    assert len(CORE_DAGS) == 7, CORE_DAGS
+    assert len(CORE_DAGS) == 8, CORE_DAGS
 
 
 @pytest.mark.unit
@@ -2188,6 +2190,7 @@ def test_the_deadline_gate_asks_the_players_lane_only_when_the_live_tree_has_it(
     script = (
         nxt_line + "\n"
         "PLAYERS=dag_players_sofascore_all_mens\n"
+        "HEATMAPS=dag_heatmaps_sofascore_all_mens\n"
         f"LIVE_ROOT={tree}\n"
         "DEADLINE_MAX=9000\n"
         "ROLLBACK_RESERVE=2700\n"
@@ -2203,10 +2206,10 @@ def test_the_deadline_gate_asks_the_players_lane_only_when_the_live_tree_has_it(
     )
     assert proc.returncode == 0, proc.stderr
     sql = sql_log.read_text(encoding="utf-8")
-    assert f"'{PLAYERS}'" in sql, sql
+    assert f"'{PLAYERS}'" in sql and f"'{HEATMAPS}'" not in sql, sql
     assert "count(*) FILTER (WHERE is_active) < 4" in sql, sql
 
-    (tree / "dags" / f"{PLAYERS}.py").unlink()
+    (tree / "dags" / f"{HEATMAPS}.py").touch()
     sql_log.unlink()
     proc = subprocess.run(
         ["bash", "-c", script], env={**os.environ, "SQL_LOG": str(sql_log)},
@@ -2214,7 +2217,19 @@ def test_the_deadline_gate_asks_the_players_lane_only_when_the_live_tree_has_it(
     )
     assert proc.returncode == 0, proc.stderr
     sql = sql_log.read_text(encoding="utf-8")
-    assert f"'{PLAYERS}'" not in sql, sql
+    assert f"'{HEATMAPS}'" in sql, sql
+    assert "count(*) FILTER (WHERE is_active) < 5" in sql, sql
+
+    (tree / "dags" / f"{PLAYERS}.py").unlink()
+    (tree / "dags" / f"{HEATMAPS}.py").unlink()
+    sql_log.unlink()
+    proc = subprocess.run(
+        ["bash", "-c", script], env={**os.environ, "SQL_LOG": str(sql_log)},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    sql = sql_log.read_text(encoding="utf-8")
+    assert f"'{PLAYERS}'" not in sql and f"'{HEATMAPS}'" not in sql, sql
     assert "count(*) FILTER (WHERE is_active) < 3" in sql, sql
 
 
@@ -2223,8 +2238,8 @@ def test_a_rollback_to_a_pre_players_tree_does_not_require_the_players_dag(stand
     """#1374: цель отката — дерево до полосы игроков. Приёмка отката спрашивает только DAG
     этого дерева (шесть из семи), откат подтверждается — иначе первый релиз с полосой
     прожил бы одну ночь и умирал при первом же откате."""
-    _git(stand.old_tree, "rm", "-q", f"dags/{PLAYERS}.py")
-    _git(stand.old_tree, "commit", "-q", "-m", "drop players lane")
+    _git(stand.old_tree, "rm", "-q", f"dags/{PLAYERS}.py", f"dags/{HEATMAPS}.py")
+    _git(stand.old_tree, "commit", "-q", "-m", "drop players and heatmaps lanes")
     stand.put("dags", "6")
     stand.put("deploy_rc", "5")
     stand.put("deploy_half")
@@ -2242,8 +2257,8 @@ def test_a_rollback_to_a_pre_players_tree_does_not_require_the_players_dag(stand
 def test_the_next_run_gate_ignores_the_players_lane_on_a_pre_players_fight(stand: Stand) -> None:
     """#1374: бой на дереве до полосы — дедлайн про players DAG не спрашивает (иначе тик
     не состоялся бы никогда), а ручной прогон полосы в занятости всё равно виден."""
-    _git(stand.old_tree, "rm", "-q", f"dags/{PLAYERS}.py")
-    _git(stand.old_tree, "commit", "-q", "-m", "drop players lane")
+    _git(stand.old_tree, "rm", "-q", f"dags/{PLAYERS}.py", f"dags/{HEATMAPS}.py")
+    _git(stand.old_tree, "commit", "-q", "-m", "drop players and heatmaps lanes")
     stand.put("busy", "1")
     proc = stand.run()
     assert proc.returncode == 0, proc.stderr

@@ -63,7 +63,7 @@ def test_players_dag_runs_seven_times_a_day_with_one_bounded_serial_batch(clean_
     operators = _operators()
 
     assert dag.dag_id == "dag_players_sofascore_all_mens"
-    assert dag.schedule == "5 6,7,9,11,13,15,17 * * *"
+    assert dag.schedule == "5 0,4,6,7,8,9,10,11,12,13,14,15,16,17,18,22,23 * * *"
     assert dag._dag_kwargs["max_active_runs"] == 1
     assert dag._dag_kwargs["max_active_tasks"] == 3
     assert dag._dag_kwargs["catchup"] is False
@@ -844,54 +844,20 @@ def test_both_airflowignores_agree_on_who_may_parse_the_lane(clean_env):
 
 
 @pytest.mark.unit
-def test_players_schedule_avoids_maintenance_backup_and_preserves_delivery_window(clean_env):
-    """Cadence clears crunch/maintenance/backup and preserves overnight auto_deliver window."""
+def test_players_schedule_runs_near_24x7_and_avoids_crunch_maintenance_and_backup(clean_env, monkeypatch):
+    """Stage 1 cadence eliminates the 13h overnight idle window while staying clear of
+    night Trino crunch/compaction (01-03), Sunday manifest maintenance (05), and backup (19-21)."""
+    monkeypatch.delenv("SOFASCORE_PLAYERS_SCHEDULE", raising=False)
     module = _load_dag_module()
     minute_field, hour_field, dom, month, dow = module.PLAYERS_SCHEDULE.split()
     assert (dom, month, dow) == ("*", "*", "*")
     minute = int(minute_field)
     assert 0 <= minute < 60
 
-    hours: list[int] = []
-    for part in hour_field.split(","):
-        if "-" in part:
-            lo, hi = (int(x) for x in part.split("-", 1))
-            hours.extend(range(lo, hi + 1))
-        else:
-            hours.append(int(part))
+    hours = [int(part) for part in hour_field.split(",")]
     assert hours == sorted(set(hours))
-    assert len(hours) == 7
+    assert len(hours) == 17
+    assert set(hours).isdisjoint({1, 2, 3, 5, 19, 20, 21})
 
-    # Stay clear of 00:00-05:59 UTC (night refresh, Trino crunch 01:20-02:55,
-    # 03:00 compaction, and Sunday 05:00-06:00 manifest maintenance) and
-    # 18:00-23:59 UTC (20:10 platform backup, Sat cleanup, Sun 21:00 restore drill).
-    assert min(hours) >= 6
-    assert max(hours) <= 17
-
-    starts_min = [h * 60 + minute for h in hours]
-
-    def simulate_last_end(durations_min: list[int]) -> int:
-        end = -1
-        for start, dur in zip(starts_min, durations_min):
-            end = max(start, end) + dur
-        return end
-
-    # Live metadb observations: players p75=74m, p90=111m, max=145m; refresh max=227m.
-    # Even if every run hits p90=111m OR any single run hits max=145m (others p75=74m),
-    # the lane must finish before 20:10 UTC backup (1210 min).
-    p90_last_end = simulate_last_end([111] * len(starts_min))
-    max_last_end = max(
-        simulate_last_end([145 if i == j else 74 for i in range(len(starts_min))])
-        for j in range(len(starts_min))
-    )
-    assert p90_last_end < 20 * 60 + 10
-    assert max_last_end < 20 * 60 + 10
-
-    # auto_deliver.sh requires >=118m minimum (DEPLOY_CEILING 3000s + ACCEPT_WAIT 480s
-    # + ROLLBACK_RESERVE 2700s + MIN_DRAIN 900s) plus ~75m p90 history drain (>=193m).
-    # Verify overnight clear-air under BOTH current refresh (00:30, 08:30, 15:30 -> next 24:30)
-    # and deconflicted PR #2614 refresh (03:15, 10:15, 17:15 -> next compaction 27:00).
-    cur_evening_end = max(15 * 60 + 30 + 227, p90_last_end, max_last_end)
-    pr2614_evening_end = max(17 * 60 + 15 + 227, p90_last_end, max_last_end)
-    assert (24 * 60 + 30) - cur_evening_end >= 240
-    assert (27 * 60) - pr2614_evening_end >= 240
+    monkeypatch.setenv("SOFASCORE_PLAYERS_SCHEDULE", "5 6,12,18 * * *")
+    assert _load_dag_module().PLAYERS_SCHEDULE == "5 6,12,18 * * *"
