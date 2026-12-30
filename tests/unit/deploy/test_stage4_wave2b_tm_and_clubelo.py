@@ -115,6 +115,14 @@ def test_status_page_and_decodo_and_shared_writer_resolvers(tmp_path: Path, monk
     pref.write_text("{}", encoding="utf-8")
     assert decodo._resolve_gateway_bytes(str(pref), str(leg)) == pref
 
+    # Simulate non-root CI runner where /root is mode 0700 (PermissionError on stat).
+    def _deny(self: Path) -> bool:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "exists", _deny)
+    assert decodo._resolve_gateway_bytes(str(pref), str(leg)) == pref
+    monkeypatch.undo()
+
     orig_is_dir = Path.is_dir
     monkeypatch.setattr(Path, "is_dir", lambda self: False if str(self).startswith("/var/lib/dpf/transfermarkt") else orig_is_dir(self))
     assert status_page._resolve_transfermarkt_logs() == Path("/root/transfermarkt-runtime/logs")

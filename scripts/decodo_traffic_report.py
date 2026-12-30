@@ -34,12 +34,19 @@ MAX_DAYS = 180
 DECIMAL_GB = 1_000_000_000.0
 MSK_TZ = timezone(timedelta(hours=3))
 
+def _path_exists_safe(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def _resolve_gateway_bytes(preferred: str, legacy: str) -> Path:
     pref = Path(preferred)
-    if pref.exists():
+    if _path_exists_safe(pref):
         return pref
     leg = Path(legacy)
-    return leg if leg.exists() else pref
+    return leg if _path_exists_safe(leg) else pref
 
 
 DEFAULT_LOCAL_GATEWAYS: dict[str, Path] = {
