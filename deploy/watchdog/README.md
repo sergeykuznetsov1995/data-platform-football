@@ -19,6 +19,7 @@
 | `stage3_timers_cutover.sh` | Запускается вручную с `--check`/`--apply`/`--rollback` | Переключение Этапа 3 | Перевод `identity-airflow` и `sofifa-airflow` на разовые systemd-таймеры с откатом |
 | `stage4_wave1_cutover.sh` | Запускается вручную с `--check`/`--apply`/`--cleanup-legacy`/`--rollback` | Переключение Этапа 4 (Волна 1) | Перенос ESPN, ClubElo и Understat в `/opt/` + `/var/lib/dpf/` + `/usr/local/libexec/` и установка `safe_auto_deliver_guard.py` |
 | `stage4_wave2a_cutover.sh` | Запускается вручную с `--check`/`--apply-archive`/`--apply-whoscored`/`--cleanup-whoscored-legacy`/`--rollback` | Переключение Этапа 4 (Волна 2a) | Архивация 4 неактивных папок `/root`, обновление бэкапа/сторожей и fail-closed перенос WhoScored |
+| `stage4_wave2b_cutover.sh` | Запускается вручную с `--check`/`--apply-clubelo-gw`/`--apply-transfermarkt`/`--apply-all`/`--cleanup-legacy`/`--rollback` | Переключение Этапа 4 (Волна 2b) | Перенос Transfermarkt runtime и шлюза ClubElo в `/opt/`, `/var/lib/dpf/`, `/etc/data-platform/` и `/usr/local/libexec/` с откатом |
 | `audit_local_cleanup.py` | Запускается вручную (строго read-only) | Аудит перед уборкой | Классификация `.local/tasks/`, остановленных контейнеров и `worktrees` |
 | `acceptance_stale_check.py` | `/root/watchdog/acceptance_stale_check.py` | Временно выключен в cron | Проверка зависших приёмок |
 | `platform_backup.sh` | `/root/watchdog/platform_backup.sh` | `20:10 UTC` (`23:10 МСК`) | Ночной полный бэкап БД, filer, метаданных Iceberg и конфигов |

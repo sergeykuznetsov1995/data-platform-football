@@ -72,7 +72,10 @@ render_logrotate() {
 /var/lib/dpf/sofascore/pipeline-watchdog/watchdog.log
 /var/lib/dpf/clubelo/deliveries/*.log
 /var/lib/dpf/understat/deliveries/*.log
-/var/lib/dpf/whoscored/deliveries/*.log {
+/var/lib/dpf/whoscored/deliveries/*.log
+/var/lib/dpf/transfermarkt/deploy.log
+/var/lib/dpf/transfermarkt/rotate_state.log
+/var/lib/dpf/transfermarkt/auto-deliver/*.log {
     daily
     rotate 7
     maxsize 50M

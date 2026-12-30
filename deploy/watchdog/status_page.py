@@ -89,12 +89,22 @@ def _resolve_clubelo_gw_state() -> Path:
     return preferred if preferred.is_dir() else Path("/root/clubelo-runtime/gateway/state")
 
 
+def _resolve_transfermarkt_logs() -> Path:
+    preferred = Path("/var/lib/dpf/transfermarkt/logs")
+    return preferred if preferred.is_dir() else Path("/root/transfermarkt-runtime/logs")
+
+
+def _resolve_transfermarkt_gw_state() -> Path:
+    preferred = Path("/var/lib/dpf/transfermarkt/gateway-state")
+    return preferred if preferred.is_dir() else Path("/root/transfermarkt-runtime/gateway-state")
+
+
 PROXY_GATEWAYS: tuple[tuple[str, str, str, Path], ...] = (
     ("fbref", "FBref", "fbref_proxy_filter", Path("/root/dpf-whoscored-merge/logs/fbref/proxy_filter")),
     ("sofascore_refresh", "SofaScore refresh", "sofascore_gw_951", Path("/root/sofascore-runtime/gateway-state")),
     ("sofascore_history", "SofaScore history", "sofascore_gw_history", Path("/root/sofascore-runtime/gateway-state-history")),
     ("sofascore_players", "SofaScore players", "sofascore_gw_players", Path("/root/sofascore-runtime/gateway-state-players")),
-    ("transfermarkt", "Transfermarkt", "transfermarkt_gw", Path("/root/transfermarkt-runtime/gateway-state")),
+    ("transfermarkt", "Transfermarkt", "transfermarkt_gw", _resolve_transfermarkt_gw_state()),
     ("clubelo", "ClubElo", "clubelo-gw-clubelo_proxy_filter-1", _resolve_clubelo_gw_state()),
 )
 
@@ -1776,7 +1786,7 @@ def collect_snapshot(now: datetime | None = None) -> dict[str, Any]:
             title="Transfermarkt",
             now=now,
             metadb="transfermarkt-airflow-metadb",
-            log_root=Path("/root/transfermarkt-runtime/logs"),
+            log_root=_resolve_transfermarkt_logs(),
             primary_dag="dag_ingest_transfermarkt",
             required_containers=(
                 "transfermarkt-airflow-metadb",
