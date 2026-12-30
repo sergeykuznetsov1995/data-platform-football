@@ -45,7 +45,8 @@ SHARED_FILTER_SHA256 = (
     # (compact trigger 240 MB); dedicated FBref bytes unchanged.
     # #2948: Transfermarkt isolated tmapi lease lane coexistence, host fencing,
     # and optional tmapi RPM override; dedicated FBref bytes unchanged.
-    "0598962ec8c7fc1c51575d982b8bf372003efd78674efd3f119c125b8c17a912"
+    # #2949: admit Transfermarkt referee and achievement DAG IDs on shared filter; dedicated FBref bytes unchanged.
+    "dc3cfa8940b5fc6685b820374a85711dc650b4e4be9457a556895e6124d0be31"
 )
 
 
@@ -65,6 +66,23 @@ def test_fbref_proxy_dag_allowlists_match_the_lease_client():
 
     assert shared.FBREF_DAG_IDS == FBREF_DAG_IDS
     assert dedicated.FBREF_DAG_IDS == FBREF_DAG_IDS
+
+
+def test_shared_proxy_transfermarkt_dag_allowlists():
+    shared = _load(SHARED_FILTER, "shared_tm_dag_allowlist")
+    for dag_id in (
+        "dag_ingest_transfermarkt",
+        "dag_discover_transfermarkt_registry",
+        "dag_discover_transfermarkt_registry_manual",
+        "dag_ingest_transfermarkt_referees",
+        "dag_ingest_transfermarkt_achievements",
+    ):
+        assert shared._source_for_dag(dag_id) == "transfermarkt", dag_id
+    for dag_id in (
+        "dag_backfill_transfermarkt",
+        "dag_backfill_transfermarkt_referees",
+    ):
+        assert shared._source_for_dag(dag_id) == "transfermarkt_backfill", dag_id
 
 
 def test_fbref_runtime_is_separate_from_paid_sofascore_filter_bytes():

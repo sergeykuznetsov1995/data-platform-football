@@ -141,10 +141,14 @@ TRANSFERMARKT_DAG_IDS = frozenset(
         "dag_ingest_transfermarkt",
         "dag_discover_transfermarkt_registry",
         "dag_discover_transfermarkt_registry_manual",
+        "dag_ingest_transfermarkt_referees",
+        "dag_ingest_transfermarkt_achievements",
     }
 )
 TRANSFERMARKT_BACKFILL_DAG_ID = "dag_backfill_transfermarkt"
-TRANSFERMARKT_BACKFILL_DAG_IDS = frozenset({TRANSFERMARKT_BACKFILL_DAG_ID})
+TRANSFERMARKT_BACKFILL_DAG_IDS = frozenset(
+    {TRANSFERMARKT_BACKFILL_DAG_ID, "dag_backfill_transfermarkt_referees"}
+)
 TRANSFERMARKT_BACKFILL_DAGRUN_BUDGET_BYTES = 0
 TRANSFERMARKT_REQUESTS_PER_MINUTE = 12
 TRANSFERMARKT_PERMIT_STATE_PATH = (
