@@ -230,6 +230,42 @@ def test_local_sqlite_state_and_truncate_comment_do_not_false_positive():
             "destructive_dml_or_ddl:",
         ),
         (
+            "scrapers/whoscored/history_state.py",
+            (
+                "diff --git a/scrapers/whoscored/history_state.py b/scrapers/whoscored/history_state.py\n"
+                "@@ -1 +1 @@\n"
+                '+    manager.execute_query(f"DELETE FROM {table}")\n'
+            ),
+            "destructive_dml_or_ddl:",
+        ),
+        (
+            "scrapers/whoscored/history_state.py",
+            (
+                "diff --git a/scrapers/whoscored/history_state.py b/scrapers/whoscored/history_state.py\n"
+                "@@ -1 +1 @@\n"
+                '+    execute_query("DELETE FROM whoscored_events")\n'
+            ),
+            "destructive_dml_or_ddl:",
+        ),
+        (
+            "scrapers/whoscored/history_state.py",
+            (
+                "diff --git a/scrapers/whoscored/history_state.py b/scrapers/whoscored/history_state.py\n"
+                "@@ -1 +1 @@\n"
+                '+    WhoScoredTrinoManager().execute_query("DELETE FROM runtime_kv")\n'
+            ),
+            "destructive_dml_or_ddl:",
+        ),
+        (
+            "scrapers/whoscored/history_state.py",
+            (
+                "diff --git a/scrapers/whoscored/history_state.py b/scrapers/whoscored/history_state.py\n"
+                "@@ -1 +1 @@\n"
+                '+    con.execute("DROP TABLE runtime_kv")\n'
+            ),
+            "destructive_dml_or_ddl:",
+        ),
+        (
             "scrapers/whoscored/trino.py",
             (
                 "diff --git a/scrapers/whoscored/trino.py b/scrapers/whoscored/trino.py\n"

@@ -59,7 +59,29 @@ _LOCAL_SQLITE_STATE_PATHS = frozenset(
         "scrapers/whoscored/history_state.py",
     }
 )
-_ICEBERG_OR_TRINO_RE = re.compile(r"\b(?:iceberg|bronze|silver|trino)\b", re.IGNORECASE)
+_LOCAL_SQLITE_TABLE_RE = re.compile(
+    r"\b(?:CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS|ALTER\s+TABLE|DELETE\s+FROM)\s+"
+    r"(?:scopes|circuit|scope_rosters|proxy_health|proxy_cookies|runtime_kv)\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_SQLITE_ALLOWLIST_RE = re.compile(
+    r"(?:iceberg|bronze|silver|trino|whoscored_|pyiceberg|repository)",
+    re.IGNORECASE,
+)
+
+
+def _line_is_destructive_dml_or_ddl(fpath: str, line: str, pattern: re.Pattern[str]) -> bool:
+    if not pattern.search(line):
+        return False
+    if fpath in _LOCAL_SQLITE_STATE_PATHS:
+        if (
+            _LOCAL_SQLITE_TABLE_RE.search(line)
+            and not _FORBIDDEN_SQLITE_ALLOWLIST_RE.search(line)
+            and not re.search(r"\b(?:DROP\s+TABLE|TRUNCATE\s+TABLE|CREATE\s+OR\s+REPLACE\s+VIEW)\b", line, re.IGNORECASE)
+            and len(pattern.findall(line)) == 1
+        ):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -164,13 +186,13 @@ def classify_diff(
             continue
         joined = "\n".join(changed_lines)
         for label, pattern in _DANGEROUS_DIFF_PATTERNS:
-            if (
-                label == "destructive_dml_or_ddl"
-                and fpath in _LOCAL_SQLITE_STATE_PATHS
-                and not _ICEBERG_OR_TRINO_RE.search(joined)
-            ):
-                continue
-            if pattern.search(joined):
+            if label == "destructive_dml_or_ddl":
+                if any(
+                    _line_is_destructive_dml_or_ddl(fpath, line, pattern)
+                    for line in changed_lines
+                ):
+                    reasons.append(f"{label}: {fpath}")
+            elif pattern.search(joined):
                 reasons.append(f"{label}: {fpath}")
         if fpath.startswith("dags/") and _DAG_SCHEDULE_RE.search(joined):
             reasons.append(f"dag_schedule_or_pool_change: {fpath}")

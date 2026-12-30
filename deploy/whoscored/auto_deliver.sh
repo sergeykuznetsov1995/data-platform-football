@@ -404,7 +404,7 @@ if pending:
 # Классификация Safe Auto-Deliver ($ACC..$SHA): 0 — AUTO_SAFE / NO_SOURCE_CHANGES,
 # 10 — NEEDS_OWNER (пишет GUARD_JSON и GUARD_REASONS), 2 — ошибка (fail-closed).
 run_safe_guard() {
-  local self_dir guard_script="" err_file="" rc=0
+  local self_dir guard_script="" wrapper_out="" rc=0
   GUARD_JSON=""
   GUARD_REASONS=""
   self_dir=$(dirname "$SELF")
@@ -422,8 +422,26 @@ run_safe_guard() {
     GUARD_REASONS="safe_auto_deliver_guard.py не найден ни рядом с автоматом, ни в $SRC"
     return 2
   fi
-  err_file=$(mktemp) || { GUARD_REASONS="не удалось создать temp-файл stderr"; return 2; }
-  GUARD_JSON=$(python3 "$guard_script" --repo "$SRC" --prod-sha "$ACC" --target-sha "$SHA" --json 2>"$err_file") || rc=$?
+  wrapper_out=$(python3 -I -c '
+import json, subprocess, sys
+script, repo, prod_sha, target_sha = sys.argv[1:5]
+try:
+    proc = subprocess.run(
+        [sys.executable, script, "--repo", repo, "--prod-sha", prod_sha, "--target-sha", target_sha, "--json"],
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    print(json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr[:300]}, ensure_ascii=False))
+except Exception as exc:
+    print(json.dumps({"rc": 2, "out": "", "err": f"{type(exc).__name__}: {exc}"[:300]}, ensure_ascii=False))
+' "$guard_script" "$SRC" "$ACC" "$SHA") || {
+    GUARD_REASONS="не удалось запустить wrapper для safe_auto_deliver_guard"
+    return 2
+  }
+  rc=$(printf '%s' "$wrapper_out" | python3 -I -c 'import json,sys; print(int(json.load(sys.stdin)["rc"]))' 2>/dev/null) || {
+    GUARD_REASONS="некорректный ответ wrapper safe_auto_deliver_guard"
+    return 2
+  }
+  GUARD_JSON=$(printf '%s' "$wrapper_out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["out"], end="")' 2>/dev/null) || GUARD_JSON=""
   if [ "$rc" -eq 10 ]; then
     GUARD_REASONS=$(printf '%s' "$GUARD_JSON" | python3 -I -c '
 import json, sys
@@ -435,9 +453,8 @@ except Exception:
 ' 2>/dev/null)
     [ -n "$GUARD_REASONS" ] || GUARD_REASONS="см. whoscored-needs-owner.json"
   elif [ "$rc" -ne 0 ]; then
-    GUARD_REASONS=$(head -c 300 "$err_file" 2>/dev/null | tr '\n' ' ')
+    GUARD_REASONS=$(printf '%s' "$wrapper_out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["err"].replace("\n", " "))' 2>/dev/null)
   fi
-  rm -f "$err_file"
   return "$rc"
 }
 
