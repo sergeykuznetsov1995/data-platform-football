@@ -1529,7 +1529,7 @@ class TestGatewayProbe:
         from scrapers.transfermarkt import client as client_module
 
         # Retries between leases back off for real seconds; not here.
-        monkeypatch.setattr(client_module.TransfermarktHttpClient, '_backoff', lambda self, attempt: None)
+        monkeypatch.setattr(client_module.TransfermarktHttpClient, '_backoff', lambda self, attempt, **_kwargs: None)
         monkeypatch.delenv('TRANSFERMARKT_RAW_STORE_URI', raising=False)
         monkeypatch.delenv('TRANSFERMARKT_REQUIRE_RAW_STORE', raising=False)
         provider = _ProbeLeaseProvider()

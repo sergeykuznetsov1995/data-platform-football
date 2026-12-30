@@ -67,3 +67,25 @@ def test_production_representation_fetch_preserves_sibling_receipts(oversized, t
     scopes = db.sql.execute('SELECT scope_values_json FROM transfermarkt_core_receipts_v1')
     assert sorted(dict(json.loads(scope))['player_id'] for scope, in scopes) == [
         player for player, _ in written]
+
+
+def test_package_init_lazy_loads_legacy_scraper():
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, scrapers.transfermarkt.tmapi; "
+                "assert 'scrapers.transfermarkt.scraper' not in sys.modules; "
+                "from scrapers.transfermarkt import TransfermarktScraper; "
+                "assert TransfermarktScraper is not None"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0

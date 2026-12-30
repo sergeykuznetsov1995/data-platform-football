@@ -2490,7 +2490,11 @@ class TransfermarktHttpClient:
                             f"{redact_sensitive(exc)}"
                         ) from exc
                 req_headers = self._request_headers(url)
-                if req_headers is not None and attempt == 1:
+                if (
+                    req_headers is not None
+                    and attempt == 1
+                    and (self._rate_limiter is not None or self._lease_provider is not None)
+                ):
                     jitter = _CEAPI_JITTER_MAX_SECONDS * float(self._random())
                     if jitter > 0.0:
                         self._request_timeout(extra_seconds=jitter)
@@ -3029,7 +3033,10 @@ class TransfermarktHttpClient:
                 last_error,
                 proxy_status,
             )
-            self._backoff(attempt, waf_challenge=waf_challenge_retry)
+            if waf_challenge_retry:
+                self._backoff(attempt, waf_challenge=True)
+            else:
+                self._backoff(attempt)
 
         total_duration = self._monotonic() - endpoint_started
         self._record_duration_overhead(

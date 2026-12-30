@@ -13,7 +13,9 @@ from pyiceberg.catalog.sql import SqlCatalog
 from dags.scripts import run_transfermarkt_careers_replay as cli
 from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 from scrapers.base.raw_pipeline import (
+    FetchedResponse,
     PlanItem,
+    RawRecord,
     ReplayEntry,
     run_replay,
     verify_replay_parity,
@@ -29,8 +31,61 @@ from scrapers.transfermarkt.careers_replay import (
     scope_plan_from_plan_item,
     verify_careers_readback,
 )
-from scrapers.transfermarkt.raw_first_pilot import TransfermarktRawStoreAdapter
 from scrapers.transfermarkt.raw_store import RawResponseStore
+
+
+class TransfermarktRawStoreAdapter:
+    """RawStoreProtocol adapter backed by Transfermarkt's S3/local RawResponseStore."""
+
+    def __init__(self, store: RawResponseStore, *, cycle_id: str) -> None:
+        if not cycle_id or not cycle_id.strip():
+            raise ValueError("cycle_id must not be empty")
+        self.store = store
+        self.cycle_id = cycle_id
+
+    def save(
+        self, item: PlanItem, response: FetchedResponse, *, attempt: int = 0
+    ) -> RawRecord:
+        record = self.store.store_attempt(
+            url=response.url,
+            body=response.body,
+            status_code=response.status_code,
+            headers=response.headers,
+            fetched_at=response.fetched_at,
+            cycle_id=self.cycle_id,
+            scope_id=item.scope["scope_id"],
+            endpoint=item.endpoint,
+            attempt=attempt,
+        )
+        return RawRecord(
+            capture_id=record.capture_id,
+            endpoint=record.endpoint,
+            url=record.url,
+            status_code=record.status_code,
+            body_sha256=record.content_hash,
+            fetched_at=record.fetched_at,
+            raw_uri=record.raw_uri,
+            body=response.body,
+        )
+
+    def load(
+        self, capture_id: str, *, expected_url: str | None = None
+    ) -> RawRecord:
+        body, record = self.store.load_capture(capture_id)
+        if expected_url is not None and record.url != expected_url:
+            raise ValueError(
+                f"Capture {capture_id} URL mismatch: expected {expected_url}, got {record.url}"
+            )
+        return RawRecord(
+            capture_id=record.capture_id,
+            endpoint=record.endpoint,
+            url=record.url,
+            status_code=record.status_code,
+            body_sha256=record.content_hash,
+            fetched_at=record.fetched_at,
+            raw_uri=record.raw_uri,
+            body=body,
+        )
 from scrapers.transfermarkt.writer import (
     BRONZE_DB,
     CORE_PAGES_TABLE_NAME,

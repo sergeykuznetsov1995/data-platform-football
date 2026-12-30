@@ -15,7 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 from scrapers.base.atomic_state import atomic_write_json
 from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
 from scrapers.transfermarkt import core, native_writer, orchestrator, registry
-from scrapers.transfermarkt.raw_first_pilot import transfermarkt_write_lock_context
+from scrapers.transfermarkt.writer import transfermarkt_write_lock_context
 from scrapers.transfermarkt.raw_store import RawResponseStore, RawStoreError
 
 BRONZE_DB = "bronze"
