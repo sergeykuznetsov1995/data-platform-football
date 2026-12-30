@@ -2050,15 +2050,20 @@ class WhoScoredTransport:
     def _rotate_for_direct_cf(self, *, reason: str) -> bool:
         """Leave a pool member that hit Cloudflare 403 on direct HTTP before opening a browser.
 
-        Records the previous member as unhealthy only after a spare member is
-        acquired, so a single-member pool never quarantines itself. Does not
-        spend ``self._cf_rotations`` so browser fallback keeps its own budget.
+        Cold ``direct_http`` 403 responses only indicate missing clearance cookies,
+        not a dead proxy, so they rotate in memory without quarantining the member
+        in persistent ``proxy_health``. Stale cached cookies on the member are
+        cleared. Does not spend ``self._cf_rotations`` so browser fallback keeps
+        its own budget.
         """
         if not self._cf_rotation_allowed() or self._pool_manager is None:
             return False
         old_member = self._pool_proxy_url
         if not old_member:
             return False
+        old_had_cookies = bool(
+            self._loaded_cached_cookies or self._replayed_browser_identity
+        )
         now = time.monotonic()
         for member, seen in list(_UNSOLVED_CHALLENGE_MEMBERS.items()):
             if now - seen >= CF_UNSOLVED_MEMBER_TTL_SECONDS:
@@ -2074,14 +2079,12 @@ class WhoScoredTransport:
         if not rotated:
             return False
         _UNSOLVED_CHALLENGE_MEMBERS[old_member] = now
-        if self._history_state_path:
+        if old_had_cookies and self._history_state_path:
             try:
                 from scrapers.whoscored.history_state import HistoryState
 
-                HistoryState(self._history_state_path).record_proxy_failure(
-                    _proxy_member_hash(old_member),
-                    now=time.time(),
-                    error="direct_http_403",
+                HistoryState(self._history_state_path).clear_proxy_cookies(
+                    _proxy_member_hash(old_member)
                 )
             except Exception:
                 pass

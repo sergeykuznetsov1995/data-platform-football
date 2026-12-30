@@ -1893,6 +1893,22 @@ def _validate_cli_backfill_deadline(plan: Mapping[str, Any]) -> None:
         raise ValueError("backfill plan deadline has expired")
 
 
+def _history_schema_signature(repository: Any) -> str:
+    from scrapers.whoscored.repository import WHOSCORED_ALL_TABLE_CONTRACTS
+
+    payload = {
+        "schema": str(getattr(repository, "schema", "bronze")),
+        "pyiceberg": bool(getattr(repository, "uses_pyiceberg", False)),
+        "contracts": {
+            tbl: sorted(cols.items())
+            for tbl, cols in sorted(WHOSCORED_ALL_TABLE_CONTRACTS.items())
+        },
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def _run_history(args, service_cls, report):
     """One history pass: in-process, or ``--workers`` processes (#1481).
 
@@ -1905,12 +1921,39 @@ def _run_history(args, service_cls, report):
         return _finish(report, args.output)
     try:
         with _closing_repository(_new_repository()) as repository:
-            if args.worker is None or os.environ.get("WHOSCORED_SCHEMA_READY") != "1":
-                repository.ensure_schema()
-                os.environ["WHOSCORED_SCHEMA_READY"] = "1"
             checkpoint = history_state.HistoryState(HISTORY_STATE_PATH)
+            is_real_state = type(checkpoint) is history_state.HistoryState
+            if args.worker is None or os.environ.get("WHOSCORED_SCHEMA_READY") != "1":
+                if is_real_state:
+                    sig = _history_schema_signature(repository)
+                    now_ts = time.time()
+                    if not checkpoint.schema_ready(sig, now=now_ts):
+                        repository.ensure_schema()
+                        checkpoint.mark_schema_ready(sig, now=now_ts)
+                else:
+                    repository.ensure_schema()
+                os.environ["WHOSCORED_SCHEMA_READY"] = "1"
             count = _history_workers_for_pool(args.workers) if args.worker is None else 1
             if count > 1:
+                if (
+                    is_real_state
+                    and getattr(repository, "uses_pyiceberg", False) is True
+                    and not checkpoint.degraded(now=time.time())
+                ):
+                    roster_binder = getattr(repository, "bind_history_roster_cache", None)
+                    if callable(roster_binder):
+                        roster_binder(checkpoint)
+                    try:
+                        repository.history_coverage()
+                    except Exception as exc:
+                        logger.warning(
+                            "WhoScored history: parent coverage pre-warm failed (%s); "
+                            "workers will compute directly",
+                            type(exc).__name__,
+                        )
+                    finally:
+                        if callable(roster_binder):
+                            roster_binder(None)
                 _run_history_workers(args, report, count)
             else:
                 _run_history_chunk(
@@ -2015,14 +2058,20 @@ def _run_history_chunk(args, service_cls, report, repository, checkpoint, worker
                 flag.update(read_at=now, degraded=checkpoint.degraded(now=now))
             if flag["degraded"]:
                 return index == 0
-            return history_state.share(key, count) == index
+            return True
+
+        prefer = (
+            (lambda key: history_state.share(key, count) == index)
+            if count > 1
+            else None
+        )
 
         with _sigterm_unwinds():
             report["history"] = history.run_chunk(
                 catalog=catalog, repository=repository, checkpoint=checkpoint,
                 service_cls=scoped_service, enabled=lambda: args.split_lanes == "true",
                 current_running=history_state.current_running, consume=consume,
-                collect_traffic=collect_traffic, owns=owns,
+                collect_traffic=collect_traffic, owns=owns, prefer=prefer,
             )
     finally:
         for k, prev in previous_env.items():

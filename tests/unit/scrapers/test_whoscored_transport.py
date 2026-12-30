@@ -6568,7 +6568,7 @@ def test_direct_http_403_rotates_to_clean_proxy_without_opening_browser(
     )
 
     state_db = tmp_path / "history.sqlite"
-    HistoryState(state_db)
+    hs = HistoryState(state_db)
     monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
     monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
     monkeypatch.delenv(transport_module.DIRECT_CF_ROTATIONS_ENV, raising=False)
@@ -6603,7 +6603,6 @@ def test_direct_http_403_rotates_to_clean_proxy_without_opening_browser(
     assert PROXY_HEALTH_FIRST_TTL_SECONDS == 1800.0
     assert transport_module.CF_UNSOLVED_MEMBER_TTL_SECONDS == 1800.0
 
-    before = _time.time()
     tokens = []
     res = transport.fetch(
         "https://www.whoscored.com/Matches/301/Live",
@@ -6617,6 +6616,7 @@ def test_direct_http_403_rotates_to_clean_proxy_without_opening_browser(
     assert transport.stats.pool_rotations_cloudflare == 1
     assert seen[0] in transport_module._UNSOLVED_CHALLENGE_MEMBERS
 
+    # Cold direct_http 403 must NOT quarantine a clean proxy in persistent proxy_health.
     bad_hash = transport_module._proxy_member_hash(seen[0])
     con = sqlite3.connect(state_db)
     row = con.execute(
@@ -6624,9 +6624,57 @@ def test_direct_http_403_rotates_to_clean_proxy_without_opening_browser(
         (bad_hash,),
     ).fetchone()
     con.close()
-    assert row is not None
-    assert row[1] == "direct_http_403"
-    assert row[0] >= before + PROXY_HEALTH_FIRST_TTL_SECONDS - 1.0
+    assert row is None
+    assert hs.bad_proxy_members(now=_time.time()) == set()
+
+
+@pytest.mark.unit
+def test_bad_proxy_members_ignores_legacy_direct_http_403_and_clears_stale_warm_cookies(
+    monkeypatch, tmp_path
+):
+    import time as _time
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    now_ts = _time.time()
+    hs.record_proxy_failure("legacy-403", now=now_ts, error="direct_http_403")
+    hs.record_proxy_failure("real-browser", now=now_ts, error="browser:WhoScoredTransportError")
+    assert hs.bad_proxy_members(now=now_ts) == {"real-browser"}
+
+    # Warm member hitting direct_http 403 clears stale cached cookies without quarantine.
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+    monkeypatch.delenv(transport_module.DIRECT_CF_ROTATIONS_ENV, raising=False)
+    pool = tmp_path / "pool.txt"
+    pool.write_text(
+        "".join(f"pool.example.io:{10000 + i}:poolu:poolpw\n" for i in range(2))
+    )
+    p0 = "http://poolu:poolpw@pool.example.io:10000"
+    p0_hash = transport_module._proxy_member_hash(p0)
+    hs.put_proxy_cookies(
+        p0_hash,
+        [{"name": "cf_clearance", "value": "stale"}],
+        user_agent="UA/1",
+        now=now_ts,
+    )
+    monkeypatch.setenv("WHOSCORED_PROXY_FILE", str(pool))
+    monkeypatch.setenv(transport_module.POOL_CHALLENGE_ROTATION_ENV, "1")
+    sessions = [FakeHTTPSession(CF_DIRECT), FakeHTTPSession(FakeHTTPResponse())]
+    transport = WhoScoredTransport(
+        direct_fs_client=FakeFSClient(UNSOLVED_CHALLENGE),
+        http_session_factory=lambda _p: sessions.pop(0),
+        direct_http_attempts=1,
+        direct_http_retry_backoff_seconds=0,
+        browser_retry_backoff_seconds=0,
+        browser_retry_jitter_seconds=0,
+        context=TransportContext(transport_policy="direct_only"),
+    )
+    assert transport._loaded_cached_cookies is True
+    res = transport.fetch("https://www.whoscored.com/Matches/399/Live")
+    assert res.route is TransportRoute.DIRECT_HTTP
+    assert hs.get_proxy_cookies(p0_hash, now=now_ts) is None
+    assert p0_hash not in hs.bad_proxy_members(now=now_ts)
 
 
 @pytest.mark.unit
@@ -6775,8 +6823,16 @@ def test_direct_http_403_does_not_rotate_onto_already_quarantined_proxies(
     p1 = "http://poolu:poolpw@pool.example.io:10001"
     p2 = "http://poolu:poolpw@pool.example.io:10002"
     now = _time.time()
-    hs.record_proxy_failure(transport_module._proxy_member_hash(p1), now=now, error="direct_http_403")
-    hs.record_proxy_failure(transport_module._proxy_member_hash(p2), now=now, error="direct_http_403")
+    hs.record_proxy_failure(
+        transport_module._proxy_member_hash(p1),
+        now=now,
+        error="browser:WhoScoredTransportError",
+    )
+    hs.record_proxy_failure(
+        transport_module._proxy_member_hash(p2),
+        now=now,
+        error="browser:WhoScoredTransportError",
+    )
 
     monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
     monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
