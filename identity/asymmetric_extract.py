@@ -46,7 +46,12 @@ def _read_p1_p2_scope(
     con1 = duckdb.connect(str(p1_db_path), read_only=True)
     try:
         min_date_row = con1.execute(
-            "SELECT MIN(match_date_utc), MAX(match_date_utc) FROM canonical_match"
+            """
+            SELECT MIN(cm.match_date_utc), MAX(cm.match_date_utc)
+            FROM canonical_match cm
+            JOIN entity e ON e.entity_id = cm.match_entity_id
+            WHERE e.status IN ('active', 'provisional')
+            """
         ).fetchone()
         tm_club_ids = sorted(
             {

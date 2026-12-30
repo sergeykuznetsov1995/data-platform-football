@@ -21,6 +21,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from identity.backbone_models import (
+    _WOMEN_WORD_RE,
     CompetitionInput,
     MatchInput,
     SeasonInput,
@@ -85,6 +86,15 @@ def _to_int(val: Any) -> int | None:
 
 def _to_bool(val: Any) -> bool:
     return str(val or "").strip().lower() in ("true", "1", "t", "yes")
+
+
+def _is_female_row(gender_raw: Any, *names: Any) -> bool:
+    if str(gender_raw or "").strip().lower() in ("female", "f", "w", "women", "woman"):
+        return True
+    for n in names:
+        if n is not None and str(n).strip() and _WOMEN_WORD_RE.search(str(n)):
+            return True
+    return False
 
 
 def _write_parquet(rows: list[dict[str, Any]], path: Path) -> None:
@@ -262,8 +272,8 @@ def extract_live_slice(
         if kw.get("comp_id") and kw.get("season_id"):
             rec["season_refs"].add((str(kw["comp_id"]), str(kw["season_id"])))
 
-    # 1. SofaScore (top/lower/cups/UCL/UEL/youth/women in 2025-26 & 2026-27)
-    ss_tids = "('17','8','35','23','34','37','238','18','24','25','44','491','53','54','182','131','7','679','17015','19','21','16','20058','20367','28368')"
+    # 1. SofaScore (men's top/lower/cups/UCL/UEL/youth + Russia in 2025-26 & 2026-27)
+    ss_tids = "('17','8','35','23','34','37','238','18','24','25','44','491','53','54','182','131','7','679','17015','19','21','16','20058','20367','203','204','91','397')"
     ss_rows = _query_tuples(
         f"""
         SELECT match_id, source_tournament_id, source_season_id, season_slug, season_name,
@@ -291,6 +301,8 @@ def extract_live_slice(
     )
     ss_seen_c, ss_seen_s = set(), set()
     for r in ss_rows:
+        if _is_female_row(r["hgender"], r["tname"], r["hname"], r["aname"]):
+            continue
         tid, sid = r["tid"], r["sid"] or r["season_slug"]
         if tid not in ss_seen_c:
             ss_seen_c.add(tid)
@@ -352,8 +364,8 @@ def extract_live_slice(
             if r["cc3"] and not teams_map[key]["country_raw"]:
                 teams_map[key]["country_raw"] = r["cc3"]
 
-    # 2. FotMob (competitions + split seasons + matches across top/lower/women/youth/cups/friendlies)
-    fm_cids = "('47','87','54','55','53','57','61','48','108','109','146','208','86','140','110','111','42','73','10216','132','133','9227','9294','9907','9134','10178','9906','489','114','288','112','10282')"
+    # 2. FotMob (competitions + split seasons + matches across men's top/lower/youth/cups/friendlies + Russia)
+    fm_cids = "('47','87','54','55','53','57','61','48','108','109','146','208','86','140','110','111','42','73','10216','132','133','489','114','288','112','10282','63','9333','338','193','195')"
     fm_comp_rows = _query_tuples(
         f"""
         SELECT competition_id, competition_name, country_code, gender, competition_type, age_group
@@ -362,7 +374,11 @@ def extract_live_slice(
         """,
         ["cid", "cname", "cc", "gender", "ctype", "age"],
     )
+    fm_skipped_cids: set[str] = set()
     for r in fm_comp_rows:
+        if _is_female_row(r["gender"], r["cname"]):
+            fm_skipped_cids.add(str(r["cid"]))
+            continue
         comps.append({
             "source_system": "fotmob", "source_competition_id": r["cid"],
             "competition_name": r["cname"] or r["cid"], "country_raw": r["cc"],
@@ -380,6 +396,8 @@ def extract_live_slice(
     )
     fm_seen_s = set()
     for r in fm_sea_rows:
+        if str(r["cid"]) in fm_skipped_cids:
+            continue
         key = (r["cid"], r["skey"])
         if key not in fm_seen_s:
             fm_seen_s.add(key)
@@ -412,6 +430,10 @@ def extract_live_slice(
         if not r["kickoff"]:
             continue
         cid, skey = r["cid"], r["skey"]
+        if str(cid) in fm_skipped_cids:
+            continue
+        if _is_female_row(r["gender"], r["hname"], r["aname"]):
+            continue
         if (cid, skey) not in fm_seen_s:
             fm_seen_s.add((cid, skey))
             seasons.append({
@@ -514,8 +536,8 @@ def extract_live_slice(
             "competition_name": cid, "tier_raw": 1, "venue_name": r["venue"],
         })
 
-    # 4. ESPN (top/lower/cups/UCL/UEL/WC/Nations/etc. in 2025-2026)
-    espn_slugs = "('eng.1','esp.1','ger.1','ita.1','fra.1','ned.1','por.1','eng.2','eng.3','eng.4','ger.2','ita.2','esp.2','fra.2','uefa.champions','uefa.europa','uefa.europa.conf','eng.fa','eng.league_cup','esp.copa_del_rey','ger.dfb_pokal','ita.coppa_italia','fra.coupe_de_france','fifa.worldq.uefa','uefa.nations')"
+    # 4. ESPN (top/lower/cups/UCL/UEL/WC/Nations/Russia in 2025-2026)
+    espn_slugs = "('eng.1','esp.1','ger.1','ita.1','fra.1','ned.1','por.1','eng.2','eng.3','eng.4','ger.2','ita.2','esp.2','fra.2','uefa.champions','uefa.europa','uefa.europa.conf','eng.fa','eng.league_cup','esp.copa_del_rey','ger.dfb_pokal','ita.coppa_italia','fra.coupe_de_france','fifa.worldq.uefa','uefa.nations','rus.1','rus.1.promotion.relegation')"
     espn_rows = _query_tuples(
         f"""
         SELECT event_id, competition_slug, season_year, season_slug,
@@ -536,6 +558,8 @@ def extract_live_slice(
     espn_seen_c, espn_seen_s = set(), set()
     for r in espn_rows:
         slug = r["slug"]
+        if _is_female_row(None, slug, r["hname"], r["aname"]):
+            continue
         if slug not in espn_seen_c:
             espn_seen_c.add(slug)
             comps.append({
@@ -577,8 +601,8 @@ def extract_live_slice(
             "competition_name": slug, "tier_raw": None, "venue_name": r["venue"],
         })
 
-    # 5. FBref (top/lower/youth/UCL/UEL/WCQ in 2526 & 2627 + Big5 aggregate metadata)
-    fb_cids = "('9','12','20','11','13','23','32','10','15','16','33','18','17','60','51','8','19','882','514','852','850','851','1','6','Big5')"
+    # 5. FBref (top/lower/youth/UCL/UEL/WCQ/Russia in 2526 & 2627 + Big5 aggregate metadata)
+    fb_cids = "('9','12','20','11','13','23','32','10','15','16','33','18','17','60','51','8','19','882','514','852','850','851','1','6','Big5','30')"
     fb_comp_rows = _query_tuples(
         f"""
         SELECT DISTINCT source_competition_id, league, competition_name, is_youth_by_name
@@ -587,7 +611,11 @@ def extract_live_slice(
         """,
         ["cid", "league", "cname", "youth"],
     )
+    fb_skipped_cids: set[str] = set()
     for r in fb_comp_rows:
+        if _is_female_row(None, r["cname"], r["league"]):
+            fb_skipped_cids.add(str(r["cid"]))
+            continue
         comps.append({
             "source_system": "fbref", "source_competition_id": r["cid"],
             "competition_name": r["cname"] or r["league"] or r["cid"], "country_raw": None,
@@ -616,6 +644,10 @@ def extract_live_slice(
         if not r["hid"] or not r["aid"] or not r["mdate"]:
             continue
         cid, sid = r["cid"], r["sid"] or r["season"]
+        if str(cid) in fb_skipped_cids:
+            continue
+        if _is_female_row(None, r["league"], r["hname"], r["aname"]):
+            continue
         if (cid, sid) not in fb_seen_s:
             fb_seen_s.add((cid, sid))
             seasons.append({
@@ -646,7 +678,7 @@ def extract_live_slice(
         })
 
     # 6. Transfermarkt competitions, editions & clubs (context via squad_memberships; NO TM players)
-    tm_cids = "('GB1','ES1','L1','IT1','FR1','NL1','PO1','GB2','GB3','GB4','L2','L3','IT2','ES2','FR2','NL2','CL','EL','UCOL','FAC','CGB','GB21','WM26')"
+    tm_cids = "('GB1','ES1','L1','IT1','FR1','NL1','PO1','GB2','GB3','GB4','L2','L3','IT2','ES2','FR2','NL2','CL','EL','UCOL','FAC','CGB','GB21','WM26','RU1','RUSR','RU2','RUP','RUSS')"
     tm_comp_rows = _query_tuples(
         f"""
         SELECT competition_id, name, country, competition_type, gender, team_type, age_category, canonical_competition_id
@@ -655,7 +687,11 @@ def extract_live_slice(
         """,
         ["cid", "name", "country", "ctype", "gender", "ttype", "age", "canon"],
     )
+    tm_skipped_cids: set[str] = set()
     for r in tm_comp_rows:
+        if _is_female_row(r["gender"], r["name"]):
+            tm_skipped_cids.add(str(r["cid"]))
+            continue
         comps.append({
             "source_system": "transfermarkt", "source_competition_id": r["cid"],
             "competition_name": r["name"] or r["cid"], "country_raw": r["country"],
@@ -673,6 +709,8 @@ def extract_live_slice(
         ["cid", "eid", "slug", "fmt", "sdate", "edate"],
     )
     for r in tm_ed_rows:
+        if str(r["cid"]) in tm_skipped_cids:
+            continue
         seasons.append({
             "source_system": "transfermarkt", "source_competition_id": r["cid"],
             "source_season_id": r["eid"], "raw_season": r["slug"] or r["eid"],
@@ -699,6 +737,8 @@ def extract_live_slice(
     )
     tm_club_meta = {r["club_id"]: r for r in tm_club_rows}
     for r in tm_sq_rows:
+        if str(r["cid"]) in tm_skipped_cids:
+            continue
         cm = tm_club_meta.get(r["club_id"], {})
         _add_team(
             "transfermarkt",

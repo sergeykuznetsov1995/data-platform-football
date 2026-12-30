@@ -556,6 +556,11 @@ def _resolve_competitions(
                     or ctx_a.age_group != ctx_o.age_group
                     or _comp_type_bucket(ctx_a.competition_type) != _comp_type_bucket(ctx_o.competition_type)
                     or not _compat_country(ctx_a.country_code, ctx_o.country_code)
+                    or (
+                        ctx_a.canonical_key_hint
+                        and ctx_o.canonical_key_hint
+                        and ctx_a.canonical_key_hint != ctx_o.canonical_key_hint
+                    )
                 ):
                     if _record_conflict_and_review(
                         store,
@@ -625,6 +630,12 @@ def _resolve_competitions(
                 if dsu.find(ka) == dsu.find(kb):
                     continue
                 ctx_b = ctx_by_id[id_by_key[kb]]
+                if (
+                    ctx_a.canonical_key_hint
+                    and ctx_b.canonical_key_hint
+                    and ctx_a.canonical_key_hint != ctx_b.canonical_key_hint
+                ):
+                    continue
                 sim = fuzz.token_set_ratio(ctx_a.norm_name, ctx_b.norm_name) / 100.0
                 if sim >= 0.80:
                     candidates_by_src[kb.source_system].append((sim, kb))
@@ -2502,13 +2513,26 @@ def run_backbone_resolution(
                 WHEN ct.age_group <> 'unknown' THEN ct.age_group
                 ELSE entity.age_group
             END,
+            country_code = COALESCE(entity.country_code, ct.country_code),
+            is_provisional = CASE
+                WHEN ct.is_provisional = FALSE THEN FALSE
+                ELSE entity.is_provisional
+            END,
+            status = CASE
+                WHEN entity.status = 'provisional' AND ct.is_provisional = FALSE THEN 'active'
+                ELSE entity.status
+            END,
             updated_at = ?
         FROM club_team AS ct
         WHERE entity.entity_id = ct.team_entity_id
           AND entity.entity_type = 'team'
+          AND entity.status IN ('active', 'provisional')
           AND (
               (ct.gender IN ('male', 'female') AND COALESCE(entity.gender, 'unknown') <> ct.gender)
               OR (ct.age_group <> 'unknown' AND COALESCE(entity.age_group, 'unknown') <> ct.age_group)
+              OR (entity.country_code IS NULL AND ct.country_code IS NOT NULL)
+              OR (entity.is_provisional = TRUE AND ct.is_provisional = FALSE)
+              OR (entity.status = 'provisional' AND ct.is_provisional = FALSE)
           )
         """,
         [now_sync],

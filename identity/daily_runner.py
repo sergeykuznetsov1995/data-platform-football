@@ -132,7 +132,7 @@ def _load_input_manifest(path: Path) -> InputSliceManifest:
         identity_version=str(data.get("identity_version") or "dev"),
         run_id=str(data.get("run_id") or "manual"),
         policy_version=str(data.get("policy_version") or "2026-12-26.1"),
-        algorithm_version=str(data.get("algorithm_version") or "identity-p4b-0.1.0"),
+        algorithm_version=str(data.get("algorithm_version") or "identity-p4b-0.2.0"),
         created_at=str(data.get("created_at") or datetime.now(timezone.utc).isoformat()),
         tables=tables,
     )
@@ -303,7 +303,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 identity_version=identity_version,
                 run_id=run_id,
                 policy_version="2026-12-26.1",
-                algorithm_version="identity-p4b-0.1.0",
+                algorithm_version="identity-p4b-0.2.0",
                 created_at=datetime.now(timezone.utc).isoformat(),
                 tables={},
             )

@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from identity.backbone_extract import _to_bool, _to_int
-from identity.backbone_models import parse_iso_date
+from identity.backbone_models import _WOMEN_WORD_RE, parse_iso_date
 from identity.contracts import normalize_season
 from identity.player_extract import _build_event_bucket, _norm_side, _safe_int, _slot_stratum
 from identity.player_models import normalize_position_group, parse_person_name
@@ -39,13 +39,14 @@ _LOG = logging.getLogger(__name__)
 SOFASCORE_COMP_IDS: tuple[str, ...] = (
     "17", "8", "35", "23", "34", "37", "238", "18", "24", "25",
     "44", "491", "53", "54", "182", "131", "7", "679", "17015",
-    "19", "21", "16", "20058", "20367", "28368",
+    "19", "21", "16", "20058", "20367",
+    "203", "204", "91", "397",
 )
 FOTMOB_COMP_IDS: tuple[str, ...] = (
     "47", "87", "54", "55", "53", "57", "61", "48", "108", "109",
     "146", "208", "86", "140", "110", "111", "42", "73", "10216",
-    "132", "133", "9227", "9294", "9907", "9134", "10178", "9906",
-    "489", "114", "288", "112", "10282",
+    "132", "133", "489", "114", "288", "112", "10282",
+    "63", "9333", "338", "193", "195",
 )
 WHOSCORED_COMP_IDS: tuple[str, ...] = ("ENG-Premier League",)
 ESPN_COMP_SLUGS: tuple[str, ...] = (
@@ -54,17 +55,28 @@ ESPN_COMP_SLUGS: tuple[str, ...] = (
     "uefa.champions", "uefa.europa", "uefa.europa.conf",
     "eng.fa", "eng.league_cup", "esp.copa_del_rey", "ger.dfb_pokal",
     "ita.coppa_italia", "fra.coupe_de_france", "fifa.worldq.uefa", "uefa.nations",
+    "rus.1", "rus.1.promotion.relegation",
 )
 FBREF_COMP_IDS: tuple[str, ...] = (
     "9", "12", "20", "11", "13", "23", "32", "10", "15", "16",
     "33", "18", "17", "60", "51", "8", "19", "882", "514",
-    "852", "850", "851", "1", "6", "Big5",
+    "852", "850", "851", "1", "6", "Big5", "30",
 )
 TM_COMP_IDS: tuple[str, ...] = (
     "GB1", "ES1", "L1", "IT1", "FR1", "NL1", "PO1",
     "GB2", "GB3", "GB4", "L2", "L3", "IT2", "ES2", "FR2", "NL2",
     "CL", "EL", "UCOL", "FAC", "CGB", "GB21", "WM26",
+    "RU1", "RUSR", "RU2", "RUP", "RUSS",
 )
+
+
+def _is_female_row(gender_raw: Any, *names: Any) -> bool:
+    if str(gender_raw or "").strip().lower() in ("female", "f", "w", "women", "woman"):
+        return True
+    for n in names:
+        if n is not None and str(n).strip() and _WOMEN_WORD_RE.search(str(n)):
+            return True
+    return False
 
 _SAFE_TOKEN_RE = re.compile(r"^[a-zA-Z0-9_.\-]+$")
 
@@ -286,6 +298,7 @@ class DailySliceConfig:
     enable_splink_tail: bool = True
     use_reep_evidence: bool = False
     reep_release_id: str = "2026-12-18.1"
+    exclude_female_scope: bool = True
 
 
 @dataclass(frozen=True)
@@ -414,7 +427,7 @@ def capture_live_input_manifest(
     identity_version: str,
     config: DailySliceConfig | None = None,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.1.0",
+    algorithm_version: str = "identity-p4b-0.2.0",
 ) -> LiveManifestBundle:
     """Capture the 9-table Stage 2-compatible Silver completeness manifest via Trino HTTPS 8443."""
     cfg = config or DailySliceConfig()
@@ -611,6 +624,8 @@ def extract_p1_backbone_live(
     )
     ss_seen_c, ss_seen_s = set(), set()
     for r in ss_rows:
+        if config.exclude_female_scope and _is_female_row(r["hgender"], r["tname"], r["hname"], r["aname"]):
+            continue
         tid = str(r["tid"])
         sid = str(r["sid"] or r["season_slug"] or "")
         if tid not in ss_seen_c:
@@ -682,8 +697,12 @@ def extract_p1_backbone_live(
         """,
         ["cid", "cname", "cc", "gender", "ctype", "age"],
     )
+    fm_skipped_cids: set[str] = set()
     for r in fm_comp_rows:
         cid = str(r["cid"])
+        if config.exclude_female_scope and _is_female_row(r["gender"], r["cname"]):
+            fm_skipped_cids.add(cid)
+            continue
         comps.append({
             "source_system": "fotmob", "source_competition_id": cid,
             "competition_name": r["cname"] or cid, "country_raw": r["cc"],
@@ -702,6 +721,8 @@ def extract_p1_backbone_live(
     fm_seen_s = set()
     for r in fm_sea_rows:
         cid, skey = str(r["cid"]), str(r["skey"])
+        if cid in fm_skipped_cids:
+            continue
         if (cid, skey) not in fm_seen_s:
             fm_seen_s.add((cid, skey))
             seasons.append({
@@ -734,6 +755,10 @@ def extract_p1_backbone_live(
         if not r["kickoff"]:
             continue
         cid, skey = str(r["cid"]), str(r["skey"])
+        if cid in fm_skipped_cids:
+            continue
+        if config.exclude_female_scope and _is_female_row(r["gender"], r["hname"], r["aname"]):
+            continue
         if (cid, skey) not in fm_seen_s:
             fm_seen_s.add((cid, skey))
             seasons.append({
@@ -858,6 +883,8 @@ def extract_p1_backbone_live(
     espn_seen_c, espn_seen_s = set(), set()
     for r in espn_rows:
         slug = str(r["slug"])
+        if config.exclude_female_scope and _is_female_row(None, slug, r["hname"], r["aname"]):
+            continue
         if slug not in espn_seen_c:
             espn_seen_c.add(slug)
             comps.append({
@@ -909,8 +936,12 @@ def extract_p1_backbone_live(
         """,
         ["cid", "league", "cname", "youth"],
     )
+    fb_skipped_cids: set[str] = set()
     for r in fb_comp_rows:
         cid = str(r["cid"])
+        if config.exclude_female_scope and _is_female_row(None, r["cname"], r["league"]):
+            fb_skipped_cids.add(cid)
+            continue
         comps.append({
             "source_system": "fbref", "source_competition_id": cid,
             "competition_name": r["cname"] or r["league"] or cid, "country_raw": None,
@@ -939,6 +970,10 @@ def extract_p1_backbone_live(
         if not r["hid"] or not r["aid"] or not r["mdate"]:
             continue
         cid = str(r["cid"])
+        if cid in fb_skipped_cids:
+            continue
+        if config.exclude_female_scope and _is_female_row(None, r["league"], r["hname"], r["aname"]):
+            continue
         sid = str(r["sid"] or r["season"] or "")
         if (cid, sid) not in fb_seen_s:
             fb_seen_s.add((cid, sid))
@@ -979,8 +1014,12 @@ def extract_p1_backbone_live(
         """,
         ["cid", "name", "country", "ctype", "gender", "ttype", "age", "canon"],
     )
+    tm_skipped_cids: set[str] = set()
     for r in tm_comp_rows:
         cid = str(r["cid"])
+        if config.exclude_female_scope and _is_female_row(r["gender"], r["name"]):
+            tm_skipped_cids.add(cid)
+            continue
         comps.append({
             "source_system": "transfermarkt", "source_competition_id": cid,
             "competition_name": r["name"] or cid, "country_raw": r["country"],
@@ -998,6 +1037,8 @@ def extract_p1_backbone_live(
         ["cid", "eid", "slug", "fmt", "sdate", "edate"],
     )
     for r in tm_ed_rows:
+        if str(r["cid"]) in tm_skipped_cids:
+            continue
         seasons.append({
             "source_system": "transfermarkt", "source_competition_id": str(r["cid"]),
             "source_season_id": str(r["eid"]), "raw_season": str(r["slug"] or r["eid"]),
@@ -1021,6 +1062,8 @@ def extract_p1_backbone_live(
     )
     tm_club_meta = {str(r["club_id"]): r for r in tm_club_rows}
     for r in tm_sq_rows:
+        if str(r["cid"]) in tm_skipped_cids:
+            continue
         club_id = str(r["club_id"])
         cm = tm_club_meta.get(club_id, {})
         _add_team(
@@ -1774,7 +1817,14 @@ def extract_p3_asymmetric_live(
     out_dir.mkdir(parents=True, exist_ok=True)
     con = store.con
 
-    min_date_row = con.execute("SELECT MIN(match_date_utc) FROM canonical_match").fetchone()
+    min_date_row = con.execute(
+        """
+        SELECT MIN(cm.match_date_utc)
+        FROM canonical_match cm
+        JOIN entity e ON e.entity_id = cm.match_entity_id
+        WHERE e.status IN ('active', 'provisional')
+        """
+    ).fetchone()
     min_dt = parse_iso_date(min_date_row[0]) if min_date_row and min_date_row[0] else None
     clubelo_since = (min_dt - timedelta(days=7)).isoformat() if min_dt else "2025-03-01"
 

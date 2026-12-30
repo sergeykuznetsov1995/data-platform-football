@@ -574,10 +574,12 @@ def load_p4a_scope_from_store(store: IdentityStore) -> dict[str, Any]:
         is_neutral, stratum, tags_json,
     ) in store.con.execute(
         """
-        SELECT match_entity_id, competition_entity_id, season_entity_id,
-               home_team_entity_id, away_team_entity_id, match_date_utc,
-               is_neutral_venue, stratum, edge_case_tags_json
-        FROM canonical_match
+        SELECT cm.match_entity_id, cm.competition_entity_id, cm.season_entity_id,
+               cm.home_team_entity_id, cm.away_team_entity_id, cm.match_date_utc,
+               cm.is_neutral_venue, cm.stratum, cm.edge_case_tags_json
+        FROM canonical_match cm
+        JOIN entity e ON e.entity_id = cm.match_entity_id
+        WHERE e.status IN ('active', 'provisional')
         """
     ).fetchall():
         tags: list[str] = []
@@ -602,8 +604,10 @@ def load_p4a_scope_from_store(store: IdentityStore) -> dict[str, Any]:
     team_club_map: dict[str, dict[str, Any]] = {}
     for tid, cid, tkind, gender, age_group, ccode in store.con.execute(
         """
-        SELECT team_entity_id, club_entity_id, team_kind, gender, age_group, country_code
-        FROM club_team
+        SELECT ct.team_entity_id, ct.club_entity_id, ct.team_kind, ct.gender, ct.age_group, ct.country_code
+        FROM club_team ct
+        JOIN entity e ON e.entity_id = ct.team_entity_id
+        WHERE e.status IN ('active', 'provisional')
         """
     ).fetchall():
         team_club_map[str(tid)] = {
