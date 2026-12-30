@@ -293,3 +293,43 @@ def test_batching_manifest_store_uses_commit_lock_around_flush():
     store.upsert(rec)
     store.flush()
     assert events == [("lock_enter", 0), ("upsert_many", 1)]
+
+
+def test_adaptive_capture_retries_camoufox_after_failed_fallback_warm():
+    from scrapers.sofascore.camoufox_capture import ProxyConnectivityError
+
+    limiter = safari_capture.SafariAdaptiveRateLimiter(120)
+    safari = _FakeCapture(
+        [{"status": 403, "json": None, "challenge": False, "body": b"forbidden", "headers": {}}],
+        used_browser=False,
+    )
+    attempts = []
+
+    class _FlakyCamoufox(_FakeCapture):
+        def warm_exact_json(self, nav_url: str):
+            attempts.append(nav_url)
+            if len(attempts) == 1:
+                raise ProxyConnectivityError("dead exit")
+            super().warm_exact_json(nav_url)
+
+    def _camoufox_factory(**kw):
+        return _FlakyCamoufox(
+            [{"status": 200, "json": {"ok": 2}, "challenge": False, "body": b'{"ok":2}', "headers": {}}],
+            used_browser=True,
+        )
+
+    adaptive = safari_capture.SofascoreAdaptiveCapture(
+        proxy={"server": "http://gw:8080"},
+        rate_limiter_obj=limiter,
+        safari_factory=lambda **kw: safari,
+        camoufox_factory=_camoufox_factory,
+    )
+    with adaptive:
+        adaptive.warm_exact_json("https://www.sofascore.com/")
+        with pytest.raises(ProxyConnectivityError):
+            adaptive.fetch_api_json("/api/v1/event/7")
+        rec = adaptive.fetch_api_json("/api/v1/event/7")
+    assert rec["status"] == 200
+    assert len(attempts) == 2
+    assert adaptive.used_browser is True
+    assert safari.exited is True

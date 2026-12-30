@@ -462,10 +462,13 @@ class SofascoreAdaptiveCapture:
             self._camoufox.warm_exact_json(self._warm_url)
         elif self._safari is not None:
             self._safari.warm_exact_json(self._warm_url)
+        else:
+            self._ensure_camoufox(warm=True)
 
     def fetch_api_json(self, path: str) -> Optional[dict]:
-        if self._camoufox is not None:
-            rec = self._camoufox.fetch_api_json(path)
+        if self._camoufox is not None or self._safari is None:
+            camoufox = self._ensure_camoufox(warm=self._camoufox is None)
+            rec = camoufox.fetch_api_json(path)
             if isinstance(rec, Mapping) and rec.get("status") == 429:
                 self._step_down_limiter()
             return rec
