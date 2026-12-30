@@ -49,6 +49,10 @@
 
 ## 4. Откат
 
-- Пауза `dag_identity_daily` → остановка `identity-airflow-scheduler` (`docker compose -p identity-airflow stop airflow-scheduler`).
+- В режиме Airflow: пауза `dag_identity_daily` → остановка `identity-airflow-scheduler` (`docker compose -p identity-airflow stop airflow-scheduler`).
+- В режиме systemd-таймера (Этап 3, без 24/7 `metadb`/`scheduler`):
+  - включение/выкат выполняется через `deploy/watchdog/stage3_timers_cutover.sh --apply --contour identity` (сохраняет старые контейнеры и том `identity_airflow_pgdata`);
+  - откат одной командой: `bash deploy/watchdog/stage3_timers_cutover.sh --rollback --contour identity` (отключает `dpf-identity-daily.timer` и снова поднимает `identity-airflow-metadb` + `identity-airflow-scheduler`);
+  - квитанция последнего запуска пишется в `/var/lib/dpf/identity/monitoring/timer_last.json` (сухие прогоны — отдельно в `timer_last_dryrun.json`).
 - Общий Airflow, `silver.xref_*`, `gold.*` и 7 ядер Серебра не затрагиваются и продолжают работу.
 - Ручные решения всегда сохраняются в `/var/lib/dpf/identity/human_backup` (JSONL + SHA-256 манифест) и переживают полную пересборку.

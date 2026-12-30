@@ -1475,6 +1475,140 @@ def collect_control_plane(now: datetime, server_card: dict[str, Any]) -> dict[st
     }
 
 
+def _read_json_safe(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _systemctl_is_enabled(unit: str) -> str:
+    rc, out, _ = run_cmd(["systemctl", "is-enabled", unit], timeout=5)
+    state = (out or "").strip().splitlines()[0] if (out or "").strip() else ""
+    if state:
+        return state
+    return "missing" if rc != 0 else "enabled"
+
+
+def collect_timer_contours(
+    now: datetime,
+    all_containers: dict[str, dict[str, Any]] | None = None,
+    *,
+    identity_monitoring_dir: Path = Path("/var/lib/dpf/identity/monitoring"),
+    sofifa_logs_dir: Path = Path("/var/lib/dpf/sofifa/logs"),
+    unit_state_fn: Any = None,
+) -> list[dict[str, Any]]:
+    """Zero-Trino status for one-shot systemd timer contours (identity & sofifa)."""
+    check_unit = unit_state_fn or _systemctl_is_enabled
+    containers = all_containers or {}
+    cards: list[dict[str, Any]] = []
+
+    # 1. Identity (daily entity resolution)
+    id_timer = check_unit("dpf-identity-daily.timer")
+    id_timer_enabled = id_timer in ("enabled", "enabled-runtime")
+    id_legacy_running = (containers.get("identity-airflow-scheduler") or {}).get("status") == "running"
+    id_last = _read_json_safe(identity_monitoring_dir / "timer_last.json")
+    id_metrics = _read_json_safe(identity_monitoring_dir / "latest.json")
+    id_meta: list[str] = [
+        f"Режим: {'таймер' if id_timer_enabled else ('Airflow 24/7' if id_legacy_running else 'выключен')}",
+    ]
+    id_invariants_ok = ((id_metrics or {}).get("invariants") or {}).get("all_ok")
+    id_cb_ok = ((id_metrics or {}).get("lifecycle") or {}).get("circuit_breaker_ok")
+    id_entities = ((id_metrics or {}).get("lifecycle") or {}).get("active_entities_total")
+    id_open_q = ((id_metrics or {}).get("review_queue") or {}).get("open_total")
+    if id_entities is not None:
+        id_meta.append(f"Сущностей: {id_entities}")
+    if id_open_q is not None:
+        id_meta.append(f"Очередь: {id_open_q}")
+    id_ts = parse_iso_utc((id_last or {}).get("finished_at_utc")) or parse_iso_utc(
+        (id_metrics or {}).get("generated_at_utc")
+    )
+    if id_ts is not None:
+        id_meta.append(f"Последний прогон: {fmt_msk(id_ts)}")
+    if (id_last or {}).get("status") == "failed":
+        id_level = "red"
+        id_step = str((id_last or {}).get("failed_step") or "")
+        id_summary = f"Сбой таймера identity (шаг: {id_step or 'неизвестно'})"
+    elif id_invariants_ok is False or id_cb_ok is False:
+        id_level = "red"
+        id_summary = "Нарушен инвариант или сработал предохранитель identity"
+    elif not id_timer_enabled and not id_legacy_running:
+        id_level = "pause"
+        id_summary = "Таймер и планировщик выключены (0 МБ RAM)"
+    elif id_ts is None:
+        id_level = "yellow"
+        id_summary = "Нет свежего отчёта о прогоне identity"
+    elif (now - id_ts) > timedelta(hours=36):
+        id_level = "yellow"
+        id_summary = "Последний прогон identity старше 36 ч"
+    else:
+        id_level = "green"
+        id_summary = "Штатно (суточный цикл в норме)"
+    cards.append(
+        {
+            "id": "timer_identity",
+            "title": "Identity (суточная склейка)",
+            "level": id_level,
+            "summary": id_summary,
+            "meta": id_meta,
+            "timer_state": id_timer,
+        }
+    )
+
+    # 2. SoFIFA v2 (rare collection, disabled by default)
+    sf_timer = check_unit("dpf-sofifa-collect.timer")
+    sf_timer_enabled = sf_timer in ("enabled", "enabled-runtime")
+    sf_legacy_running = (containers.get("sofifa-airflow-scheduler") or {}).get("status") == "running"
+    sf_last = _read_json_safe(sofifa_logs_dir / "timer_last.json")
+    sf_ts = parse_iso_utc((sf_last or {}).get("finished_at_utc"))
+    sf_meta: list[str] = [
+        f"Режим: {'таймер' if sf_timer_enabled else ('Airflow 24/7 (пауза)' if sf_legacy_running else 'выключен (0 МБ RAM)')}",
+    ]
+    if sf_ts is not None:
+        sf_meta.append(f"Последний прогон: {fmt_msk(sf_ts)}")
+    if sf_timer_enabled and (sf_last or {}).get("status") == "failed":
+        sf_level = "red"
+        sf_summary = "Сбой последнего запуска таймера SoFIFA v2"
+    elif not sf_timer_enabled:
+        sf_level = "pause"
+        sf_summary = (
+            "Планировщик 24/7 ещё запущен (ожидает перевода на таймер)"
+            if sf_legacy_running
+            else "Таймер выключен (0 МБ RAM в простое)"
+        )
+    elif sf_ts is None or (now - sf_ts) > timedelta(days=9):
+        sf_level = "yellow"
+        sf_summary = "Нет свежего успешного запуска SoFIFA v2 (> 9 дн.)"
+    else:
+        sf_level = "green"
+        sf_summary = "Штатно (недельный цикл в норме)"
+    cards.append(
+        {
+            "id": "timer_sofifa",
+            "title": "SoFIFA v2 (редкий сбор)",
+            "level": sf_level,
+            "summary": sf_summary,
+            "meta": sf_meta,
+            "timer_state": sf_timer,
+        }
+    )
+    return cards
+
+
+def render_timer_contours_html(timer_contours: list[dict[str, Any]] | None) -> str:
+    if not timer_contours:
+        return ""
+    cards_html = "\n".join(render_card_html(c) for c in timer_contours)
+    return f"""
+    <div class="section-label">Редкие контуры (systemd-таймеры)</div>
+    <section class="grid">
+      {cards_html}
+    </section>"""
+
+
 def collect_snapshot(now: datetime | None = None) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     needed_containers = sorted(
@@ -1490,6 +1624,8 @@ def collect_snapshot(now: datetime | None = None) -> dict[str, Any]:
             "espn-live-airflow-metadb-1",
             "transfermarkt-airflow-metadb",
             "transfermarkt_gw",
+            "identity-airflow-scheduler",
+            "sofifa-airflow-scheduler",
         }
     )
     all_containers = inspect_containers(needed_containers)
@@ -1617,7 +1753,8 @@ def collect_snapshot(now: datetime | None = None) -> dict[str, Any]:
         ),
     ]
 
-    cards = [server_card, *sites]
+    timer_contours = collect_timer_contours(now, all_containers)
+    cards = [server_card, *sites, *timer_contours]
     counts = {
         "green": sum(1 for c in cards if c["level"] == "green"),
         "yellow": sum(1 for c in cards if c["level"] in ("yellow", "pause")),
@@ -1636,6 +1773,7 @@ def collect_snapshot(now: datetime | None = None) -> dict[str, Any]:
         "counts": counts,
         "server": server_card,
         "sites": sites,
+        "timer_contours": timer_contours,
         "control_plane": control_plane,
         "proxy_spend": proxy_spend,
     }
@@ -1819,6 +1957,7 @@ def render_html(snapshot: dict[str, Any]) -> str:
     gen_epoch = int(snapshot["generated_epoch"])
     server_html = render_card_html(snapshot["server"], is_server=True)
     sites_html = "\n".join(render_card_html(s) for s in snapshot["sites"])
+    timer_html = render_timer_contours_html(snapshot.get("timer_contours"))
     control_html = render_control_plane_html(snapshot.get("control_plane"))
     proxy_html = render_proxy_spend_html(snapshot.get("proxy_spend"))
 
@@ -2059,6 +2198,7 @@ def render_html(snapshot: dict[str, Any]) -> str:
     <section class="grid">
       {sites_html}
     </section>
+    {timer_html}
     {control_html}
     {proxy_html}
   </div>

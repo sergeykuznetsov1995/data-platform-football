@@ -1,0 +1,92 @@
+# One-shot runner for SoFIFA v2 Bronze (Stage 3, zero 24/7 metadb/scheduler).
+# Zero-Trino & Zero-Proxy invariants identical to airflow.compose.yaml.
+name: sofifa-oneshot
+
+x-sf-logging: &sf-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+services:
+  sofifa-runner:
+    image: ${SOFIFA_AIRFLOW_IMAGE:?set the pinned SoFIFA Airflow image}
+    shm_size: '512m'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID, SYS_PTRACE]
+    logging: *sf-logging
+    restart: "no"
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 512M
+    memswap_limit: 4608M
+    environment:
+      PYTHONPATH: /opt/airflow:/opt/airflow/dags
+      # Zero-Trino Iceberg write path: Lakekeeper REST + SeaweedFS S3 (via dp-storage).
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3 access key}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3 secret key}
+      S3_ENDPOINT: ${SOFIFA_S3_ENDPOINT:-seaweedfs:8333}
+      S3_SCHEME: ${SOFIFA_S3_SCHEME:-http}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE:?set warehouse bucket}
+      ICEBERG_REST_WAREHOUSE: ${ICEBERG_REST_WAREHOUSE:-football}
+      ICEBERG_REST_URI: ${ICEBERG_REST_URI:-http://lakekeeper:8181/catalog}
+      SOFIFA_V2_RAW_ROOT: /opt/airflow/raw
+      SOFIFA_V2_CHECKPOINT_ROOT: /opt/airflow/checkpoints
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      ALERT_ENV: sofifa-oneshot
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+    volumes:
+      - type: bind
+        source: ${SOFIFA_RELEASE_ROOT:?set the absolute frozen SoFIFA release root}/dags
+        target: /opt/airflow/dags
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SOFIFA_RELEASE_ROOT:?set the absolute frozen SoFIFA release root}/scrapers
+        target: /opt/airflow/scrapers
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SOFIFA_RELEASE_ROOT:?set the absolute frozen SoFIFA release root}/scripts
+        target: /opt/airflow/scripts
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SOFIFA_RELEASE_ROOT:?set the absolute frozen SoFIFA release root}/configs
+        target: /opt/airflow/configs
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SOFIFA_RUNTIME_DIR:?set the durable SoFIFA runtime directory}/logs
+        target: /opt/airflow/logs
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SOFIFA_RUNTIME_DIR:?set the durable SoFIFA runtime directory}/raw
+        target: /opt/airflow/raw
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SOFIFA_RUNTIME_DIR:?set the durable SoFIFA runtime directory}/checkpoints
+        target: /opt/airflow/checkpoints
+        bind:
+          create_host_path: false
+    networks:
+      - dp-storage
+
+networks:
+  dp-storage:
+    external: true
+    name: dp-storage

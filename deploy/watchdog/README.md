@@ -16,6 +16,8 @@
 | `pin_cpus.sh` | `/root/watchdog/pin_cpus.sh` | `2,12,22,32,42,52 * * * *` | Гибкие веса CPU на все 16 ядер (`2048`/`1024`/`256`, откат `--legacy-pin`) |
 | `night_runner.sh` | `/root/watchdog/night_runner.sh` | `04:15 UTC` (`07:15 МСК`) | Ночной прогон компакции Bronze (состояние в `/var/lib/dpf/watchdog/night-runner`) |
 | `stage2_cutover.sh` | Запускается вручную с `--check`/`--apply` | Разовое переключение Этапа 2 | Отвязка живых служб и cron от `.local/` + перевод на гибкие веса CPU |
+| `stage3_timers_cutover.sh` | Запускается вручную с `--check`/`--apply`/`--rollback` | Переключение Этапа 3 | Перевод `identity-airflow` и `sofifa-airflow` на разовые systemd-таймеры с откатом |
+| `audit_local_cleanup.py` | Запускается вручную (строго read-only) | Аудит перед уборкой | Классификация `.local/tasks/`, остановленных контейнеров и `worktrees` |
 | `acceptance_stale_check.py` | `/root/watchdog/acceptance_stale_check.py` | Временно выключен в cron | Проверка зависших приёмок |
 | `platform_backup.sh` | `/root/watchdog/platform_backup.sh` | `20:10 UTC` (`23:10 МСК`) | Ночной полный бэкап БД, filer, метаданных Iceberg и конфигов |
 | `platform_backup_metadata.py` | `/root/watchdog/platform_backup_metadata.py` | Помощник `platform_backup.sh` / `restore_drill` | Обход метаданных Iceberg с ограниченной распаковкой gzip |

@@ -82,6 +82,15 @@ bash /opt/sofifa/releases/release-<old-sha8>/deploy/sofifa/deploy.sh /opt/sofifa
 bash /opt/sofifa/releases/release-<old-sha8>/deploy/sofifa/postdeploy_checks.sh
 ```
 
+### Режим разового запуска по systemd-таймеру (Этап 3, 0 МБ RAM в простое)
+
+Файлы `deploy/sofifa/oneshot.compose.yaml`, `run_oneshot.sh`, `dpf-sofifa-collect.{service,timer}`
+заменяют круглосуточную пару `sofifa-airflow-scheduler` + `sofifa-airflow-metadb`.
+Таймер `dpf-sofifa-collect.timer` (`Sun 05:20 UTC` / `08:20 МСК`) **остаётся выключенным**
+до отдельного допуска расписания (Волна 4.1). Старый `airflow.compose.yaml` и том
+`sofifa_airflow_pgdata` сохраняются для отката одной командой:
+`bash deploy/watchdog/stage3_timers_cutover.sh --rollback --contour sofifa`.
+
 ### Проверка состояния за 2 минуты (read-only)
 
 ```bash
