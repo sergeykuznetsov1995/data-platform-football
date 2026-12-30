@@ -86,6 +86,10 @@ _MAX_FETCH_ATTEMPTS = 8
 # A 403/405/429 is worth another exit, but not the full ladder: a source that means
 # it will say so from every exit, and each try burns one.
 _MAX_BLOCKED_ATTEMPTS = 4
+_CEAPI_JITTER_MAX_SECONDS = 1.5
+_WAF_CHALLENGE_BACKOFF_SECONDS = 6.0
+_WAF_CHALLENGE_BACKOFF_JITTER_SECONDS = 3.0
+_DEFAULT_MAX_WEB_REQUESTS_PER_SESSION = 150
 
 # The proxy promotes an aged backfill ticket after 55 seconds and retains a
 # pending ticket for 90 seconds.  Keep the caller's bounded polling window
@@ -947,6 +951,7 @@ class TransfermarktHttpClient:
         monotonic_fn: Callable[[], float] = time.monotonic,
         request_deadline_monotonic: Optional[float] = None,
         attempt_ordinal_base: int = 0,
+        max_web_requests_per_session: int = _DEFAULT_MAX_WEB_REQUESTS_PER_SESSION,
     ) -> None:
         if lease_provider is not None and (proxy_manager is not None or proxy):
             raise ValueError(
@@ -1010,6 +1015,8 @@ class TransfermarktHttpClient:
 
         self._client = None
         self._session_id: Optional[str] = None
+        self._session_headers: Optional[Dict[str, str]] = None
+        self._max_web_requests_per_session = max(1, int(max_web_requests_per_session))
         self._requests_by_session: Dict[str, int] = {}
         self._proxy_obj = None
         self._avoid_proxy_key: Optional[str] = None
@@ -1274,6 +1281,7 @@ class TransfermarktHttpClient:
             identifier, version = browser_profile(self._lease.stream_id)
             headers['User-Agent'] = headers['User-Agent'].replace('Chrome/133.', f'Chrome/{version}.')
             headers['Sec-CH-UA'] = headers['Sec-CH-UA'].replace('v="133"', f'v="{version}"')
+        self._session_headers = dict(headers)
         if self._client_factory is not None:
             return self._client_factory(
                 proxy=proxy_url,
@@ -1423,6 +1431,46 @@ class TransfermarktHttpClient:
             and self._traffic_ledger.remaining_hard_bytes > remaining
         )
 
+    @staticmethod
+    def _is_ceapi_xhr_url(url: str) -> bool:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        return (
+            bool(host)
+            and host != "tmapi.transfermarkt.technology"
+            and parsed.path.startswith("/ceapi/")
+        )
+
+    def _request_headers(self, url: str) -> Optional[Dict[str, str]]:
+        if not self._is_ceapi_xhr_url(url):
+            return None
+        parsed = urlsplit(url)
+        headers = dict(self._session_headers or DEFAULT_HEADERS)
+        headers.pop("Upgrade-Insecure-Requests", None)
+        scheme = parsed.scheme or "https"
+        netloc = parsed.netloc or "www.transfermarkt.com"
+        headers.update({
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"{scheme}://{netloc}/",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        })
+        return headers
+
+    def _web_session_near_request_cap(self, url: str) -> bool:
+        if self._lease is None or self._session_id is None:
+            return False
+        host = (urlsplit(url).hostname or "").lower()
+        if host == "tmapi.transfermarkt.technology":
+            return False
+        if self._traffic_ledger.remaining_hard_bytes <= 0:
+            return False
+        return (
+            self._requests_by_session.get(self._session_id, 0)
+            >= self._max_web_requests_per_session
+        )
+
     def _has_alternate_proxy(self, proxy_obj) -> bool:
         if self._lease_provider is not None:
             return self._traffic_ledger.remaining_hard_bytes > 0
@@ -1447,6 +1495,7 @@ class TransfermarktHttpClient:
         client = self._client
         self._client = None
         self._session_id = None
+        self._session_headers = None
         self._proxy_obj = None
         if client is not None:
             try:
@@ -2033,8 +2082,13 @@ class TransfermarktHttpClient:
             )
         return redact_sensitive(problem) if problem else None
 
-    def _backoff(self, attempt: int) -> None:
-        delay = (0.5 * (2 ** max(0, attempt - 1))) + (0.25 * self._random())
+    def _backoff(self, attempt: int, *, waf_challenge: bool = False) -> None:
+        if waf_challenge:
+            delay = (
+                _WAF_CHALLENGE_BACKOFF_SECONDS * (2 ** max(0, attempt - 1))
+            ) + (_WAF_CHALLENGE_BACKOFF_JITTER_SECONDS * float(self._random()))
+        else:
+            delay = (0.5 * (2 ** max(0, attempt - 1))) + (0.25 * self._random())
         self._request_timeout(extra_seconds=delay)
         self._sleep(delay)
 
@@ -2361,6 +2415,7 @@ class TransfermarktHttpClient:
             self._request_timeout()
             proxy_status = ""
             proxy_upstream_status = None
+            waf_challenge_retry = False
             self._check_request_budget()
             self._check_decoded_budget(before_request=True)
             self._check_provider_budget(retry=attempt > 1)
@@ -2386,7 +2441,11 @@ class TransfermarktHttpClient:
                 client, proxy_obj = self._ensure_client(
                     url=url, label=label, context=context, retry=attempt > 1,
                 )
-                if self._lease_expiring() or self._lease_near_byte_cap():
+                if (
+                    self._lease_expiring()
+                    or self._lease_near_byte_cap()
+                    or self._web_session_near_request_cap(url)
+                ):
                     # Planned rotation right before I/O: rate-limit and
                     # permit waits (up to 65 s) can outlast the lease
                     # remainder.  Permits are bound to the run and request,
@@ -2407,9 +2466,18 @@ class TransfermarktHttpClient:
                             "planned lease rotation failed: "
                             f"{redact_sensitive(exc)}"
                         ) from exc
+                req_headers = self._request_headers(url)
+                if req_headers is not None and attempt == 1:
+                    jitter = _CEAPI_JITTER_MAX_SECONDS * float(self._random())
+                    if jitter > 0.0:
+                        self._request_timeout(extra_seconds=jitter)
+                        self._sleep(jitter)
+                request_kwargs: Dict[str, Any] = {"timeout": self._request_timeout()}
+                if req_headers is not None:
+                    request_kwargs["headers"] = req_headers
                 resp = client.get(
                     url,
-                    timeout=self._request_timeout(),
+                    **request_kwargs,
                 )
                 elapsed = self._monotonic() - started
                 attempt_duration_for_endpoint += elapsed
@@ -2675,6 +2743,7 @@ class TransfermarktHttpClient:
                         and self._has_alternate_proxy(proxy_obj)
                         and attempt < min(attempts_cap, 2)
                     )
+                    waf_challenge_retry = is_challenge and retry_allowed
                     error_type = (
                         ErrorType.CLOUDFLARE.value
                         if is_challenge else ErrorType.UNKNOWN.value
@@ -2692,6 +2761,7 @@ class TransfermarktHttpClient:
                         and self._has_alternate_proxy(proxy_obj)
                         and attempt < min(attempts_cap, 2)
                     )
+                    waf_challenge_retry = retry_allowed
                 elif status_code == 404:
                     # A missing route/player is not proof that an existing
                     # career/history collection is authoritatively empty.
@@ -2804,6 +2874,8 @@ class TransfermarktHttpClient:
                             # The source is held, not just this exit: another
                             # exit would only spend its permit on the hold.
                             retry_allowed = False
+                        elif retry_allowed:
+                            waf_challenge_retry = True
                 if not proxy_success:
                     self._avoid_on_next_client(proxy_obj)
                     self._discard_failed_transport(label=label)
@@ -2934,7 +3006,7 @@ class TransfermarktHttpClient:
                 last_error,
                 proxy_status,
             )
-            self._backoff(attempt)
+            self._backoff(attempt, waf_challenge=waf_challenge_retry)
 
         total_duration = self._monotonic() - endpoint_started
         self._record_duration_overhead(

@@ -707,7 +707,7 @@ def build_targeted_refresh_plan(
         )
     else:
         need_mv = bool(
-            reasons & {"market_value_changed", "club_changed", "new_player"}
+            reasons & {"market_value_changed", "new_player"}
         ) and pid not in FENCED_MV_PLAYER_IDS
         need_transfers = bool(
             reasons & {"club_changed", "new_player"}
@@ -1112,7 +1112,7 @@ def build_live_client(
         raw_store=RawResponseStore.from_env(),
         require_raw_store=True,
         rate_limiter=RateLimiter(
-            max_requests=rate_max_requests, window_seconds=60, burst_size=1
+            max_requests=rate_max_requests, window_seconds=60, burst_size=3
         ),
         lease_metadata={
             "dag_id": os.getenv("TM_DAG_ID", "").strip() or "dag_ingest_transfermarkt",
