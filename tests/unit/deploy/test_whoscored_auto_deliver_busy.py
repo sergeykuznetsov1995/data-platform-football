@@ -50,6 +50,9 @@ class Stand:
         git(self.source, "init", "-q", "-b", "master")
         files = {
             "deploy/whoscored/auto_deliver.sh": text,
+            "deploy/whoscored/safe_auto_deliver_guard.py": (
+                ROOT / "deploy/whoscored/safe_auto_deliver_guard.py"
+            ).read_text(encoding="utf-8"),
             "deploy/whoscored/airflow.compose.yaml": "image: data-platform-airflow:test\n",
             "dags/dag_ingest_whoscored.py": "VERSION = 1\n",
             "dags/dag_backfill_whoscored.py": "VERSION = 1\n",

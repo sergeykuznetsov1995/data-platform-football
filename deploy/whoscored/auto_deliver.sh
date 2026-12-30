@@ -118,7 +118,8 @@ def parse_ts(raw):
     if not re.fullmatch(TS_RE, raw):
         fail("invalid timestamp")
     try:
-        at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        normalized = re.sub(r"([+-][0-2][0-9])$", r"\1:00", raw.replace("Z", "+00:00"))
+        at = datetime.fromisoformat(normalized)
         if at.tzinfo is not None:
             at = at.astimezone(timezone.utc).replace(tzinfo=None)
         return at
@@ -328,6 +329,7 @@ check_github_ci() {
   CI_REASON=""
   if [ -z "$gh_repo" ]; then
     remote_url=$(g remote get-url origin 2>/dev/null || true)
+    remote_url="${remote_url%/}"
     if [[ "$remote_url" =~ github\.com[:/]([^/]+/[^/]+?)(\.git)?$ ]]; then
       gh_repo="${BASH_REMATCH[1]}"
     else
@@ -338,7 +340,7 @@ check_github_ci() {
     CI_REASON="gh CLI не найден"
     return 12
   fi
-  if ! api_out=$(timeout 20 gh api "repos/$gh_repo/commits/$SHA/check-runs?per_page=100" 2>/dev/null); then
+  if ! api_out=$(timeout 20 gh api "repos/$gh_repo/commits/$SHA/check-runs?filter=latest&per_page=100" 2>/dev/null); then
     CI_REASON="GitHub API недоступен для $gh_repo"
     return 12
   fi
@@ -354,9 +356,25 @@ runs = data.get("check_runs")
 if not isinstance(runs, list):
     print("нет check_runs в ответе GitHub API")
     sys.exit(12)
+total_count = data.get("total_count")
+if isinstance(total_count, int) and not isinstance(total_count, bool) and total_count > len(runs):
+    print("ответ check_runs неполный (пагинация)")
+    sys.exit(12)
+latest = {}
+for r in runs:
+    if not isinstance(r, dict):
+        continue
+    app = r.get("app")
+    app_id = app.get("id") if isinstance(app, dict) else None
+    key = (app_id, str(r.get("name") or "?"))
+    rank = (int(r.get("id") or 0), str(r.get("started_at") or ""))
+    prev = latest.get(key)
+    if prev is None or rank >= prev[0]:
+        latest[key] = (rank, r)
+latest_runs = [pair[1] for pair in latest.values()]
 failed = sorted({
     str(r.get("name") or "?")
-    for r in runs
+    for r in latest_runs
     if r.get("status") == "completed" and r.get("conclusion") in BAD
 })
 if failed:
@@ -366,14 +384,14 @@ unit_ok = any(
     r.get("name") == "unit-suite"
     and r.get("status") == "completed"
     and r.get("conclusion") == "success"
-    for r in runs
+    for r in latest_runs
 )
 if not unit_ok:
     print("unit-suite ещё не завершён успехом")
     sys.exit(12)
 pending = sorted({
     str(r.get("name") or "?")
-    for r in runs
+    for r in latest_runs
     if r.get("name") != "nightly-unit-suite" and r.get("status") != "completed"
 })
 if pending:
@@ -384,9 +402,9 @@ if pending:
 }
 
 # Классификация Safe Auto-Deliver ($ACC..$SHA): 0 — AUTO_SAFE / NO_SOURCE_CHANGES,
-# 10 — NEEDS_OWNER (пишет GUARD_JSON и GUARD_REASONS), 2 — ошибка.
+# 10 — NEEDS_OWNER (пишет GUARD_JSON и GUARD_REASONS), 2 — ошибка (fail-closed).
 run_safe_guard() {
-  local self_dir guard_script="" rc=0
+  local self_dir guard_script="" err_file="" rc=0
   GUARD_JSON=""
   GUARD_REASONS=""
   self_dir=$(dirname "$SELF")
@@ -396,23 +414,16 @@ run_safe_guard() {
       return 2
     fi
     guard_script="$WHOSCORED_SAFE_GUARD"
-  elif [ -f "$SRC/deploy/whoscored/safe_auto_deliver_guard.py" ]; then
-    guard_script="$SRC/deploy/whoscored/safe_auto_deliver_guard.py"
   elif [ -f "$self_dir/safe_auto_deliver_guard.py" ]; then
     guard_script="$self_dir/safe_auto_deliver_guard.py"
-  fi
-  if [ -n "$guard_script" ]; then
-    GUARD_JSON=$(python3 "$guard_script" --repo "$SRC" --prod-sha "$ACC" --target-sha "$SHA" --json 2>/dev/null) || rc=$?
-  elif g cat-file -e "$SHA:deploy/whoscored/safe_auto_deliver_guard.py" 2>/dev/null; then
-    GUARD_JSON=$(g show "$SHA:deploy/whoscored/safe_auto_deliver_guard.py" | python3 - --repo "$SRC" --prod-sha "$ACC" --target-sha "$SHA" --json 2>/dev/null) || rc=$?
+  elif [ -f "$SRC/deploy/whoscored/safe_auto_deliver_guard.py" ]; then
+    guard_script="$SRC/deploy/whoscored/safe_auto_deliver_guard.py"
   else
-    if ! g diff --quiet "$ACC" "$SHA" -- "$AF_COMPOSE" "$GW_COMPOSE"; then
-      GUARD_REASONS="deploy_recipe_or_env_change: compose"
-      GUARD_JSON=$(python3 -I -c 'import json,sys; print(json.dumps({"verdict":"NEEDS_OWNER","source":"whoscored","prod_sha":sys.argv[1],"target_sha":sys.argv[2],"source_paths":[],"owner_reasons":["deploy_recipe_or_env_change: compose"]}, ensure_ascii=False))' "$ACC" "$SHA")
-      return 10
-    fi
-    return 0
+    GUARD_REASONS="safe_auto_deliver_guard.py не найден ни рядом с автоматом, ни в $SRC"
+    return 2
   fi
+  err_file=$(mktemp) || { GUARD_REASONS="не удалось создать temp-файл stderr"; return 2; }
+  GUARD_JSON=$(python3 "$guard_script" --repo "$SRC" --prod-sha "$ACC" --target-sha "$SHA" --json 2>"$err_file") || rc=$?
   if [ "$rc" -eq 10 ]; then
     GUARD_REASONS=$(printf '%s' "$GUARD_JSON" | python3 -I -c '
 import json, sys
@@ -423,7 +434,10 @@ except Exception:
     print("см. whoscored-needs-owner.json")
 ' 2>/dev/null)
     [ -n "$GUARD_REASONS" ] || GUARD_REASONS="см. whoscored-needs-owner.json"
+  elif [ "$rc" -ne 0 ]; then
+    GUARD_REASONS=$(head -c 300 "$err_file" 2>/dev/null | tr '\n' ' ')
   fi
+  rm -f "$err_file"
   return "$rc"
 }
 
@@ -534,8 +548,8 @@ if [ -f "$INFLIGHT" ]; then
     BUSY=$(busy_reason); [ -z "$BUSY" ] || { log "приёмка провалена, откат ждёт: $BUSY"; exit 0; }
     auto_rollback "$PREV" "$WHY" "$SHA"
   fi
-  RUN_WINDOW=$(q "select start_date || '|' || coalesce(end_date, now()) from dag_run where dag_id='dag_ingest_whoscored' and run_id='$RID'")
-  [ -n "$RUN_WINDOW" ] && [[ "$RUN_WINDOW" == *"|"* ]] || { log "метабаза не ответила (окно прогона $RID) — приёмка ${SHA:0:12} повторится следующим тиком"; exit 0; }
+  RUN_WINDOW=$(q "select start_date || '|' || end_date from dag_run where dag_id='dag_ingest_whoscored' and run_id='$RID'")
+  [ -n "$RUN_WINDOW" ] && [[ "$RUN_WINDOW" == *"|"* ]] || { log "метабаза не ответила или end_date пуст (окно прогона $RID) — приёмка ${SHA:0:12} повторится следующим тиком"; exit 0; }
   NOW=$(measure "${RUN_WINDOW%|*}" "${RUN_WINDOW#*|}") || { log "Trino не ответил — приёмка ${SHA:0:12} повторится следующим тиком"; exit 0; }
   read -r NM NE NF <<< "$NOW"
   if [ "$NM" -le 0 ] && [ "$NE" -le 0 ]; then
@@ -579,6 +593,7 @@ SHA=$(g rev-parse origin/master) || stop "нет origin/master"
 [ "$CHECK" = 1 ] && log "заметка: --check без fetch — пин по локальному origin/master"
 if [ "$SHA" = "$(cat "$REJECTED" 2>/dev/null)" ]; then log "пин ${SHA:0:12} уже откачен — жду нового коммита master"; exit 0; fi
 if [ "$SHA" = "$ACC" ] || g diff --quiet "$ACC" "$SHA" -- $WS_PATHS; then
+  [ "$CHECK" = 0 ] && rm -f "$NEEDS_OWNER_FILE"
   log "без изменений: пути WhoScored ${ACC:0:12} = ${SHA:0:12}"; exit 0   # каждый час — в журнал не пишем
 fi
 GUARD_RC=0

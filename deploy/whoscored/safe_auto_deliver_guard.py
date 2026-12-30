@@ -18,27 +18,34 @@ _DANGEROUS_DIFF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "version_or_schema_bump",
         re.compile(
-            r"\b(?:PARSER_VERSION|SCHEMA_VERSION|CATALOG_AND_STAGE_FEED_PARSER_VERSIONS|STAGE_XG_FEED_POLICY)\b"
+            r"\b(?:"
+            r"PARSER_VERSION|SCHEMA_VERSION|CATALOG_AND_STAGE_FEED_PARSER_VERSIONS|STAGE_XG_FEED_POLICY|"
+            r"MATCH_AVAILABILITY_VERSION|RAW_MANIFEST_VERSION|RAW_RECEIPT_VERSION|FETCHER_VERSION|"
+            r"STAGE_TEAM_FEED_CATALOG_VERSION|STATE_SCHEMA_VERSION|REPORT_SCHEMA_VERSION"
+            r")\b"
         ),
     ),
     (
         "destructive_dml_or_ddl",
         re.compile(
-            r"\b(?:DROP\s+TABLE|DELETE\s+FROM|TRUNCATE\s+TABLE|TRUNCATE\b|CREATE\s+TABLE|ALTER\s+TABLE|CREATE\s+OR\s+REPLACE\s+VIEW)\b",
+            r"\b(?:DROP\s+TABLE|DELETE\s+FROM|TRUNCATE\s+TABLE|CREATE\s+TABLE|ALTER\s+TABLE|CREATE\s+OR\s+REPLACE\s+VIEW)\b",
             re.IGNORECASE,
         ),
     ),
 )
 _DAG_SCHEDULE_RE = re.compile(
-    r"(?:\b(?:SCHEDULE|schedule|schedule_interval|max_active_runs|is_paused_upon_creation)\s*=|\bingest_scraper_pool\b)"
+    r"(?:\b(?:SCHEDULE|schedule|schedule_interval|max_active_runs|is_paused_upon_creation|pool|CHUNK_MATCH_LIMIT|MAX_WORKERS|ACTIVE_COOLDOWN|IDLE_COOLDOWN)\s*=|\bingest_scraper_pool\b)"
 )
 _SCHEMA_CONTRACT_RE = re.compile(
-    r"(?:\b(?:NestedField|PartitionField|add_column)\s*\(|\b[A-Z0-9_]+_(?:SCHEMA|COLUMNS)\s*=)"
+    r"(?:\b(?:NestedField|PartitionField|add_column)\s*\("
+    r"|\b[A-Z0-9_]+_(?:SCHEMA|COLUMNS|CONTRACTS)\b(?:\s*:\s*[^=]+)?\s*="
+    r"|[\"'][a-zA-Z0-9_]+[\"']\s*:\s*[\"'](?:VARCHAR|BIGINT|INTEGER|BOOLEAN|DOUBLE|DATE|TIMESTAMP(?:\(\d+\))?(?:\s+WITH\s+TIME\s+ZONE)?|VARBINARY|DECIMAL(?:\([^)]+\))?|ARRAY<[^>]+>|MAP<[^>]+>|ROW\([^)]+\))[\"'])"
 )
 _BUDGET_POLICY_PATHS = frozenset(
     {
         "scrapers/whoscored/runtime_limits.py",
         "scrapers/whoscored/trino_budget.py",
+        "scrapers/whoscored/profile_policy.py",
     }
 )
 _SCHEMA_CONTRACT_PATHS = frozenset(
@@ -47,6 +54,12 @@ _SCHEMA_CONTRACT_PATHS = frozenset(
         "scrapers/whoscored/trino.py",
     }
 )
+_LOCAL_SQLITE_STATE_PATHS = frozenset(
+    {
+        "scrapers/whoscored/history_state.py",
+    }
+)
+_ICEBERG_OR_TRINO_RE = re.compile(r"\b(?:iceberg|bronze|silver|trino)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -151,6 +164,12 @@ def classify_diff(
             continue
         joined = "\n".join(changed_lines)
         for label, pattern in _DANGEROUS_DIFF_PATTERNS:
+            if (
+                label == "destructive_dml_or_ddl"
+                and fpath in _LOCAL_SQLITE_STATE_PATHS
+                and not _ICEBERG_OR_TRINO_RE.search(joined)
+            ):
+                continue
             if pattern.search(joined):
                 reasons.append(f"{label}: {fpath}")
         if fpath.startswith("dags/") and _DAG_SCHEDULE_RE.search(joined):

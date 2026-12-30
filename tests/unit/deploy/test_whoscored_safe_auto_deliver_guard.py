@@ -82,6 +82,25 @@ def test_wave1_history_speedup_files_classify_as_auto_safe():
 
 
 @pytest.mark.unit
+def test_local_sqlite_state_and_truncate_comment_do_not_false_positive():
+    diff_text = (
+        "diff --git a/scrapers/whoscored/history_state.py b/scrapers/whoscored/history_state.py\n"
+        "@@ -1,1 +1,3 @@\n"
+        '+    con.execute("CREATE TABLE IF NOT EXISTS runtime_kv (key TEXT PRIMARY KEY)")\n'
+        '+    con.execute("DELETE FROM runtime_kv WHERE expires_at <= ?")\n'
+        "diff --git a/scrapers/whoscored/service.py b/scrapers/whoscored/service.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        "+    # truncate log line only\n"
+    )
+    res = guard.classify_diff(
+        ["scrapers/whoscored/history_state.py", "scrapers/whoscored/service.py"],
+        diff_text,
+    )
+    assert res.verdict == "AUTO_SAFE"
+    assert res.owner_reasons == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("changed_path", "diff_text", "expected_prefix"),
     [
@@ -93,6 +112,7 @@ def test_wave1_history_speedup_files_classify_as_auto_safe():
         ("scrapers/__init__.py", "", "shared_core_change:"),
         ("scrapers/whoscored/runtime_limits.py", "", "budget_or_rate_policy_change:"),
         ("scrapers/whoscored/trino_budget.py", "", "budget_or_rate_policy_change:"),
+        ("scrapers/whoscored/profile_policy.py", "", "budget_or_rate_policy_change:"),
         ("deploy/whoscored/airflow.compose.yaml", "", "deploy_recipe_or_env_change:"),
         ("deploy/whoscored/auto_deliver.sh", "", "deploy_recipe_or_env_change:"),
         ("deploy/whoscored/safe_auto_deliver_guard.py", "", "deploy_recipe_or_env_change:"),
@@ -151,6 +171,63 @@ def test_wave1_history_speedup_files_classify_as_auto_safe():
                 "+update.add_column('new_col', StringType())\n"
             ),
             "contract_schema_change:",
+        ),
+        (
+            "scrapers/whoscored/parsers.py",
+            (
+                "diff --git a/scrapers/whoscored/parsers.py b/scrapers/whoscored/parsers.py\n"
+                "@@ -1 +1 @@\n"
+                '-MATCH_AVAILABILITY_VERSION = "v1"\n'
+                '+MATCH_AVAILABILITY_VERSION = "v2"\n'
+            ),
+            "version_or_schema_bump:",
+        ),
+        (
+            "dags/dag_ingest_whoscored.py",
+            (
+                "diff --git a/dags/dag_ingest_whoscored.py b/dags/dag_ingest_whoscored.py\n"
+                "@@ -1 +1 @@\n"
+                '-    pool="ingest_scraper_pool",\n'
+                '+    pool="other_pool",\n'
+            ),
+            "dag_schedule_or_pool_change:",
+        ),
+        (
+            "dags/dag_backfill_whoscored.py",
+            (
+                "diff --git a/dags/dag_backfill_whoscored.py b/dags/dag_backfill_whoscored.py\n"
+                "@@ -1 +1 @@\n"
+                "-MAX_WORKERS = 4\n"
+                "+MAX_WORKERS = 8\n"
+            ),
+            "dag_schedule_or_pool_change:",
+        ),
+        (
+            "scrapers/whoscored/repository.py",
+            (
+                "diff --git a/scrapers/whoscored/repository.py b/scrapers/whoscored/repository.py\n"
+                "@@ -1 +1 @@\n"
+                '+    "new_col": "VARCHAR",\n'
+            ),
+            "contract_schema_change:",
+        ),
+        (
+            "scrapers/whoscored/repository.py",
+            (
+                "diff --git a/scrapers/whoscored/repository.py b/scrapers/whoscored/repository.py\n"
+                "@@ -1 +1 @@\n"
+                "+CATALOG_MANIFEST_COLUMNS: dict[str, str] = {\n"
+            ),
+            "contract_schema_change:",
+        ),
+        (
+            "scrapers/whoscored/history_state.py",
+            (
+                "diff --git a/scrapers/whoscored/history_state.py b/scrapers/whoscored/history_state.py\n"
+                "@@ -1 +1 @@\n"
+                '+    con.execute("DELETE FROM iceberg.bronze.whoscored_events")\n'
+            ),
+            "destructive_dml_or_ddl:",
         ),
         (
             "scrapers/whoscored/trino.py",
@@ -465,3 +542,85 @@ echo "RC=$rc REASON=$REASON"
     assert "RC=1" in res.stdout, res.stdout + res.stderr
     assert "пересоздание контейнера автоматом запрещено" in res.stdout
     assert not (stand.tmp / "compose-called").exists()
+
+
+@pytest.mark.unit
+def test_auto_deliver_ci_rerun_supersedes_failure_and_pagination_defers(tmp_path):
+    stand = _DeliveryStand(tmp_path)
+    target = stand.commit_change("scrapers/whoscored/history.py", "SPEED = 3\n")
+
+    # First verify truncated page (total_count > len(runs)) defers without deploying.
+    (tmp_path / "gh-response.json").write_text(
+        json.dumps(
+            {
+                "total_count": 101,
+                "check_runs": [
+                    {
+                        "id": 20,
+                        "name": "unit-suite",
+                        "app": {"id": 15368},
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-12-30T10:05:00Z",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_page = stand.run(extra_env={"WHOSCORED_GITHUB_REPO": "owner/repo"})
+    assert res_page.returncode == 0, res_page.stdout + res_page.stderr
+    assert "пагинация" in res_page.stdout
+    assert _git(stand.tree, "rev-parse", "HEAD") == stand.base
+
+    # Now full latest page with superseded failure -> delivers cleanly.
+    (tmp_path / "gh-response.json").write_text(
+        json.dumps(
+            {
+                "total_count": 2,
+                "check_runs": [
+                    {
+                        "id": 10,
+                        "name": "unit-suite",
+                        "app": {"id": 15368},
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "started_at": "2026-12-30T10:00:00Z",
+                    },
+                    {
+                        "id": 20,
+                        "name": "unit-suite",
+                        "app": {"id": 15368},
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-12-30T10:05:00Z",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_rerun = stand.run(extra_env={"WHOSCORED_GITHUB_REPO": "owner/repo"})
+    assert res_rerun.returncode == 0, res_rerun.stdout + res_rerun.stderr
+    assert _git(stand.tree, "rev-parse", "HEAD") == target
+
+
+@pytest.mark.unit
+def test_auto_deliver_clears_stale_needs_owner_on_revert_and_fails_closed_without_guard(tmp_path):
+    stand = _DeliveryStand(tmp_path)
+    stale_file = stand.state / "whoscored-needs-owner.json"
+    stale_tmp = stand.state / "whoscored-needs-owner.json.tmp"
+    stale_tmp.write_text('{"verdict":"NEEDS_OWNER"}\n', encoding="utf-8")
+    stale_tmp.replace(stale_file)
+
+    # No changes between accepted SHA and origin/master -> clears stale needs-owner marker.
+    res_clean = stand.run()
+    assert res_clean.returncode == 0, res_clean.stdout + res_clean.stderr
+    assert not stale_file.exists()
+
+    # Missing guard script -> fail-closed stop without checkout.
+    stand.commit_change("scrapers/whoscored/history.py", "SPEED = 9\n")
+    res_missing = stand.run(extra_env={"WHOSCORED_SAFE_GUARD": str(tmp_path / "missing_guard.py")})
+    assert res_missing.returncode == 1
+    assert "не найден" in res_missing.stdout
+    assert _git(stand.tree, "rev-parse", "HEAD") == stand.base
