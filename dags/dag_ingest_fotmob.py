@@ -62,6 +62,18 @@ from scrapers.fotmob.source_refresh import (
     REPLAY_MISSING_INPUT_PROOF_TASK_ID,
     load_player_source_refresh_contract,
 )
+from scrapers.fotmob.heatmap_collector import (
+    HEATMAP_COLLECTOR_ENTITIES,
+    HEATMAP_COLLECTOR_MATCH_LIMIT,
+    HEATMAP_COLLECTOR_MAX_DIRECT_MIB,
+    HEATMAP_COLLECTOR_MAX_REQUESTS,
+    HEATMAP_COLLECTOR_MODE,
+    HEATMAP_COLLECTOR_PROFILE,
+    HEATMAP_COLLECTOR_REQUESTS_PER_MINUTE,
+    heatmap_collector_matches_sha256,
+    heatmap_collector_plan_signature,
+    normalize_heatmap_collector_matches,
+)
 from scrapers.fotmob.player_collector import (
     PLAYER_COLLECTOR_ENTITIES,
     PLAYER_COLLECTOR_MAX_DIRECT_MIB,
@@ -78,7 +90,16 @@ from scrapers.fotmob.player_collector import (
 
 RESULT_PATH = "/tmp/fotmob_result_{{ ts_nodash }}.json"
 NATIVE_MODES = frozenset(
-    {"discover", "daily", "backfill", "replay", "refresh", "transfers", PLAYER_COLLECTOR_MODE}
+    {
+        "discover",
+        "daily",
+        "backfill",
+        "replay",
+        "refresh",
+        "transfers",
+        PLAYER_COLLECTOR_MODE,
+        HEATMAP_COLLECTOR_MODE,
+    }
 )
 ISSUE_930_REPLAY_ENTITIES = [
     "leaderboards",
@@ -574,6 +595,195 @@ def _validate_player_collector_selection(
     }
 
 
+def _validate_heatmap_collector_selection(
+    *,
+    result: Dict[str, Any],
+    selection: Dict[str, Any],
+    entities: list[str],
+    raw_scopes: list[str],
+    budget: Dict[str, Any],
+) -> tuple[list[str], Dict[str, Any]]:
+    """Validate one bounded Zero-Trino missing-heatmap collector run."""
+
+    violations: list[str] = []
+    collector = selection.get("heatmap_collector")
+    matches: list[dict[str, Any]] = []
+    if not isinstance(collector, dict) or set(collector) != {
+        "profile",
+        "matches",
+        "match_count",
+        "matches_sha256",
+        "match_limit",
+    }:
+        violations.append("heatmap collector evidence is malformed")
+        collector = {}
+    raw_matches = collector.get("matches")
+    try:
+        canonical_matches = list(normalize_heatmap_collector_matches(raw_matches or []))
+    except (TypeError, ValueError):
+        canonical_matches = []
+        violations.append("heatmap collector matches are not canonical")
+    if not isinstance(raw_matches, list) or raw_matches != canonical_matches:
+        violations.append("heatmap collector matches are not canonical")
+    else:
+        matches = canonical_matches
+    match_ids = [int(item["match_id"]) for item in matches]
+    if collector.get("match_count") != len(matches):
+        violations.append("heatmap match count mismatch")
+    expected_digest = heatmap_collector_matches_sha256(matches)
+    if collector.get("matches_sha256") != expected_digest:
+        violations.append("heatmap match digest mismatch")
+    if collector.get("profile") != HEATMAP_COLLECTOR_PROFILE:
+        violations.append("heatmap collector profile mismatch")
+    if collector.get("match_limit") != HEATMAP_COLLECTOR_MATCH_LIMIT:
+        violations.append("heatmap match limit mismatch")
+    if len(matches) > HEATMAP_COLLECTOR_MATCH_LIMIT:
+        violations.append("heatmap selection exceeds limit")
+
+    outcomes = selection.get("target_outcomes")
+    collector_partial = (
+        result.get("status") == "partial_success"
+        and result.get("complete") is False
+        and selection.get("deferred_reason") in {"deadline", "budget_exhausted"}
+    )
+    allowed_statuses = (
+        {"success", "not_available", "deferred"}
+        if collector_partial
+        else {"success", "not_available"}
+    )
+    valid_outcomes = (
+        isinstance(outcomes, list)
+        and len(outcomes) == len(matches)
+        and all(
+            isinstance(item, dict)
+            and set(item) == {"match_id", "status"}
+            and type(item.get("match_id")) is int
+            and item.get("status") in allowed_statuses
+            for item in outcomes
+        )
+    )
+    if valid_outcomes:
+        valid_outcomes = [item["match_id"] for item in outcomes] == match_ids
+    if not valid_outcomes:
+        violations.append("terminal heatmap outcomes mismatch")
+
+    operations = result.get("operations") or []
+    required_operation_entities = frozenset(
+        {
+            "heatmaps",
+            "heatmap_collector_contract",
+            "commit_flush",
+            "current_views",
+        }
+    )
+    if not _has_allowed_operation_entities(operations, required_operation_entities):
+        violations.append("heatmap collector performed work outside heatmaps")
+    hm_operations = [
+        item for item in operations if item.get("entity") == "heatmaps"
+    ]
+    contract_operations = [
+        item
+        for item in operations
+        if item.get("entity") == "heatmap_collector_contract"
+    ]
+    unavailable = sum(
+        isinstance(item, dict) and item.get("status") == "not_available"
+        for item in outcomes or []
+    )
+    deferred = sum(
+        isinstance(item, dict) and item.get("status") == "deferred"
+        for item in outcomes or []
+    )
+    if collector_partial and deferred == 0:
+        violations.append("heatmap collector partial_success requires deferred targets")
+    if len(hm_operations) != 1:
+        violations.append("missing heatmap collector operation")
+    else:
+        operation = hm_operations[0]
+        succeeded = int(operation.get("succeeded") or 0)
+        operation_meta = operation.get("metadata") or {}
+        deferred_meta = int(
+            operation_meta.get("deferred_by_deadline") or 0
+        ) + int(operation_meta.get("deferred_by_budget") or 0)
+        if (
+            operation.get("status") != "success"
+            or operation.get("attempted") != len(matches)
+            or operation.get("not_available") != unavailable
+            or deferred_meta != deferred
+            or succeeded + unavailable + deferred != len(matches)
+        ):
+            violations.append("terminal heatmap outcomes mismatch")
+        typed_asset_writes = operation_meta.get("typed_asset_writes")
+        identity_repaired = int(
+            (operation_meta.get("backfill_summary") or {}).get("identity_repaired")
+            or 0
+        )
+        if (
+            type(typed_asset_writes) is not int
+            or typed_asset_writes + identity_repaired != succeeded
+        ):
+            violations.append("typed heatmap write evidence mismatch")
+        raw_tables = result.get("tables")
+        if typed_asset_writes and (
+            not isinstance(raw_tables, list)
+            or "iceberg.bronze.fotmob_heatmap_assets" not in raw_tables
+        ):
+            violations.append("typed heatmap table evidence missing")
+    if len(contract_operations) != 1:
+        violations.append("missing heatmap collector contract operation")
+    else:
+        operation = contract_operations[0]
+        metadata = operation.get("metadata") or {}
+        if (
+            operation.get("status") != "success"
+            or operation.get("attempted") != len(matches)
+            or operation.get("succeeded") != len(matches)
+            or (operation.get("counts") or {}).get("terminal_targets")
+            != len(matches)
+            or metadata.get("profile") != HEATMAP_COLLECTOR_PROFILE
+            or metadata.get("matches_sha256") != expected_digest
+            or metadata.get("target_outcomes") != outcomes
+        ):
+            violations.append("heatmap collector contract operation differs")
+
+    if selection.get("profile") != HEATMAP_COLLECTOR_PROFILE:
+        violations.append("heatmap collector profile mismatch")
+    if raw_scopes:
+        violations.append("heatmap collector scope must be empty")
+    if entities != list(HEATMAP_COLLECTOR_ENTITIES):
+        violations.append("heatmap collector entities must be exactly heatmaps")
+    if (
+        selection.get("competition_limit") != 0
+        or selection.get("season_limit") != 0
+        or selection.get("planned_scopes") != []
+        or selection.get("completed_scopes") != []
+        or selection.get("completed_transfer_competition_ids") != []
+    ):
+        violations.append("heatmap collector planner surface is not empty")
+    if selection.get("requests_per_minute") != HEATMAP_COLLECTOR_REQUESTS_PER_MINUTE:
+        violations.append("heatmap collector request rate mismatch")
+    if selection.get("scope_plan_signature") != heatmap_collector_plan_signature(
+        matches
+    ):
+        violations.append("heatmap collector plan signature mismatch")
+    if (
+        budget.get("max_requests") != HEATMAP_COLLECTOR_MAX_REQUESTS
+        or budget.get("max_direct_bytes")
+        != HEATMAP_COLLECTOR_MAX_DIRECT_MIB * 1024 * 1024
+        or budget.get("max_proxy_bytes") != 0
+    ):
+        violations.append("heatmap collector transport budget mismatch")
+
+    return violations, {
+        "profile": selection.get("profile"),
+        "heatmap_collector": collector,
+        "target_outcomes": outcomes,
+        "planned_scopes": selection.get("planned_scopes"),
+        "completed_scopes": selection.get("completed_scopes"),
+        "requests_per_minute": selection.get("requests_per_minute"),
+    }
+
+
 def prove_replay_missing_player_inputs(
     result_path: str = "/tmp/fotmob_result.json",
     **context,
@@ -876,6 +1086,13 @@ def validate_data(
         and isinstance(selection, dict)
         and selection.get("deferred_reason") == "deadline"
     )
+    heatmap_collector_partial = (
+        mode == HEATMAP_COLLECTOR_MODE
+        and result.get("status") == "partial_success"
+        and result.get("complete") is False
+        and isinstance(selection, dict)
+        and selection.get("deferred_reason") in {"deadline", "budget_exhausted"}
+    )
     if automatic_catalog:
         valid_status_shape = (
             result.get("status") == "success"
@@ -888,7 +1105,7 @@ def validate_data(
             violations.append(
                 "automatic status/complete evidence is inconsistent"
             )
-    elif player_deadline_partial:
+    elif player_deadline_partial or heatmap_collector_partial:
         pass
     elif result.get("status") != "success" or result.get("complete") is not True:
         violations.append(
@@ -986,6 +1203,18 @@ def validate_data(
                 if mode == PLAYER_COLLECTOR_MODE:
                     collector_violations, collector_summary = (
                         _validate_player_collector_selection(
+                            result=result,
+                            selection=selection,
+                            entities=entities,
+                            raw_scopes=list(scope_tokens),
+                            budget=budget,
+                        )
+                    )
+                    violations.extend(collector_violations)
+                    selection_summary.update(collector_summary)
+                elif mode == HEATMAP_COLLECTOR_MODE:
+                    collector_violations, collector_summary = (
+                        _validate_heatmap_collector_selection(
                             result=result,
                             selection=selection,
                             entities=entities,

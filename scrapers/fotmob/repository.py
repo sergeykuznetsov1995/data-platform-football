@@ -56,6 +56,7 @@ from scrapers.fotmob.domain import (
 )
 from scrapers.fotmob.match_refresh import match_time, source_observed_at
 from scrapers.fotmob.planner import ScopeAttemptState
+from scrapers.fotmob.heatmap_collector import HEATMAP_COLLECTOR_RETRY_COOLDOWN
 from scrapers.fotmob.player_collector import PLAYER_COLLECTOR_NOT_AVAILABLE_COOLDOWN
 from scrapers.fotmob.row_identity import OBSERVATION_COLUMNS, multiset_signature, row_multiset
 
@@ -6530,6 +6531,456 @@ class FotMobRepository:
                 output.append(player_id)
         return output
 
+    def missing_heatmap_matches(self, limit: int) -> list[dict[str, Any]]:
+        """Return finished included matches missing heatmaps or matching identities.
+
+        Zero-Trino on PyIceberg: reads ``fotmob_competition_scope_observations``,
+        ``fotmob_ingest_manifest`` and ``fotmob_matches`` (never scanning
+        ``fotmob_match_payloads``).  Ordered newest ``utc_time DESC, match_id DESC``.
+        """
+
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be positive")
+        from scrapers.fotmob.heatmap_service import (
+            classify_terminal_heatmap_manifest,
+            parse_manifest_capabilities,
+        )
+        from scrapers.fotmob.heatmaps import (
+            HEATMAP_IDENTITY_RESOLVER_VERSION,
+            HeatmapOutcome,
+        )
+
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import EqualTo, In
+
+            if (
+                self._pyiceberg_table_or_none("fotmob_matches") is None
+                or self._pyiceberg_table_or_none(SCOPE_OBSERVATIONS_TABLE) is None
+                or self._pyiceberg_table_or_none(MANIFEST_TABLE) is None
+            ):
+                raise RuntimeError("FotMob current view is unavailable")
+
+            # 1. Included adult-men competitions from latest committed profile observations.
+            committed_profile_batches: set[str] = set()
+            for r in self._pyiceberg_iter_filtered(
+                MANIFEST_TABLE,
+                ("batch_id",),
+                row_filter=_balanced_and(
+                    [
+                        EqualTo("target_type", "competition_profile"),
+                        In("parser_version", [PARSER_VERSION, LEGACY_PARSER_VERSION]),
+                        In("status", list(SUCCESS_STATES)),
+                    ]
+                ),
+            ):
+                bid = r.get("batch_id")
+                if bid is not None and str(bid).strip():
+                    committed_profile_batches.add(str(bid))
+            if not committed_profile_batches:
+                return []
+
+            best_scope: dict[int, tuple[tuple[str, str, str], str]] = {}
+            for r in self._pyiceberg_iter_filtered(
+                SCOPE_OBSERVATIONS_TABLE,
+                ("competition_id", "decision", "observed_at", "_ingested_at", "_target_batch_id"),
+            ):
+                bid = str(r.get("_target_batch_id") or "")
+                if bid not in committed_profile_batches:
+                    continue
+                try:
+                    cid = int(r["competition_id"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                decision = str(r.get("decision") or "").strip().lower()
+                rank = (
+                    _canonical_time_key(r.get("observed_at")),
+                    _canonical_time_key(r.get("_ingested_at")),
+                    bid,
+                )
+                prev = best_scope.get(cid)
+                if prev is None or rank >= prev[0]:
+                    best_scope[cid] = (rank, decision)
+            included_competitions = {
+                cid
+                for cid, (_, decision) in best_scope.items()
+                if cid > 0 and decision == ScopeDecision.INCLUDED.value
+            }
+            if not included_competitions:
+                return []
+
+            # 2. Raw-bearing committed parent match manifests (compact tuples only).
+            best_match: dict[int, tuple[tuple[int, str, str, str, str], str, str, bool]] = {}
+            for r in self._pyiceberg_iter_filtered(
+                MANIFEST_TABLE,
+                (
+                    "entity_id",
+                    "target_key",
+                    "batch_id",
+                    "parser_version",
+                    "status",
+                    "content_hash",
+                    "raw_uri",
+                    "capabilities_json",
+                    "fetched_at",
+                    "completed_at",
+                ),
+                row_filter=_balanced_and(
+                    [
+                        EqualTo("target_type", "match"),
+                        In("parser_version", [PARSER_VERSION, LEGACY_PARSER_VERSION]),
+                        In("status", list(TERMINAL_OBSERVATION_STATES)),
+                    ]
+                ),
+            ):
+                try:
+                    mid = int(r["entity_id"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if mid <= 0:
+                    continue
+                pv = str(r.get("parser_version") or "")
+                st = str(r.get("status") or "").strip().lower()
+                eligible = (
+                    pv == PARSER_VERSION and st in TERMINAL_OBSERVATION_STATES
+                ) or (pv == LEGACY_PARSER_VERSION and st in SUCCESS_STATES)
+                if not eligible:
+                    continue
+                rank = _raw_entity_rank(r)
+                prev_m = best_match.get(mid)
+                if prev_m is None or rank >= prev_m[0]:
+                    content_hash = str(r.get("content_hash") or "").strip()
+                    has_raw = bool(str(r.get("raw_uri") or "").strip())
+                    best_match[mid] = (rank, st, content_hash, has_raw)
+            committed_match_hash = {
+                mid: content_hash
+                for mid, (_, st, content_hash, has_raw) in best_match.items()
+                if st in SUCCESS_STATES and content_hash and has_raw
+            }
+            del best_match
+            if not committed_match_hash:
+                return []
+
+            # 3. Latest heatmap_identity and heatmap manifests (settled vs cooldown vs repair).
+            best_identity: dict[int, tuple[tuple[int, str, str, str, str], str, tuple[str, str, str]]] = {}
+            for r in self._pyiceberg_iter_filtered(
+                MANIFEST_TABLE,
+                (
+                    "entity_id",
+                    "target_key",
+                    "batch_id",
+                    "parser_version",
+                    "status",
+                    "capabilities_json",
+                    "fetched_at",
+                    "completed_at",
+                ),
+                row_filter=_balanced_and(
+                    [
+                        EqualTo("target_type", "heatmap_identity"),
+                        EqualTo("parser_version", PARSER_VERSION),
+                        In("status", list(TERMINAL_OBSERVATION_STATES)),
+                    ]
+                ),
+            ):
+                try:
+                    mid = int(r["entity_id"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if mid not in committed_match_hash:
+                    continue
+                st = str(r.get("status") or "").strip().lower()
+                rank = _raw_entity_rank(r)
+                prev_id = best_identity.get(mid)
+                if prev_id is None or rank >= prev_id[0]:
+                    caps = parse_manifest_capabilities(r) if st in SUCCESS_STATES else {}
+                    triple = (
+                        str(caps.get("heatmap_batch_id") or ""),
+                        str(caps.get("parent_content_hash") or ""),
+                        str(caps.get("resolver_version") or ""),
+                    )
+                    best_identity[mid] = (rank, st, triple)
+            identity_map = {
+                mid: triple
+                for mid, (_, st, triple) in best_identity.items()
+                if st in SUCCESS_STATES
+            }
+            del best_identity
+
+            best_hm_terminal: dict[int, tuple[tuple[int, str, str, str, str], dict[str, Any]]] = {}
+            last_hm_failed: dict[int, datetime] = {}
+            for r in self._pyiceberg_iter_filtered(
+                MANIFEST_TABLE,
+                (
+                    "entity_id",
+                    "target_key",
+                    "batch_id",
+                    "parser_version",
+                    "status",
+                    "error_code",
+                    "content_hash",
+                    "raw_uri",
+                    "capabilities_json",
+                    "fetched_at",
+                    "completed_at",
+                    "attempts",
+                ),
+                row_filter=_balanced_and(
+                    [
+                        EqualTo("target_type", "heatmap"),
+                        EqualTo("parser_version", PARSER_VERSION),
+                    ]
+                ),
+            ):
+                try:
+                    mid = int(r["entity_id"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if mid not in committed_match_hash:
+                    continue
+                st = str(r.get("status") or "").strip().lower()
+                if st in TERMINAL_OBSERVATION_STATES:
+                    rank = _raw_entity_rank(r)
+                    prev_hm = best_hm_terminal.get(mid)
+                    if prev_hm is None or rank >= prev_hm[0]:
+                        best_hm_terminal[mid] = (rank, r)
+                elif (r.get("attempts") or 0) > 0:
+                    ts = _evidence_datetime(r.get("completed_at") or r.get("fetched_at"))
+                    if ts is not None:
+                        prev_ts = last_hm_failed.get(mid)
+                        if prev_ts is None or ts > prev_ts:
+                            last_hm_failed[mid] = ts
+
+            cooldown_cutoff = utc_now() - HEATMAP_COLLECTOR_RETRY_COOLDOWN
+            settled_matches: set[int] = set()
+            for mid in set(best_hm_terminal) | set(last_hm_failed):
+                parent_hash = committed_match_hash[mid]
+                win_row = best_hm_terminal[mid][1] if mid in best_hm_terminal else None
+                kind = classify_terminal_heatmap_manifest(
+                    win_row, parent_content_hash=parent_hash
+                )
+                if kind in (
+                    HeatmapOutcome.RESOURCE_UNAVAILABLE.value,
+                    HeatmapOutcome.URL_MISSING.value,
+                ):
+                    settled_matches.add(mid)
+                    continue
+                if kind in (
+                    HeatmapOutcome.SUCCESS.value,
+                    HeatmapOutcome.NOT_APPLICABLE.value,
+                ):
+                    assert win_row is not None
+                    hm_batch_id = str(win_row.get("batch_id") or "").strip()
+                    if not hm_batch_id:
+                        hm_batch_id = deterministic_target_batch_id(
+                            str(win_row["target_key"]),
+                            str(win_row["content_hash"]),
+                            PARSER_VERSION,
+                        )
+                    if identity_map.get(mid) == (
+                        hm_batch_id,
+                        parent_hash,
+                        HEATMAP_IDENTITY_RESOLVER_VERSION,
+                    ):
+                        settled_matches.add(mid)
+                        continue
+                failed_ts = last_hm_failed.get(mid)
+                if failed_ts is not None and failed_ts > cooldown_cutoff:
+                    win_ts = (
+                        _evidence_datetime(
+                            win_row.get("completed_at") or win_row.get("fetched_at")
+                        )
+                        if win_row is not None
+                        else None
+                    )
+                    if win_ts is None or failed_ts >= win_ts:
+                        settled_matches.add(mid)
+            del best_hm_terminal, last_hm_failed, identity_map
+
+            # 4. Committed league_season batches -> scan fotmob_matches (~81 MiB).
+            best_season: dict[str, tuple[tuple[int, str, str, str, str], str, str]] = {}
+            for r in self._pyiceberg_iter_filtered(
+                MANIFEST_TABLE,
+                (
+                    "target_key",
+                    "batch_id",
+                    "parser_version",
+                    "status",
+                    "capabilities_json",
+                    "fetched_at",
+                    "completed_at",
+                ),
+                row_filter=_balanced_and(
+                    [
+                        EqualTo("target_type", "league_season"),
+                        In("parser_version", [PARSER_VERSION, LEGACY_PARSER_VERSION]),
+                        In("status", list(TERMINAL_OBSERVATION_STATES)),
+                    ]
+                ),
+            ):
+                tk = str(r.get("target_key") or "").strip()
+                if not tk:
+                    continue
+                pv = str(r.get("parser_version") or "")
+                st = str(r.get("status") or "").strip().lower()
+                eligible = (
+                    pv == PARSER_VERSION and st in TERMINAL_OBSERVATION_STATES
+                ) or (pv == LEGACY_PARSER_VERSION and st in SUCCESS_STATES)
+                if not eligible:
+                    continue
+                rank = _raw_entity_rank(r)
+                prev_s = best_season.get(tk)
+                if prev_s is None or rank >= prev_s[0]:
+                    best_season[tk] = (rank, st, str(r.get("batch_id") or ""))
+            committed_season_batches = {
+                bid
+                for _, st, bid in best_season.values()
+                if st in SUCCESS_STATES and bid
+            }
+            del best_season
+            if not committed_season_batches:
+                return []
+
+            candidates: dict[int, tuple[tuple[str, str], int, str, str]] = {}
+            for r in self._pyiceberg_iter_filtered(
+                "fotmob_matches",
+                (
+                    "competition_id",
+                    "source_season_key",
+                    "match_id",
+                    "utc_time",
+                    "finished",
+                    "cancelled",
+                    "_target_batch_id",
+                    "_ingested_at",
+                ),
+            ):
+                bid = str(r.get("_target_batch_id") or "")
+                if bid not in committed_season_batches:
+                    continue
+                if r.get("finished") is not True or bool(r.get("cancelled")):
+                    continue
+                try:
+                    cid = int(r["competition_id"])
+                    mid = int(r["match_id"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if (
+                    mid <= 0
+                    or cid not in included_competitions
+                    or mid not in committed_match_hash
+                    or mid in settled_matches
+                ):
+                    continue
+                ssk = str(r.get("source_season_key") or "").strip()
+                if not ssk:
+                    continue
+                ingested_rank = (_canonical_time_key(r.get("_ingested_at")), bid)
+                prev_c = candidates.get(mid)
+                if prev_c is None or ingested_rank >= prev_c[0]:
+                    utc_key = _canonical_time_key(r.get("utc_time"))
+                    candidates[mid] = (ingested_rank, cid, ssk, utc_key)
+
+            ordered = sorted(
+                candidates.items(),
+                key=lambda item: (
+                    1 if item[1][3] else 0,
+                    item[1][3],
+                    item[0],
+                ),
+                reverse=True,
+            )
+            return [
+                {
+                    "match_id": mid,
+                    "competition_id": cid,
+                    "source_season_key": ssk,
+                }
+                for mid, (_, cid, ssk, _) in ordered[:limit]
+            ]
+
+        manager_getter = getattr(self.writer, "_get_trino_manager", None)
+        if manager_getter is None:
+            raise RuntimeError("FotMob current view is unavailable")
+        trino = manager_getter()
+        if not trino.table_exists(self.schema, "fotmob_matches_current"):
+            raise RuntimeError("FotMob current view is unavailable")
+        cooldown_ts = (utc_now() - HEATMAP_COLLECTOR_RETRY_COOLDOWN).isoformat(sep=" ")
+        rows = trino.execute_query(
+            f"""
+            WITH included AS (
+                SELECT CAST(competition_id AS BIGINT) AS competition_id
+                FROM {self.catalog}.{self.schema}.{SCOPE_OBSERVATIONS_TABLE}_current
+                WHERE LOWER(decision) = '{ScopeDecision.INCLUDED.value}'
+            ), parent_matches AS (
+                SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
+                       MAX_BY(content_hash, completed_at) AS parent_hash
+                FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
+                WHERE target_type = 'match'
+                  AND status IN ('success', 'not_modified')
+                  AND content_hash IS NOT NULL AND TRIM(content_hash) <> ''
+                  AND raw_uri IS NOT NULL AND TRIM(raw_uri) <> ''
+                GROUP BY TRY_CAST(entity_id AS BIGINT)
+            ), hm_attempts AS (
+                SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
+                       MAX(CASE WHEN status IN ('success', 'not_modified', 'not_available')
+                                THEN completed_at END) AS last_terminal,
+                       MAX(CASE WHEN status NOT IN ('success', 'not_modified', 'not_available')
+                                 AND attempts > 0 THEN completed_at END) AS last_failed
+                FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
+                WHERE target_type = 'heatmap' AND parser_version = '{PARSER_VERSION}'
+                GROUP BY TRY_CAST(entity_id AS BIGINT)
+            ), hm_terminal AS (
+                SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
+                       MAX_BY(status, completed_at) AS status,
+                       MAX_BY(error_code, completed_at) AS error_code,
+                       MAX_BY(capabilities_json, completed_at) AS capabilities_json,
+                       MAX(completed_at) AS completed_at
+                FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
+                WHERE target_type = 'heatmap'
+                  AND parser_version = '{PARSER_VERSION}'
+                  AND status IN ('success', 'not_modified', 'not_available')
+                GROUP BY TRY_CAST(entity_id AS BIGINT)
+            )
+            SELECT DISTINCT
+                   CAST(m.match_id AS BIGINT) AS match_id,
+                   CAST(m.competition_id AS BIGINT) AS competition_id,
+                   m.source_season_key,
+                   m.utc_time
+            FROM {self.catalog}.{self.schema}.fotmob_matches_current m
+            INNER JOIN included inc
+              ON inc.competition_id = CAST(m.competition_id AS BIGINT)
+            INNER JOIN parent_matches pm
+              ON pm.match_id = CAST(m.match_id AS BIGINT)
+            LEFT JOIN hm_attempts ha
+              ON ha.match_id = CAST(m.match_id AS BIGINT)
+            LEFT JOIN hm_terminal ht
+              ON ht.match_id = CAST(m.match_id AS BIGINT)
+            WHERE m.finished = true
+              AND COALESCE(m.cancelled, false) = false
+              AND (ht.status IS NULL OR (
+                   ht.status NOT IN ('success', 'not_modified')
+                   AND NOT (ht.status = 'not_available' AND ht.error_code = 'resource_unavailable')
+              ))
+              AND (ha.last_failed IS NULL OR ha.last_failed <= TIMESTAMP '{cooldown_ts}')
+            ORDER BY m.utc_time DESC NULLS LAST, CAST(m.match_id AS BIGINT) DESC
+            LIMIT {limit}
+            """
+        )
+        output: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for row in rows:
+            mid, cid, ssk = int(row[0]), int(row[1]), str(row[2] or "").strip()
+            if mid > 0 and cid > 0 and ssk and mid not in seen:
+                seen.add(mid)
+                output.append(
+                    {
+                        "match_id": mid,
+                        "competition_id": cid,
+                        "source_season_key": ssk,
+                    }
+                )
+        return output
+
     def previous_catalog_snapshots(self, limit: int = 2) -> list[set[int]]:
         """Return newest complete catalog ID sets before the current run."""
 
@@ -7193,6 +7644,246 @@ class MemoryFotMobRepository:
             last_attempt.get(player_id, datetime.min), player_id
         ))
         return sorted(eligible[:limit])
+
+    def missing_heatmap_matches(self, limit: int) -> list[dict[str, Any]]:
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be positive")
+        from scrapers.fotmob.heatmap_service import (
+            classify_terminal_heatmap_manifest,
+            parse_manifest_capabilities,
+        )
+        from scrapers.fotmob.heatmaps import (
+            HEATMAP_IDENTITY_RESOLVER_VERSION,
+            HeatmapOutcome,
+        )
+
+        # 1. Included competitions from latest committed competition_profile observations.
+        committed_profile_batches = {
+            commit.batch_id
+            for commit in self.commits
+            if commit.target_type == "competition_profile"
+            and commit.status in {ManifestStatus.SUCCESS, ManifestStatus.NOT_MODIFIED}
+            and commit.parser_version in {PARSER_VERSION, LEGACY_PARSER_VERSION}
+        }
+        best_scope: dict[int, tuple[tuple[str, str, str], str]] = {}
+        for row in self.tables.get(SCOPE_OBSERVATIONS_TABLE, []):
+            bid = str(row.get("_target_batch_id") or "")
+            if bid not in committed_profile_batches:
+                continue
+            try:
+                cid = int(row["competition_id"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            decision_val = row.get("decision")
+            decision = str(
+                decision_val.value if isinstance(decision_val, Enum) else (decision_val or "")
+            ).strip().lower()
+            rank = (
+                _canonical_time_key(row.get("observed_at")),
+                _canonical_time_key(row.get("_ingested_at")),
+                bid,
+            )
+            prev = best_scope.get(cid)
+            if prev is None or rank >= prev[0]:
+                best_scope[cid] = (rank, decision)
+        included_competitions = {
+            cid
+            for cid, (_, decision) in best_scope.items()
+            if cid > 0 and decision == ScopeDecision.INCLUDED.value
+        }
+        if not included_competitions:
+            return []
+
+        # 2. Committed parent match manifests with raw provenance.
+        best_match: dict[int, tuple[tuple[tuple[int, str, str, str, str], int], TargetCommit]] = {}
+        for idx, commit in enumerate(self.commits):
+            if commit.target_type != "match" or commit.entity_id is None:
+                continue
+            if commit.parser_version not in {PARSER_VERSION, LEGACY_PARSER_VERSION}:
+                continue
+            st = commit.status.value
+            eligible = (
+                commit.parser_version == PARSER_VERSION
+                and st in TERMINAL_OBSERVATION_STATES
+            ) or (
+                commit.parser_version == LEGACY_PARSER_VERSION
+                and st in SUCCESS_STATES
+            )
+            if not eligible:
+                continue
+            try:
+                mid = int(commit.entity_id)
+            except (TypeError, ValueError):
+                continue
+            rank = (_raw_entity_rank(commit.manifest_row()), idx)
+            prev = best_match.get(mid)
+            if prev is None or rank >= prev[0]:
+                best_match[mid] = (rank, commit)
+        committed_match_hash = {
+            mid: str(commit.content_hash).strip()
+            for mid, (_, commit) in best_match.items()
+            if commit.status.value in SUCCESS_STATES
+            and str(commit.content_hash or "").strip()
+            and str(commit.raw_uri or "").strip()
+        }
+        if not committed_match_hash:
+            return []
+
+        # 3. Latest heatmap_identity and heatmap manifests.
+        best_identity: dict[int, tuple[tuple[tuple[int, str, str, str, str], int], TargetCommit]] = {}
+        best_hm_terminal: dict[int, tuple[tuple[tuple[int, str, str, str, str], int], dict[str, Any]]] = {}
+        last_hm_failed: dict[int, datetime] = {}
+        for idx, commit in enumerate(self.commits):
+            if commit.entity_id is None or commit.parser_version != PARSER_VERSION:
+                continue
+            try:
+                mid = int(commit.entity_id)
+            except (TypeError, ValueError):
+                continue
+            if mid not in committed_match_hash:
+                continue
+            row = commit.manifest_row()
+            rank = (_raw_entity_rank(row), idx)
+            if commit.target_type == "heatmap_identity":
+                if commit.status.value in TERMINAL_OBSERVATION_STATES:
+                    prev_id = best_identity.get(mid)
+                    if prev_id is None or rank >= prev_id[0]:
+                        best_identity[mid] = (rank, commit)
+            elif commit.target_type == "heatmap":
+                if commit.status.value in TERMINAL_OBSERVATION_STATES:
+                    prev_hm = best_hm_terminal.get(mid)
+                    if prev_hm is None or rank >= prev_hm[0]:
+                        best_hm_terminal[mid] = (rank, row)
+                elif commit.attempts > 0:
+                    ts = _evidence_datetime(commit.completed_at or commit.fetched_at)
+                    if ts is not None:
+                        prev_ts = last_hm_failed.get(mid)
+                        if prev_ts is None or ts > prev_ts:
+                            last_hm_failed[mid] = ts
+
+        identity_map: dict[int, tuple[str, str, str]] = {}
+        for mid, (_, commit) in best_identity.items():
+            if commit.status.value in SUCCESS_STATES:
+                caps = parse_manifest_capabilities(commit.manifest_row())
+                identity_map[mid] = (
+                    str(caps.get("heatmap_batch_id") or ""),
+                    str(caps.get("parent_content_hash") or ""),
+                    str(caps.get("resolver_version") or ""),
+                )
+
+        cooldown_cutoff = utc_now() - HEATMAP_COLLECTOR_RETRY_COOLDOWN
+        settled_matches: set[int] = set()
+        for mid in set(best_hm_terminal) | set(last_hm_failed):
+            parent_hash = committed_match_hash[mid]
+            win_row = best_hm_terminal[mid][1] if mid in best_hm_terminal else None
+            kind = classify_terminal_heatmap_manifest(
+                win_row, parent_content_hash=parent_hash
+            )
+            if kind in (
+                HeatmapOutcome.RESOURCE_UNAVAILABLE.value,
+                HeatmapOutcome.URL_MISSING.value,
+            ):
+                settled_matches.add(mid)
+                continue
+            if kind in (
+                HeatmapOutcome.SUCCESS.value,
+                HeatmapOutcome.NOT_APPLICABLE.value,
+            ):
+                assert win_row is not None
+                hm_batch_id = str(win_row.get("batch_id") or "").strip()
+                if not hm_batch_id:
+                    hm_batch_id = deterministic_target_batch_id(
+                        str(win_row["target_key"]),
+                        str(win_row["content_hash"]),
+                        PARSER_VERSION,
+                    )
+                if identity_map.get(mid) == (
+                    hm_batch_id,
+                    parent_hash,
+                    HEATMAP_IDENTITY_RESOLVER_VERSION,
+                ):
+                    settled_matches.add(mid)
+                    continue
+            failed_ts = last_hm_failed.get(mid)
+            if failed_ts is not None and failed_ts > cooldown_cutoff:
+                win_ts = (
+                    _evidence_datetime(
+                        win_row.get("completed_at") or win_row.get("fetched_at")
+                    )
+                    if win_row is not None
+                    else None
+                )
+                if win_ts is None or failed_ts >= win_ts:
+                    settled_matches.add(mid)
+
+        # 4. Committed league_season batches -> fotmob_matches newest-first.
+        best_season: dict[str, tuple[tuple[tuple[int, str, str, str, str], int], TargetCommit]] = {}
+        for idx, commit in enumerate(self.commits):
+            if commit.target_type != "league_season":
+                continue
+            if commit.parser_version not in {PARSER_VERSION, LEGACY_PARSER_VERSION}:
+                continue
+            st = commit.status.value
+            eligible = (
+                commit.parser_version == PARSER_VERSION
+                and st in TERMINAL_OBSERVATION_STATES
+            ) or (
+                commit.parser_version == LEGACY_PARSER_VERSION
+                and st in SUCCESS_STATES
+            )
+            if not eligible:
+                continue
+            rank = (_raw_entity_rank(commit.manifest_row()), idx)
+            prev_s = best_season.get(commit.target_key)
+            if prev_s is None or rank >= prev_s[0]:
+                best_season[commit.target_key] = (rank, commit)
+        committed_season_batches = {
+            commit.batch_id
+            for _, commit in best_season.values()
+            if commit.status.value in SUCCESS_STATES
+        }
+
+        candidates: dict[int, tuple[tuple[str, str], int, str, str]] = {}
+        for row in self.tables.get("fotmob_matches", []):
+            bid = str(row.get("_target_batch_id") or "")
+            if bid not in committed_season_batches:
+                continue
+            if row.get("finished") is not True or bool(row.get("cancelled")):
+                continue
+            try:
+                cid = int(row["competition_id"])
+                mid = int(row["match_id"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if (
+                mid <= 0
+                or cid not in included_competitions
+                or mid not in committed_match_hash
+                or mid in settled_matches
+            ):
+                continue
+            ssk = str(row.get("source_season_key") or "").strip()
+            if not ssk:
+                continue
+            ingested_rank = (_canonical_time_key(row.get("_ingested_at")), bid)
+            prev_c = candidates.get(mid)
+            if prev_c is None or ingested_rank >= prev_c[0]:
+                utc_key = _canonical_time_key(row.get("utc_time"))
+                candidates[mid] = (ingested_rank, cid, ssk, utc_key)
+
+        ordered = sorted(
+            candidates.items(),
+            key=lambda item: (1 if item[1][3] else 0, item[1][3], item[0]),
+            reverse=True,
+        )
+        return [
+            {
+                "match_id": mid,
+                "competition_id": cid,
+                "source_season_key": ssk,
+            }
+            for mid, (_, cid, ssk, _) in ordered[:limit]
+        ]
 
     def previous_catalog_snapshots(self, limit: int = 2) -> list[set[int]]:
         # Match the production query: an offline raw replay is useful for

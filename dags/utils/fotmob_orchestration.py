@@ -12,6 +12,15 @@ from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from typing import Any, Mapping
 
+from scrapers.fotmob.heatmap_collector import (
+    HEATMAP_COLLECTOR_DEADLINE,
+    HEATMAP_COLLECTOR_ENTITIES,
+    HEATMAP_COLLECTOR_MATCH_LIMIT,
+    HEATMAP_COLLECTOR_MAX_DIRECT_MIB,
+    HEATMAP_COLLECTOR_MAX_REQUESTS,
+    HEATMAP_COLLECTOR_MODE,
+    HEATMAP_COLLECTOR_REQUESTS_PER_MINUTE,
+)
 from scrapers.fotmob.player_collector import (
     PLAYER_COLLECTOR_DEADLINE,
     PLAYER_COLLECTOR_ENTITIES,
@@ -71,6 +80,12 @@ PLAYERS_DEADLINE = PLAYER_COLLECTOR_DEADLINE
 MIN_PLAYERS_RUNWAY = timedelta(minutes=45)
 PLAYERS_HOLD_START = _earlier(PLAYERS_DEADLINE, MIN_PLAYERS_RUNWAY)
 
+# Тепловые карты завершённых матчей собираются после завершения daily и players в том же
+# дневном окне (строго без Trino), с запасом до ночного окна доставки (19:45 UTC).
+HEATMAPS_DEADLINE = HEATMAP_COLLECTOR_DEADLINE
+MIN_HEATMAPS_RUNWAY = timedelta(minutes=45)
+HEATMAPS_HOLD_START = _earlier(HEATMAPS_DEADLINE, MIN_HEATMAPS_RUNWAY)
+
 # Жёсткий стоп фона — это дедлайн и разбег, а не убийство живой волны: убитая волна
 # красит ран, автомат доставки трактует красноту как повод откатить пин, а буфер пачки
 # может разойтись с таблицей. Поэтому фон обязан САМ успеть закончиться до начала
@@ -108,6 +123,7 @@ class FotMobLane(str, Enum):
     TRANSFERS = "transfers"
     DAILY = "daily"
     PLAYERS = PLAYER_COLLECTOR_MODE
+    HEATMAPS = HEATMAP_COLLECTOR_MODE
     REFRESH = "refresh"
     BACKFILL = "backfill"
 
@@ -205,6 +221,7 @@ def choose_lane(
     transfers_budget_exhausted: bool = False,
     refresh_done_today: bool = False,
     players_done_today: bool = False,
+    heatmaps_done_today: bool = False,
     last_failure_ended_at: datetime | None = None,
 ) -> LaneDecision:
     """Choose one workload without mutating the durable cursor.
@@ -243,6 +260,8 @@ def choose_lane(
         if state.daily_date == now.date():
             if not players_done_today and wall_time < PLAYERS_HOLD_START:
                 return LaneDecision(FotMobLane.PLAYERS, "players_daily_guarantee")
+            if not heatmaps_done_today and wall_time < HEATMAPS_HOLD_START:
+                return LaneDecision(FotMobLane.HEATMAPS, "heatmaps_daily_guarantee")
             return LaneDecision(None, "daily_already_completed")
         return LaneDecision(FotMobLane.DAILY, "daily_window")
     if wall_time >= DAILY_WINDOW_END:
@@ -323,6 +342,13 @@ _LANE_CAPS = {
         PLAYER_COLLECTOR_MAX_DIRECT_MIB,
         PLAYER_COLLECTOR_REQUESTS_PER_MINUTE,
     ),
+    # 3_000 при 30 rpm покрывает 1 800 тепловых карт с ретраями; при позднем старте
+    # скрапер мягко останавливается по кооперативному дедлайну 19:15 UTC.
+    FotMobLane.HEATMAPS: (
+        HEATMAP_COLLECTOR_MAX_REQUESTS,
+        HEATMAP_COLLECTOR_MAX_DIRECT_MIB,
+        HEATMAP_COLLECTOR_REQUESTS_PER_MINUTE,
+    ),
     FotMobLane.DAILY: (24_000, 1_536, 60),
     FotMobLane.REFRESH: (27_000, 1_536, 60),
     FotMobLane.BACKFILL: (20_000, 1_024, 45),
@@ -350,6 +376,10 @@ def build_child_conf(lane: FotMobLane, now_utc: datetime) -> dict[str, Any]:
         DAILY_WINDOW_START <= now.time().replace(tzinfo=None) < PLAYERS_HOLD_START
     ):
         raise ValueError("FotMob players child cannot start outside its runway")
+    if normalized_lane is FotMobLane.HEATMAPS and not (
+        DAILY_WINDOW_START <= now.time().replace(tzinfo=None) < HEATMAPS_HOLD_START
+    ):
+        raise ValueError("FotMob heatmaps child cannot start outside its runway")
     if (
         normalized_lane in BACKGROUND_LANES
         and now.time().replace(tzinfo=None) >= BACKGROUND_HOLD_START
@@ -361,6 +391,7 @@ def build_child_conf(lane: FotMobLane, now_utc: datetime) -> dict[str, Any]:
     max_requests, max_direct_mib, rpm = _LANE_CAPS[normalized_lane]
     catalog_contract = FOTMOB_CATALOG_CONTRACT_SCHEMA
     player_limit = 0
+    match_limit = 0
     if normalized_lane is FotMobLane.TRANSFERS:
         deadline = datetime.combine(now.date(), TRANSFER_DEADLINE, tzinfo=UTC)
         entities = ("transfers",)
@@ -369,6 +400,11 @@ def build_child_conf(lane: FotMobLane, now_utc: datetime) -> dict[str, Any]:
         entities = PLAYER_COLLECTOR_ENTITIES
         catalog_contract = ""
         player_limit = PLAYER_COLLECTOR_PLAYER_LIMIT
+    elif normalized_lane is FotMobLane.HEATMAPS:
+        deadline = datetime.combine(now.date(), HEATMAPS_DEADLINE, tzinfo=UTC)
+        entities = HEATMAP_COLLECTOR_ENTITIES
+        catalog_contract = ""
+        match_limit = HEATMAP_COLLECTOR_MATCH_LIMIT
     else:
         deadline = (
             _daily_deadline(now)
@@ -391,6 +427,7 @@ def build_child_conf(lane: FotMobLane, now_utc: datetime) -> dict[str, Any]:
         "max_proxy_mib": 0,
         "competition_limit": 0,
         "season_limit": 0,
+        "match_limit": match_limit,
         "player_limit": player_limit,
         "requests_per_minute": rpm,
         "deadline": deadline.isoformat(),

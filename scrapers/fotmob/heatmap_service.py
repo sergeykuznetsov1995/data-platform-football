@@ -3,6 +3,7 @@
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any
 
@@ -178,7 +179,11 @@ def parse_manifest_capabilities(row: Mapping[str, Any] | None) -> dict[str, Any]
     return {}
 
 
-def classify_terminal_heatmap_manifest(row: Mapping[str, Any] | None) -> str | None:
+def classify_terminal_heatmap_manifest(
+    row: Mapping[str, Any] | None,
+    *,
+    parent_content_hash: str | None = None,
+) -> str | None:
     """Return a skip-worthy terminal heatmap outcome, or ``None`` if retryable/incomplete."""
     if not isinstance(row, Mapping):
         return None
@@ -190,6 +195,15 @@ def classify_terminal_heatmap_manifest(row: Mapping[str, Any] | None) -> str | N
         and error_code == HeatmapOutcome.RESOURCE_UNAVAILABLE.value
     ):
         return HeatmapOutcome.RESOURCE_UNAVAILABLE.value
+    if (
+        parent_content_hash is not None
+        and parent_content_hash.strip()
+        and status == ManifestStatus.NOT_AVAILABLE.value
+        and error_code == HeatmapOutcome.URL_MISSING.value
+        and str(caps.get("parent_content_hash") or "").strip()
+        == parent_content_hash.strip()
+    ):
+        return HeatmapOutcome.URL_MISSING.value
     if status in SUCCESS_STATES:
         content_hash = str(row.get("content_hash") or "").strip()
         raw_uri = str(row.get("raw_uri") or "").strip()
@@ -323,6 +337,7 @@ def sync_match_heatmap(
     observations: list,
     deferred: list[str],
     replay_heatmap: bool = False,
+    record_url_missing: bool = False,
 ) -> list[str]:
     """Commit the child asset independently of an already successful parent match."""
     paths: list[str] = []
@@ -336,20 +351,37 @@ def sync_match_heatmap(
             observations.append(
                 HeatmapObservation(service.run_id, match_id, HeatmapOutcome.URL_MISSING, False)
             )
-            if service.repository.latest_entity_success("heatmap", match_id) is not None:
+            had_prior_heatmap = (
+                service.repository.latest_entity_success("heatmap", match_id) is not None
+            )
+            if had_prior_heatmap or record_url_missing:
+                # Keep the existing invalidation contract on parent target_key
+                # when a prior heatmap succeeded; for first-time collector
+                # tombstones, use a dedicated target_key so latest_success on
+                # the parent matchDetails target_key is never shadowed.
+                if had_prior_heatmap:
+                    commit_fetch = parent_fetch
+                else:
+                    url_missing_key = sha256(
+                        f"heatmap-url-missing:{parent_fetch.target_key}".encode("utf-8")
+                    ).hexdigest()
+                    commit_fetch = replace(parent_fetch, target_key=url_missing_key)
+                capabilities: dict[str, Any] = {
+                    "heatmap_outcome": HeatmapOutcome.URL_MISSING.value,
+                    "parent_target_key": parent_fetch.target_key,
+                }
+                if parent_fetch.content_hash:
+                    capabilities["parent_content_hash"] = parent_fetch.content_hash
                 paths.extend(
                     service._commit_for_fetch(
-                        parent_fetch,
+                        commit_fetch,
                         target_type="heatmap",
                         status=ManifestStatus.NOT_AVAILABLE,
                         competition_id=match["competition_id"],
                         source_season_key=match["source_season_key"],
                         entity_id=str(match_id),
                         error_code=HeatmapOutcome.URL_MISSING.value,
-                        capabilities={
-                            "heatmap_outcome": HeatmapOutcome.URL_MISSING.value,
-                            "parent_target_key": parent_fetch.target_key,
-                        },
+                        capabilities=capabilities,
                     )
                 )
             return paths
@@ -640,13 +672,16 @@ def backfill_match_heatmaps(
     identity_only: bool = False,
     replay_only: bool = False,
     skip_terminal: bool = True,
+    record_url_missing: bool = False,
+    capture_terminal_outcomes: bool = False,
 ) -> Any:
     """Backfill historical heatmaps or repair missing player identities bounded by budget.
 
     Parent ``matchDetails`` payloads are always loaded strictly offline from raw storage
     (0 HTTP requests). Proven terminal outcomes (``success``, ``not_applicable``,
-    ``resource_unavailable``) are skipped when ``skip_terminal=True`` unless an existing
-    asset still needs offline ``fotmob_heatmap_player_identities`` repair.
+    ``resource_unavailable``, and matching-parent ``url_missing``) are skipped when
+    ``skip_terminal=True`` unless an existing asset still needs offline
+    ``fotmob_heatmap_player_identities`` repair.
     """
     if operation is None:
         from scrapers.fotmob.service import OperationResult
@@ -674,14 +709,52 @@ def backfill_match_heatmaps(
         "identity_repaired": 0,
         "identity_only_skipped": 0,
         "parent_raw_missing": 0,
+        "recorded_url_missing": 0,
     }
     max_attempts = max(1, int(getattr(service.transport, "max_attempts", 1)))
+    raw_deadline = getattr(service, "deadline_at", None)
+    if isinstance(raw_deadline, datetime) and raw_deadline.tzinfo is not None:
+        deadline: datetime | None = raw_deadline.astimezone(timezone.utc).replace(
+            tzinfo=None
+        )
+    else:
+        deadline = raw_deadline if isinstance(raw_deadline, datetime) else None
 
-    for match in selected:
+    terminal_outcomes: dict[int, str] = {}
+    deferred_deadline: list[int] = []
+    deferred_budget: list[int] = []
+    typed_asset_writes = 0
+
+    def defer_remaining_by_deadline(start_idx: int) -> None:
+        for rest in selected[start_idx:]:
+            mid = int(rest["match_id"])
+            if mid not in terminal_outcomes:
+                deferred_deadline.append(mid)
+                terminal_outcomes[mid] = "deferred"
+        operation.metadata["deferred_reason"] = "deadline"
+        operation.metadata["deferred_by_deadline"] = len(deferred_deadline)
+
+    def defer_remaining_by_budget(start_idx: int) -> None:
+        for rest in selected[start_idx:]:
+            mid = int(rest["match_id"])
+            if mid not in terminal_outcomes:
+                deferred_budget.append(mid)
+                terminal_outcomes[mid] = "deferred"
+        operation.metadata["deferred_reason"] = "budget_exhausted"
+        operation.metadata["deferred_by_budget"] = len(deferred_budget)
+
+    for idx, match in enumerate(selected):
+        if deadline is not None and utc_now() >= deadline:
+            defer_remaining_by_deadline(idx)
+            break
+
         try:
             service._raise_if_cancelled()
         except Exception as exc:
-            operation.metadata["deferred_reason"] = str(exc)
+            if deadline is not None and str(exc) == "FotMob ingestion deadline reached":
+                defer_remaining_by_deadline(idx)
+            else:
+                operation.metadata["deferred_reason"] = str(exc)
             break
 
         if not identity_only and not replay_only and service.mode != RunMode.REPLAY:
@@ -695,12 +768,28 @@ def backfill_match_heatmaps(
             if skip_terminal or identity_only
             else None
         )
-        terminal_kind = classify_terminal_heatmap_manifest(terminal_row)
+        parent_manifest = (
+            service.repository.latest_entity_success("match", match_id)
+            if terminal_row is not None
+            else None
+        )
+        parent_hash_hint = (
+            str(parent_manifest.get("content_hash") or "").strip()
+            if parent_manifest is not None
+            else None
+        )
+        terminal_kind = classify_terminal_heatmap_manifest(
+            terminal_row, parent_content_hash=parent_hash_hint
+        )
 
-        if skip_terminal and terminal_kind == HeatmapOutcome.RESOURCE_UNAVAILABLE.value:
+        if skip_terminal and terminal_kind in (
+            HeatmapOutcome.RESOURCE_UNAVAILABLE.value,
+            HeatmapOutcome.URL_MISSING.value,
+        ):
             summary["skipped_terminal_unavailable"] += 1
             operation.skipped += 1
             operation.not_available += 1
+            terminal_outcomes[match_id] = "not_available"
             continue
 
         if terminal_kind in (HeatmapOutcome.SUCCESS.value, HeatmapOutcome.NOT_APPLICABLE.value):
@@ -712,17 +801,12 @@ def backfill_match_heatmaps(
                     str(terminal_row["content_hash"]),
                     PARSER_VERSION,
                 )
-            parent_manifest = service.repository.latest_entity_success("match", match_id)
-            parent_hash_hint = (
-                str(parent_manifest.get("content_hash") or "").strip()
-                if parent_manifest is not None
-                else None
-            )
             if parent_hash_hint and _has_matching_identity(
                 service, match_id, heatmap_batch_id, parent_hash_hint
             ):
                 summary["skipped_terminal_success"] += 1
                 operation.skipped += 1
+                terminal_outcomes[match_id] = "success"
                 continue
 
             parent_fetch = _load_parent_offline(service, match_id)
@@ -732,6 +816,7 @@ def backfill_match_heatmaps(
                 observations.append(
                     HeatmapObservation(service.run_id, match_id, HeatmapOutcome.UNKNOWN, False)
                 )
+                terminal_outcomes[match_id] = "missing_parent_raw"
                 continue
 
             if _has_matching_identity(
@@ -739,6 +824,7 @@ def backfill_match_heatmaps(
             ):
                 summary["skipped_terminal_success"] += 1
                 operation.skipped += 1
+                terminal_outcomes[match_id] = "success"
                 continue
 
             paths: list[str] = []
@@ -756,11 +842,15 @@ def backfill_match_heatmaps(
             if repaired:
                 summary["identity_repaired"] += 1
                 operation.succeeded += 1
+                terminal_outcomes[match_id] = "success"
+            else:
+                terminal_outcomes[match_id] = "identity_repair_failed"
             continue
 
         if identity_only:
             summary["identity_only_skipped"] += 1
             operation.skipped += 1
+            terminal_outcomes[match_id] = "skipped"
             continue
 
         if not replay_only and service.mode != RunMode.REPLAY:
@@ -768,7 +858,7 @@ def backfill_match_heatmaps(
                 service.ledger.direct_bytes >= service.ledger.budget.max_direct_bytes
                 or service.ledger.remaining_requests < max_attempts
             ):
-                operation.metadata["deferred_reason"] = "budget_exhausted"
+                defer_remaining_by_budget(idx)
                 break
 
         parent_fetch = _load_parent_offline(service, match_id)
@@ -778,6 +868,7 @@ def backfill_match_heatmaps(
             observations.append(
                 HeatmapObservation(service.run_id, match_id, HeatmapOutcome.UNKNOWN, False)
             )
+            terminal_outcomes[match_id] = "missing_parent_raw"
             continue
 
         before_obs = len(observations)
@@ -789,25 +880,72 @@ def backfill_match_heatmaps(
             operation,
             late=False,
             single_attempt=False,
-            cutoff_at=None,
+            cutoff_at=deadline,
             observations=observations,
             deferred=deferred,
             replay_heatmap=replay_only,
+            record_url_missing=record_url_missing,
         )
         operation.tables.extend(paths)
-        if len(observations) > before_obs:
-            latest_obs = observations[-1]
+        new_deferred = deferred[before_deferred:]
+        latest_obs = observations[-1] if len(observations) > before_obs else None
+        cutoff_hit = any(
+            "FotMob match refresh cutoff reached" in msg for msg in new_deferred
+        ) or (
+            deadline is not None
+            and utc_now() >= deadline
+            and latest_obs is not None
+            and latest_obs.outcome == HeatmapOutcome.UNKNOWN
+            and not latest_obs.attempted
+        )
+        if cutoff_hit:
+            if latest_obs is not None and not latest_obs.attempted:
+                observations.pop()
+            defer_remaining_by_deadline(idx)
+            break
+
+        budget_hit = (
+            not replay_only
+            and service.mode != RunMode.REPLAY
+            and any(
+                "BudgetExceeded" in msg or "budget" in msg.lower()
+                for msg in new_deferred
+            )
+        )
+        if (
+            budget_hit
+            and latest_obs is not None
+            and latest_obs.outcome == HeatmapOutcome.UNKNOWN
+            and not latest_obs.attempted
+        ):
+            observations.pop()
+            defer_remaining_by_budget(idx)
+            break
+
+        if latest_obs is not None:
             if latest_obs.outcome in (HeatmapOutcome.SUCCESS, HeatmapOutcome.NOT_APPLICABLE):
                 operation.succeeded += 1
+                typed_asset_writes += 1
+                terminal_outcomes[match_id] = "success"
             elif latest_obs.outcome == HeatmapOutcome.RESOURCE_UNAVAILABLE:
                 operation.not_available += 1
+                terminal_outcomes[match_id] = "not_available"
             elif latest_obs.outcome == HeatmapOutcome.URL_MISSING:
-                operation.skipped += 1
+                if record_url_missing:
+                    operation.not_available += 1
+                    summary["recorded_url_missing"] += 1
+                    terminal_outcomes[match_id] = "not_available"
+                else:
+                    operation.skipped += 1
+                    terminal_outcomes[match_id] = "url_missing"
+            else:
+                terminal_outcomes[match_id] = latest_obs.outcome.value
+        else:
+            terminal_outcomes[match_id] = "unknown"
 
         if not replay_only and service.mode != RunMode.REPLAY:
-            new_deferred = deferred[before_deferred:]
-            if any("BudgetExceeded" in msg or "budget" in msg.lower() for msg in new_deferred):
-                operation.metadata["deferred_reason"] = "budget_exhausted"
+            if budget_hit:
+                defer_remaining_by_budget(idx + 1)
                 break
             if getattr(service.transport, "stop_reason", None) == "ban":
                 operation.metadata["deferred_reason"] = "ban"
@@ -816,7 +954,16 @@ def backfill_match_heatmaps(
     report = aggregate_heatmap_report(observations)
     operation.metadata["heatmap_report"] = report
     operation.metadata["backfill_summary"] = summary
+    operation.metadata["typed_asset_writes"] = typed_asset_writes
     operation.counts["heatmap_typed_rows"] = int(report.get("typed_rows", 0))
     if deferred:
         operation.metadata["heatmap_deferred"] = list(dict.fromkeys(deferred))
+    if capture_terminal_outcomes:
+        operation.metadata["terminal_outcomes"] = [
+            {
+                "match_id": int(m["match_id"]),
+                "status": terminal_outcomes.get(int(m["match_id"]), "error"),
+            }
+            for m in selected
+        ]
     return operation

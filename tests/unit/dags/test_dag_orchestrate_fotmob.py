@@ -1003,7 +1003,7 @@ def test_observations_read_todays_orchestrated_children_in_one_query(monkeypatch
     ]
     log = _fake_metadb(monkeypatch, rows)
 
-    refresh_done_today, last_failure_ended_at, players_done_today = (
+    refresh_done_today, last_failure_ended_at, players_done_today, heatmaps_done_today = (
         module._ingest_child_observations(
             datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
         )
@@ -1011,6 +1011,7 @@ def test_observations_read_todays_orchestrated_children_in_one_query(monkeypatch
 
     assert refresh_done_today is True
     assert players_done_today is False
+    assert heatmaps_done_today is False
     assert last_failure_ended_at == failed_at
     filters = [entry for entry in log if entry[0] == "filter"]
     assert len(filters) == 1, "наблюдения обязаны стоить один запрос на тик"
@@ -1041,7 +1042,7 @@ def test_observations_forget_a_failure_once_a_later_wave_is_green(monkeypatch):
 
     assert module._ingest_child_observations(
         datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
-    ) == (True, None, False)
+    ) == (True, None, False, False)
 
 
 def test_empty_metadb_day_owes_a_refresh_and_holds_no_pause(monkeypatch):
@@ -1050,7 +1051,7 @@ def test_empty_metadb_day_owes_a_refresh_and_holds_no_pause(monkeypatch):
 
     assert module._ingest_child_observations(
         datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
-    ) == (False, None, False)
+    ) == (False, None, False, False)
 
 
 def test_unavailable_metadb_raises_instead_of_reporting_a_quiet_day(monkeypatch):
@@ -1098,13 +1099,14 @@ def test_failure_backoff_survives_midnight(monkeypatch):
     _fake_metadb(monkeypatch, rows)
     now = datetime(2026, 8, 8, 0, 0, tzinfo=timezone.utc)
 
-    refresh_done_today, last_failure_ended_at, players_done_today = (
+    refresh_done_today, last_failure_ended_at, players_done_today, heatmaps_done_today = (
         module._ingest_child_observations(now)
     )
 
     assert last_failure_ended_at == yesterday_failed_at
     assert refresh_done_today is False
     assert players_done_today is False
+    assert heatmaps_done_today is False
 
 
 def test_yesterdays_green_refresh_does_not_settle_todays_guarantee(monkeypatch):
@@ -1125,7 +1127,7 @@ def test_yesterdays_green_refresh_does_not_settle_todays_guarantee(monkeypatch):
 
     assert module._ingest_child_observations(
         datetime(2026, 8, 8, 0, 30, tzinfo=timezone.utc)
-    ) == (False, None, False)
+    ) == (False, None, False, False)
 
 
 def test_todays_green_players_wave_settles_players_guarantee_once(monkeypatch):
@@ -1141,7 +1143,23 @@ def test_todays_green_players_wave_settles_players_guarantee_once(monkeypatch):
 
     assert module._ingest_child_observations(
         datetime(2026, 8, 8, 15, 25, tzinfo=timezone.utc)
-    ) == (False, None, True)
+    ) == (False, None, True, False)
+
+
+def test_todays_green_heatmaps_wave_settles_heatmaps_guarantee_once(monkeypatch):
+    module = _reload_owner(monkeypatch, isolated=False)
+    rows = [
+        _run(
+            "success",
+            "heatmaps",
+            start_date=datetime(2026, 8, 8, 15, 30, tzinfo=timezone.utc),
+        ),
+    ]
+    _fake_metadb(monkeypatch, rows)
+
+    assert module._ingest_child_observations(
+        datetime(2026, 8, 8, 15, 55, tzinfo=timezone.utc)
+    ) == (False, None, False, True)
 
 
 def test_long_running_wave_keeps_its_pause_whatever_its_age(monkeypatch):
@@ -1163,7 +1181,7 @@ def test_long_running_wave_keeps_its_pause_whatever_its_age(monkeypatch):
     ]
     _fake_metadb(monkeypatch, rows)
 
-    refresh_done_today, last_failure_ended_at, players_done_today = (
+    refresh_done_today, last_failure_ended_at, players_done_today, heatmaps_done_today = (
         module._ingest_child_observations(
             datetime(2026, 8, 8, 6, 5, tzinfo=timezone.utc)
         )
@@ -1172,6 +1190,7 @@ def test_long_running_wave_keeps_its_pause_whatever_its_age(monkeypatch):
     assert last_failure_ended_at == failed_at
     assert refresh_done_today is False
     assert players_done_today is False
+    assert heatmaps_done_today is False
 
 
 def test_an_old_failure_outside_the_backoff_does_not_reach_the_policy(monkeypatch):
@@ -1188,7 +1207,7 @@ def test_an_old_failure_outside_the_backoff_does_not_reach_the_policy(monkeypatc
 
     assert module._ingest_child_observations(
         datetime(2026, 8, 8, 6, 5, tzinfo=timezone.utc)
-    ) == (False, None, False)
+    ) == (False, None, False, False)
 
 
 def _transfer_status(*, complete=False, exhausted=False, day="2026-08-08"):
@@ -1555,12 +1574,26 @@ def test_players_lane_selection_and_recheck_in_orchestrator(monkeypatch):
     assert decision["conf"]["deadline"] == "2026-08-08T19:15:00+00:00"
     assert decision["conf"]["catalog_contract"] == ""
 
+    hm_decision = module.select_fotmob_lane(
+        now_utc=now,
+        child_running=False,
+        refresh_done_today=True,
+        players_done_today=True,
+        heatmaps_done_today=False,
+        last_failure_ended_at=None,
+    )
+    assert isinstance(hm_decision, dict)
+    assert hm_decision["lane"] == "heatmaps"
+    assert hm_decision["conf"]["deadline"] == "2026-08-08T19:15:00+00:00"
+    assert hm_decision["conf"]["catalog_contract"] == ""
+
     assert (
         module.select_fotmob_lane(
             now_utc=now,
             child_running=False,
             refresh_done_today=True,
             players_done_today=True,
+            heatmaps_done_today=True,
             last_failure_ended_at=None,
         )
         is False
