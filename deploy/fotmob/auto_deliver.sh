@@ -120,7 +120,7 @@ ATTEMPTED=$STATE/fotmob-auto-deliver-attempted-$(date -u +%F)
 CAMPAIGN_HOLD=$STATE/fotmob-campaign.hold
 OFF=$STATE/fotmob-auto-deliver.off            # выключатель: ставит человек или сам автомат
 # Бюджет B6: 90 с settle + 300 с parse + 52 exec × 10 с + 900 с
-# на 19 файлов pytest + 590 с запаса = 2400 с. Exec/сьют могут зависнуть:
+# на 21 файл pytest + 590 с запаса = 2400 с. Exec/сьют могут зависнуть:
 # это бюджет ожидания, внешний timeout остаётся обязательным.
 DELIVER_TIMEOUT=${DELIVER_TIMEOUT:-2400}
 TG_ENV=${TG_ENV:-${FOTMOB_TG_ENV:?FOTMOB_TG_ENV не задан в env-файле}}   # файл с токеном/чатом Telegram

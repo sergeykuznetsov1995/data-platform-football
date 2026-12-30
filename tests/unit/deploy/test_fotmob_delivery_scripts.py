@@ -1715,6 +1715,80 @@ for statement in sys.argv[-1].split(";"):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("c1_paused", [True, False])
+def test_checkout_barrier_drains_and_restores_present_retired_dags_during_cutover(
+    tmp_path: Path, c1_paused: bool
+) -> None:
+    """7->2 cutover & 2->7 rollback: barrier pauses, drains, and restores retired rows when present."""
+    import sqlite3
+    import sys
+
+    w = _phase2_world(tmp_path, "")
+    _date_stub(w["stubs"], "2000")
+    db_path = tmp_path / "metadata.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE dag (dag_id TEXT PRIMARY KEY, is_paused BOOLEAN)")
+        db.executemany("INSERT INTO dag VALUES (?, ?)", [
+            ("dag_orchestrate_fotmob", False),
+            ("dag_refresh_fotmob_c1", c1_paused),
+            ("dag_backfill_fotmob", True),
+        ])
+        db.execute("CREATE TABLE dag_run (dag_id TEXT, state TEXT)")
+        db.execute("CREATE TABLE task_instance (dag_id TEXT, state TEXT)")
+        db.execute("CREATE TABLE variable (key TEXT PRIMARY KEY, val TEXT, is_encrypted BOOLEAN)")
+        if not c1_paused:
+            db.execute("INSERT INTO dag_run VALUES ('dag_refresh_fotmob_c1', 'running')")
+            db.execute("INSERT INTO task_instance VALUES ('dag_refresh_fotmob_c1', 'running')")
+    sql_runner = tmp_path / "metadata.py"
+    sql_runner.write_text('''import sqlite3
+import sys
+
+class BoolAnd:
+    def __init__(self):
+        self.value = True
+    def step(self, value):
+        self.value = self.value and bool(value)
+    def finalize(self):
+        return self.value
+
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.create_aggregate("bool_and", 1, BoolAnd)
+if "FROM task_instance" in sys.argv[-1]:
+    db.execute("UPDATE task_instance SET state='success' WHERE dag_id='dag_refresh_fotmob_c1'")
+    db.execute("UPDATE dag_run SET state='success' WHERE dag_id='dag_refresh_fotmob_c1'")
+for statement in sys.argv[-1].split(";"):
+    if not statement.strip():
+        continue
+    cursor = db.execute(statement.replace(" FOR UPDATE", ""))
+    if cursor.description:
+        for row in cursor:
+            print("|".join("t" if value == 1 else "f" if value == 0 else str(value)
+                           for value in row) if len(row) == 2 else row[0])
+''')
+    docker = w["stubs"] / "docker"
+    fallback = w["stubs"] / "docker-fallback"
+    shutil.copy(docker, fallback)
+    _stub(w["stubs"], "docker", 'case "$*" in\n'
+          '  *psql*) exec "' + sys.executable + '" "' + str(sql_runner) + '" "' + str(db_path) + '" "${@: -1}" ;;\n'
+          'esac\nexec "' + str(fallback) + '" "$@"\n')
+    script = tmp_path / "barrier.sh"
+    script.write_text(f'. "{DEPLOY / "delivery_barrier.sh"}"\n'
+                      f'barrier_checkout -B deploy/test "{w["two"]}" || exit 11\n'
+                      'barrier_release || exit 14\n')
+    proc = _run(script, env_file=w["env_file"], stubs=w["stubs"],
+                extra_env={**w["values"], "TREE": str(w["repo"]), "BARRIER_WAIT": "2"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    with sqlite3.connect(db_path) as db:
+        paused = dict(db.execute("SELECT dag_id, is_paused FROM dag"))
+    assert paused == {
+        "dag_orchestrate_fotmob": 0,
+        "dag_refresh_fotmob_c1": int(c1_paused),
+        "dag_backfill_fotmob": 1,
+    }
+    assert not (w["state"] / "fotmob-delivery-pauses").exists()
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("broken", ["empty", "duplicate", "unknown", "symlink", "unterminated"])
 def test_checkout_barrier_rejects_a_damaged_pause_journal(tmp_path: Path, broken: str) -> None:
     w = _phase2_world(tmp_path, "fotmob_orchestrated__race|failed|2026-09-08T00:00:10|refresh")
@@ -1730,7 +1804,7 @@ def test_checkout_barrier_rejects_a_damaged_pause_journal(tmp_path: Path, broken
     journal.write_text("".join(row + "\n" for row in rows))
     if broken == "unterminated":
         with journal.open("a") as output:
-            output.write("dag_orchestrate_fotmob|f")
+            output.write("dag_refresh_fotmob_c1|f")
     if broken == "symlink":
         journal.rename(tmp_path / "journal-target")
         journal.symlink_to(tmp_path / "journal-target")

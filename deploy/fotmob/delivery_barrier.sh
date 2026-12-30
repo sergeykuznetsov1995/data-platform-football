@@ -49,15 +49,21 @@ barrier_sql() {
 barrier_init() {
   BARRIER_JOURNAL="$FOTMOB_STATE_DIR/fotmob-delivery-pauses"
   BARRIER_VAR_KEY="fotmob.delivery_barrier.v1"
-  BARRIER_DAGS="'dag_orchestrate_fotmob'"
+  # Keep retired C1/legacy DAGs in the optional allow-list so 7->2 cutover and
+  # 2->7 rollback still pause, drain, and restore any row present in metadb
+  # without failing once those rows are gone.
+  BARRIER_DAGS="'dag_orchestrate_fotmob','dag_trigger_fotmob_daily','dag_refresh_fotmob','dag_backfill_fotmob','dag_collect_fotmob_players','dag_refresh_fotmob_c1'"
 }
 barrier_journal_valid() {
-  local lines
+  local lines nl_lines unique_dags
   [ -f "$BARRIER_JOURNAL" ] && [ ! -L "$BARRIER_JOURNAL" ] || return 1
   lines=$(grep -c '^' "$BARRIER_JOURNAL" || true)
-  [ "$lines" = 1 ] || return 1
+  nl_lines=$(wc -l < "$BARRIER_JOURNAL" | tr -d ' ')
+  [ "$lines" -ge 1 ] && [ "$lines" -le 6 ] && [ "$nl_lines" = "$lines" ] || return 1
   [ "$(grep -cE '^dag_orchestrate_fotmob\|[tf]$' "$BARRIER_JOURNAL")" = 1 ] || return 1
-  ! grep -qvE '^dag_orchestrate_fotmob\|[tf]$' "$BARRIER_JOURNAL"
+  ! grep -qvE '^dag_(orchestrate_fotmob|trigger_fotmob_daily|refresh_fotmob|backfill_fotmob|collect_fotmob_players|refresh_fotmob_c1)\|[tf]$' "$BARRIER_JOURNAL" || return 1
+  unique_dags=$(cut -d'|' -f1 "$BARRIER_JOURNAL" | sort -u | wc -l | tr -d ' ')
+  [ "$unique_dags" = "$lines" ]
 }
 barrier_release() {
   local dag paused restored sql=""
@@ -66,7 +72,7 @@ barrier_release() {
   barrier_journal_valid || return 1
   while IFS='|' read -r dag paused; do
     case "$dag" in
-      dag_orchestrate_fotmob) ;;
+      dag_orchestrate_fotmob|dag_trigger_fotmob_daily|dag_refresh_fotmob|dag_backfill_fotmob|dag_collect_fotmob_players|dag_refresh_fotmob_c1) ;;
       *) return 1 ;;
     esac
     case "$paused" in
@@ -97,7 +103,8 @@ barrier_acquire() {
   barrier_init
   if [ ! -e "$BARRIER_JOURNAL" ] && [ ! -L "$BARRIER_JOURNAL" ]; then
     snapshot=$(barrier_sql "SELECT dag_id, is_paused FROM dag WHERE dag_id IN ($BARRIER_DAGS) ORDER BY dag_id;") || return 1
-    [ "$(printf '%s\n' "$snapshot" | wc -l)" = 1 ] || return 1
+    [ -n "$snapshot" ] || return 1
+    [ "$(printf '%s\n' "$snapshot" | wc -l)" -ge 1 ] && [ "$(printf '%s\n' "$snapshot" | wc -l)" -le 6 ] || return 1
     printf '%s\n' "$snapshot" | grep -qxE 'dag_orchestrate_fotmob\|[tf]' || return 1
     tmp=$(mktemp "$FOTMOB_STATE_DIR/.fotmob-pauses.XXXXXX") || return 1
     printf '%s\n' "$snapshot" > "$tmp" && mv -T -- "$tmp" "$BARRIER_JOURNAL" || return 1
@@ -113,7 +120,7 @@ barrier_acquire() {
     # Блокировка dag сериализует паузу с созданием scheduled DagRun. Если
     # queued/running запуск всё же появился (например, ручной), снимаем лишь
     # собственную паузу и повторяем drain. Исходные паузы владельца сохраняем.
-    paused=$(barrier_sql "BEGIN; INSERT INTO variable (key, val, is_encrypted) VALUES ('$BARRIER_VAR_KEY', '1', false) ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val, is_encrypted = false; SELECT dag_id FROM dag WHERE dag_id IN ($BARRIER_DAGS) FOR UPDATE; UPDATE dag SET is_paused=true WHERE dag_id IN ($BARRIER_DAGS) AND NOT EXISTS (SELECT 1 FROM dag_run WHERE dag_run.dag_id=dag.dag_id AND state IN ('running','queued')); UPDATE dag SET is_paused=false WHERE dag_id IN ($owned) AND EXISTS (SELECT 1 FROM dag_run WHERE dag_run.dag_id=dag.dag_id AND state IN ('running','queued')); SELECT CASE WHEN count(*) = 1 AND bool_and(is_paused) THEN 0 ELSE 1 END FROM dag WHERE dag_id IN ($BARRIER_DAGS); COMMIT;") || return 1
+    paused=$(barrier_sql "BEGIN; INSERT INTO variable (key, val, is_encrypted) VALUES ('$BARRIER_VAR_KEY', '1', false) ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val, is_encrypted = false; SELECT dag_id FROM dag WHERE dag_id IN ($BARRIER_DAGS) FOR UPDATE; UPDATE dag SET is_paused=true WHERE dag_id IN ($BARRIER_DAGS) AND NOT EXISTS (SELECT 1 FROM dag_run WHERE dag_run.dag_id=dag.dag_id AND state IN ('running','queued')); UPDATE dag SET is_paused=false WHERE dag_id IN ($owned) AND EXISTS (SELECT 1 FROM dag_run WHERE dag_run.dag_id=dag.dag_id AND state IN ('running','queued')); SELECT CASE WHEN count(*) FILTER (WHERE dag_id = 'dag_orchestrate_fotmob') = 1 AND bool_and(is_paused) THEN 0 ELSE 1 END FROM dag WHERE dag_id IN ($BARRIER_DAGS); COMMIT;") || return 1
     paused=${paused##*$'\n'}
     case "$paused" in 0|1) ;; *) return 1 ;; esac
     idle=0
