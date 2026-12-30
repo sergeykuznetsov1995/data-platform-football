@@ -1237,14 +1237,10 @@ def _daily_bronze_dq(**context) -> dict[str, Any]:
     return report
 
 
-# The isolated Bronze release selects the new parser. Other deployments keep their
-# existing DAG graph until they explicitly migrate; a misspelled mode fails closed.
+# The isolated Bronze release selects the daily refresh parser. Other deployments
+# keep their existing DAG graph until they explicitly migrate; a misspelled mode fails closed.
 _engine = os.environ.get("TM_INGEST_ENGINE", "native_v2")
-if _engine == "core":
-    from utils.transfermarkt_core_dag import build_core_dag
-
-    dag = build_core_dag()
-elif _engine == "daily_refresh":
+if _engine == "daily_refresh":
     from utils.transfermarkt_daily_refresh_dag import build_daily_refresh_dag
 
     dag = build_daily_refresh_dag()

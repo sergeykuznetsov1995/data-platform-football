@@ -57,12 +57,8 @@
 Любой запуск, снятие паузы, доставка и запись в Bronze влияют на production и
 **требуют разрешения владельца**.
 
-- Проверка на сохранённых страницах без записи: архив со штатным `manifest.json` в
-  `/opt/airflow/logs/transfermarkt-core/replays/<package>`, затем ручной запуск
-  `dag_ingest_transfermarkt` с параметрами `package`, `league`, `season`; число строк — в XCom.
-- Публикация реестра и captures: `python -m dags.scripts.stage_transfermarkt_bronze_cycle registry`,
-  затем `captures` с `--started-at`, `--attempts`, `--traffic` — под пользователем Airflow, по
-  [deploy README](../../deploy/transfermarkt/README.md).
+- Проверка на сохранённых страницах без записи: оффлайн replay через
+  `dags/scripts/run_transfermarkt_careers_replay.py` и `run_transfermarkt_squads_replay.py`.
 - Снятие паузы DAG — через изолированный Airflow и только после bounded E2E с квитанцией,
   readback и DQ.
 - Ручной выкат: `bash deploy/transfermarkt/freeze_release.sh <sha>`, затем

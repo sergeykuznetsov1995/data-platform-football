@@ -29,9 +29,13 @@ def _float_env(name: str, default: float) -> float:
     return float(raw) if raw else default
 
 
+def require_scheduled_writes() -> None:
+    if os.getenv("TM_STANDING_POLICY_ENABLED", "").strip().lower() != "true":
+        raise ValueError("Scheduled Transfermarkt Bronze writes are disabled")
+
+
 def run_scan_task(**context: Any) -> dict[str, Any]:
     """Sweep due players via batched tmapi /players packets under standing policy."""
-    from dags.scripts.run_transfermarkt_bronze_cycle import require_scheduled_writes
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
     from scrapers.transfermarkt.daily_refresh import (
         DEFAULT_STATE_FILE,
@@ -140,7 +144,6 @@ def run_scan_task(**context: Any) -> dict[str, Any]:
 
 def run_refresh_task(**context: Any) -> dict[str, Any]:
     """Refresh queued changed players through PyIcebergBronzeWriter under standing policy."""
-    from dags.scripts.run_transfermarkt_bronze_cycle import require_scheduled_writes
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
     from scrapers.transfermarkt.daily_refresh import (
         DEFAULT_STATE_FILE,
