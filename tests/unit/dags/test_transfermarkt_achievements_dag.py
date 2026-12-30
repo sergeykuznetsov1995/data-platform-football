@@ -15,6 +15,7 @@ def test_achievement_dag_is_bounded_paused_and_single_stream():
     assert task._init_kwargs["execution_timeout"] == timedelta(minutes=45)
     assert "env" not in task.template_fields
     assert "TM_RUN_ID" not in task.env
+    assert all("{{" not in str(v) for v in task.env.values())
     assert task.env["TM_REQUIRE_METERED_PROXY"] == "true"
     assert task.env["TRANSFERMARKT_REQUIRE_RAW_STORE"] == "true"
     assert task.env["TM_ACHIEVEMENT_MAX_RECIPIENTS"] == "180"

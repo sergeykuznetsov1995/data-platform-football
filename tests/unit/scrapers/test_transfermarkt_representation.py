@@ -6,12 +6,35 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from scrapers.transfermarkt.offline_qualification import CaptureExport
 from scrapers.transfermarkt.raw_store import RawResponseStore
+
+
+class _CaptureExport:
+    """Minimal offline reader for saved representation fixture body/receipt pairs."""
+
+    def __init__(self, index: Path):
+        self.root = Path(index).resolve().parent
+        entries = json.loads(Path(index).read_bytes())
+        self.records: dict[str, tuple[bytes, dict]] = {}
+        for entry in entries:
+            body_path = (self.root / entry["body_path"]).resolve()
+            receipt_path = (self.root / entry["receipt_path"]).resolve()
+            body = body_path.read_bytes()
+            receipt = json.loads(receipt_path.read_bytes())
+            identity = receipt["capture_id"]
+            assert hashlib.sha256(body).hexdigest() == receipt["content_hash"]
+            assert len(body) == receipt["decoded_bytes"]
+            self.records[identity] = (body, receipt)
+
+    def load_capture(self, identity: str):
+        body, receipt = self.records[identity]
+        assert receipt["status_code"] == 200
+        return body, SimpleNamespace(**receipt)
 from scrapers.transfermarkt.representation import (
     RepresentationParseError,
     RepresentationUniverse,
@@ -285,7 +308,7 @@ def test_empty_universe_is_not_automatic_success(tmp_path):
 
 def test_real_cache_fixtures_cover_55_clubs_and_replay_exactly():
     selection = json.loads((FIXTURES / 'selection.json').read_text())
-    source = CaptureExport(FIXTURES / 'captures.json')
+    source = _CaptureExport(FIXTURES / 'captures.json')
     roster = RepresentationUniverse.from_dict(json.loads((FIXTURES / 'universe.json').read_text()))
     first = extract_representation_observations(source, roster, extracted_at=EXTRACTED)
     second = extract_representation_observations(source, roster, extracted_at=EXTRACTED)

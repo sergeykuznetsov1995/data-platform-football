@@ -220,6 +220,7 @@ def test_runtime_refuses_unmetered_or_rawless_execution(tmp_path):
 
 
 def test_resolve_run_id_uses_airflow_ctx_and_rejects_unrendered_jinja_literal():
+    assert runner._resolve_run_id({"TM_RUN_ID": "explicit-1"}, NOW) == "explicit-1"
     assert runner._resolve_run_id({"AIRFLOW_CTX_DAG_RUN_ID": "scheduled__2026-12-05T00:00:00+00:00"}, NOW) == (
         "scheduled__2026-12-05T00:00:00+00:00"
     )

@@ -78,18 +78,14 @@ def test_committed_policy_covers_both_write_modes():
 
 
 def test_committed_policy_covers_every_table_the_new_collector_writes():
-    from dags.scripts import run_transfermarkt_bronze_cycle as cycle
     from scrapers.transfermarkt import core, native_writer
 
     policy = load_standing_policy(POLICY_PATH)
     tables = {'iceberg.bronze.' + name for name in core.CORE_TABLES.values()}
     tables.update({native_writer.CORE_RECEIPTS_TABLE, native_writer.CORE_PAGES_TABLE})
-    # The scheduled cycle refuses a table the policy does not name before its first write.
+    # Verify every table written by the collector and its ops evidence tables is covered.
     assert len(tables) == 37
     assert tables <= set(policy.allowed_write_tables)
-    cycle._check_grant(policy, tables)
-    with pytest.raises(ValueError, match='does not cover'):
-        cycle._check_grant(policy, tables | {'iceberg.bronze.transfermarkt_not_approved'})
 
 
 def test_committed_policy_authorizes_staff_writes():

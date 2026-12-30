@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import importlib.util
 import json
 import math
 import os
-import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,117 +10,12 @@ from pathlib import Path
 import pytest
 
 
-ROOT = Path(__file__).resolve().parents[3]
-SCRIPT = ROOT / "dags" / "scripts" / "run_transfermarkt_discovery.py"
-
-
-class _Stub:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError("stubbed dependency is not used in these tests")
-
-
-def _install_dependency_stubs() -> None:
-    """Stub heavy packages that do not exist in this trimmed worktree.
-
-    Only the names imported at module load time are provided; none of the
-    atomic-JSON behavior under test touches them.
-    """
-    import types
-    import unittest.mock as mock
-
-    def mod(name: str, **attrs) -> types.ModuleType:
-        module = types.ModuleType(name)
-        for attr, value in attrs.items():
-            setattr(module, attr, value)
-        sys.modules.setdefault(name, module)
-        return module
-
-    if "dags.utils" not in sys.modules:
-        mod("dags")
-        mod(
-            "dags.utils",
-            transfermarkt_registry_publish=mod(
-                "dags.utils.transfermarkt_registry_publish",
-                REGISTRY_STATE_TABLE="state",
-                COMPETITIONS_TABLE="competitions",
-                EDITIONS_TABLE="editions",
-            ),
-        )
-        mod(
-            "dags.utils.transfermarkt_approval",
-            ApprovalJournal=_Stub,
-            ApprovalPacket=_Stub,
-            ApprovalStateError=RuntimeError,
-            ApprovalValidationError=ValueError,
-            StandingPolicy=_Stub,
-            StandingPolicyScaling=_Stub,
-            load_standing_policy=mock.Mock(),
-        )
-        mod(
-            "dags.utils.transfermarkt_discovery_continuation",
-            DiscoveryContinuation=_Stub,
-            DiscoveryPortionComplete=type("DiscoveryPortionComplete", (Exception,), {}),
-            identity_for=mock.Mock(),
-            read_job=mock.Mock(),
-            WORK_SECONDS=1,
-            ensure_manual_delivery_admission=mock.Mock(),
-            MANUAL_DAG_ID="manual",
-        )
-    if "scrapers" not in sys.modules:
-        mod("scrapers")
-        mod("scrapers.utils")
-        mod("scrapers.utils.rate_limiter", RateLimiter=_Stub)
-        mod("scrapers.transfermarkt")
-        mod(
-            "scrapers.transfermarkt.client",
-            ProxyFilterLeaseProvider=_Stub,
-            CurrentPortionDeadlineExceeded=type(
-                "CurrentPortionDeadlineExceeded", (Exception,), {}
-            ),
-            TransfermarktHttpClient=_Stub,
-            redact_sensitive=lambda value: value,
-        )
-        mod(
-            "scrapers.transfermarkt.discovery",
-            EXTRA_COMPETITIONS=(),
-            MODES=("full", "daily", "auto"),
-            PreviousRegistry=_Stub,
-            discover_competition_registry=mock.Mock(),
-            load_countries=mock.Mock(),
-        )
-        mod(
-            "scrapers.transfermarkt.models",
-            FetchOutcome=_Stub,
-            FetchStatus=_Stub,
-            HARD_PROVIDER_BYTE_BUDGET=0,
-            SOFT_PROVIDER_BYTE_STOP=0,
-            SharedTrafficLedger=_Stub,
-            stable_payload_hash=mock.Mock(),
-        )
-        mod(
-            "scrapers.transfermarkt.registry",
-            ClassificationStatus=_Stub,
-            RegistryPage=_Stub,
-            RegistrySnapshot=_Stub,
-            deterministic_scope_id=mock.Mock(),
-            reconcile_registry_pages=mock.Mock(),
-        )
-
-
-def _load():
-    _install_dependency_stubs()
-    name = "run_transfermarkt_discovery_atomic_json_test_module"
-    spec = importlib.util.spec_from_file_location(name, SCRIPT)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+from dags.scripts import run_transfermarkt_discovery as _discovery_module
 
 
 @pytest.fixture()
 def module():
-    return _load()
+    return _discovery_module
 
 
 @pytest.fixture()
