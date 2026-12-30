@@ -822,7 +822,15 @@ class TransfermarktStreamPermitController(TransfermarktRequestPermitController):
     # Exit challenges closer together than this, on distinct exits, hold the source.
     EXIT_CHALLENGE_WINDOW_SECONDS = 600.0
 
-    def __init__(self, *, streams, state_path=None, clock=time.time, **kwargs):
+    def __init__(
+        self,
+        *,
+        streams,
+        state_path=None,
+        clock=time.time,
+        requests_per_minute: int | None = None,
+        **kwargs,
+    ):
         from scrapers.transfermarkt.streams import RefusalCounters, SourceStopState, StreamRateState
 
         # Exits that answered a challenge recently (fingerprint -> stamp), and
@@ -830,7 +838,10 @@ class TransfermarktStreamPermitController(TransfermarktRequestPermitController):
         self._recent_challenge_exits: dict[str, float] = {}
         self._exit_feedback_results: dict[str, dict[str, Any]] = {}
         self._probe_feedback_permits: set[str] = set()
-        super().__init__(requests_per_minute=streams.requests_per_minute,
+        effective_rpm = streams.requests_per_minute if requests_per_minute is None else requests_per_minute
+        if type(effective_rpm) is not int or not 1 <= effective_rpm <= 30:
+            raise ValueError('TM per-controller requests/minute must be in 1..30')
+        super().__init__(requests_per_minute=effective_rpm,
                          clock=clock, state_path=None, **kwargs)
         self.streams = streams
         self.state_path = str(state_path or '')
@@ -867,7 +878,9 @@ class TransfermarktStreamPermitController(TransfermarktRequestPermitController):
         else:
             saved = legacy
         try:
-            self.rate = StreamRateState(streams, clock(), saved)
+            self.rate = StreamRateState(
+                streams, clock(), saved, requests_per_minute=effective_rpm
+            )
             if legacy is not None:
                 # Validate the rollback-compatible file even when a v2 sidecar
                 # exists. A legacy gateway may have granted since rollback;
@@ -1469,6 +1482,7 @@ class Lease:
     canonical_url: str = ""
     source: str = ""
     stream_id: str = ""
+    lane: str = "default"
     workload_plan: SignedDagRunPlan | None = field(default=None, repr=False)
     allocation_claim: AllocationClaim | None = field(default=None, repr=False)
 
@@ -1849,6 +1863,8 @@ def _lease_host_allowed(lease: Lease | None, host: str, port: int = 443) -> bool
         "transfermarkt",
         "transfermarkt_backfill",
     }:
+        if getattr(lease, "lane", "default") == "tmapi":
+            return _tm_host_group(normalized) == "tmapi"
         return normalized in TRANSFERMARKT_PROXY_ALLOWED_HOSTS
     # Unknown lease sources never receive an unrestricted paid exit.  A
     # credential-less development listener is still blocked from local/private nets.
@@ -2133,13 +2149,32 @@ def _tm_lease_occupies_slot(lease):
             or lease.reserved_bytes > 0 or lease.global_budget_escrow_bytes > 0)
 
 
+def _tm_lease_lane(metadata):
+    lane = str((metadata or {}).get('lane') or '').strip().lower()
+    if lane in ('', 'default', 'web'):
+        return 'default'
+    if lane == 'tmapi':
+        if _tm_host_group_of_url((metadata or {}).get('canonical_url')) != 'tmapi':
+            raise ValueError('Transfermarkt tmapi lane lease requires a tmapi canonical_url')
+        return 'tmapi'
+    raise ValueError('invalid Transfermarkt lease lane')
+
+
 def _transfermarkt_stream_for_lease(source, metadata):
     streams = TRANSFERMARKT_STREAMS.ids(source)
     requested = str(metadata.get('stream_id') or '').strip()
     if requested and requested not in streams:
         raise ValueError('Transfermarkt stream is disabled or belongs to another lane')
-    occupied = {lease.stream_id for lease in LEASES.values()
-                if _tm_lease_occupies_slot(lease)}
+    if TRANSFERMARKT_TMAPI_REQUEST_PERMITS is not None and source == 'transfermarkt':
+        req_lane = _tm_lease_lane(metadata)
+        occupied = {
+            lease.stream_id
+            for lease in LEASES.values()
+            if _tm_lease_occupies_slot(lease) and getattr(lease, 'lane', 'default') == req_lane
+        }
+    else:
+        occupied = {lease.stream_id for lease in LEASES.values()
+                    if _tm_lease_occupies_slot(lease)}
     candidates = (requested,) if requested else streams
     chosen = next((stream for stream in candidates if stream not in occupied), None)
     if chosen is None:
@@ -3430,8 +3465,11 @@ def _create_lease(
         )
     ]
     stream_id = ''
+    lease_lane = 'default'
     if _transfermarkt_only() and TRANSFERMARKT_STREAMS is not None:
         stream_id = _transfermarkt_stream_for_lease(source, metadata)
+        if source == 'transfermarkt' and TRANSFERMARKT_TMAPI_REQUEST_PERMITS is not None:
+            lease_lane = _tm_lease_lane(metadata)
     if source == "transfermarkt_backfill" and not _transfermarkt_only():
         if any(item.source == "transfermarkt_backfill" for item in active_leases):
             raise RuntimeError(
@@ -3568,6 +3606,7 @@ def _create_lease(
             canonical_url=canonical_url,
             source=source,
             stream_id=stream_id,
+            lane=lease_lane,
             workload_plan=workload_plan,
             allocation_claim=allocation_claim,
             allocation_id=(
@@ -5224,6 +5263,7 @@ def _transfermarkt_permit_health() -> dict[str, Any]:
     tmapi = TRANSFERMARKT_TMAPI_REQUEST_PERMITS
     tmapi_health: dict[str, Any] = {}
     if isinstance(tmapi, TransfermarktStreamPermitController):
+        tmapi_health['transfermarkt_tmapi_requests_per_minute'] = tmapi.requests_per_minute
         tmapi_health['transfermarkt_tmapi_source_stop'] = _tm_source_stop_health(tmapi)
         tmapi_health['transfermarkt_tmapi_source_slow_until'] = tmapi.rate.source_slow
         tmapi_health['transfermarkt_tmapi_alerts'] = ([
@@ -5544,6 +5584,10 @@ async def _handle_control(
                     or not secrets.compare_digest(lease.token, str(request.get('lease_token') or ''))
                     or (path not in feedback_like_paths and not lease.usable)):
                     raise TransfermarktPermitError('permit requires its authenticated live lease')
+                if getattr(lease, 'lane', 'default') == 'tmapi' and (
+                    path not in origin_twin_paths or host_group != 'tmapi'
+                ):
+                    raise TransfermarktPermitError('tmapi lane lease only admits tmapi origin permits')
                 stream_options = {'stream_id': lease.stream_id}
             if _transfermarkt_only():
                 # #1387: no budget flags; a configured class is a ready class.
@@ -7032,6 +7076,10 @@ async def main() -> None:
                     default=int(os.environ.get('TM_HISTORY_STREAMS', '0')))
     ap.add_argument('--transfermarkt-requests-per-minute', type=int,
                     default=int(os.environ.get('TM_REQUESTS_PER_MINUTE', '12')))
+    ap.add_argument('--transfermarkt-tmapi-requests-per-minute', type=int,
+                    default=(int(os.environ['TM_TMAPI_REQUESTS_PER_MINUTE'])
+                             if os.environ.get('TM_TMAPI_REQUESTS_PER_MINUTE', '').strip()
+                             else None))
     ap.add_argument(
         "--sofascore-max-active-leases",
         type=int,
@@ -7364,15 +7412,20 @@ async def main() -> None:
                 state_path=TRANSFERMARKT_PERMIT_STATE_PATH)
             # The API origin paces and stops on its own: a WAF pause of the
             # site never slows or holds it.
+            tmapi_rpm = getattr(args, 'transfermarkt_tmapi_requests_per_minute', None)
+            if tmapi_rpm is None:
+                tmapi_rpm = TRANSFERMARKT_STREAMS.requests_per_minute
             TRANSFERMARKT_TMAPI_REQUEST_PERMITS = TransfermarktStreamPermitController(
                 streams=TRANSFERMARKT_STREAMS,
+                requests_per_minute=tmapi_rpm,
                 state_path=(f'{TRANSFERMARKT_PERMIT_STATE_PATH}.tmapi'
                             if TRANSFERMARKT_PERMIT_STATE_PATH else None))
         else:
             TRANSFERMARKT_STREAMS = None
             TRANSFERMARKT_TMAPI_REQUEST_PERMITS = None
             if (getattr(args, 'transfermarkt_history_streams', 0) != 0
-                    or getattr(args, 'transfermarkt_requests_per_minute', 12) != 12):
+                    or getattr(args, 'transfermarkt_requests_per_minute', 12) != 12
+                    or getattr(args, 'transfermarkt_tmapi_requests_per_minute', None) is not None):
                 raise ValueError('TM parallel streams require the dedicated Transfermarkt gateway')
             TRANSFERMARKT_REQUEST_PERMITS = TransfermarktRequestPermitController(
                 requests_per_minute=TRANSFERMARKT_REQUESTS_PER_MINUTE,

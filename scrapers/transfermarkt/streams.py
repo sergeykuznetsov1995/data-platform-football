@@ -78,8 +78,21 @@ class StreamRateState:
     SCHEMA_VERSION = 2
     SLOT_IDS = frozenset({'current-0', 'history-0', 'history-1', 'history-2'})
 
-    def __init__(self, streams: TransfermarktStreams, now: float, saved=None):
+    def __init__(
+        self,
+        streams: TransfermarktStreams,
+        now: float,
+        saved=None,
+        *,
+        requests_per_minute: int | None = None,
+    ):
         self.streams = streams
+        if requests_per_minute is None:
+            self._requests_per_minute = streams.requests_per_minute
+        else:
+            if type(requests_per_minute) is not int or not 1 <= requests_per_minute <= 30:
+                raise ValueError('TM per-controller requests/minute must be in 1..30')
+            self._requests_per_minute = requests_per_minute
         self.last = {key: self._time(now) for key in sorted(self.SLOT_IDS)}
         self.slow = {key: 0.0 for key in self.last}
         self.pause = {key: 0.0 for key in self.last}
@@ -135,7 +148,7 @@ class StreamRateState:
     def ready_at(self, stream_id, now):
         if stream_id not in self.streams.stream_ids:
             raise ValueError('stream is disabled')
-        interval = 60.0 / self.streams.requests_per_minute
+        interval = 60.0 / self._requests_per_minute
         if now < max(self.slow[stream_id], self.source_slow):
             interval *= 2
         return max(self.last[stream_id] + interval, self.pause[stream_id])

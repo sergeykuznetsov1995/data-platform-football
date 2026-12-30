@@ -36,9 +36,9 @@ def test_daily_refresh_engine_builds_expected_dag_graph(monkeypatch):
         "refresh_changed_players",
     ]
     scan, refresh = py_tasks
-    assert scan.downstream_task_ids == {"refresh_changed_players"}
-    assert refresh.upstream_task_ids == {"scan_player_signals"}
-    assert scan._init_kwargs["pool"] == "transfermarkt_proxy"
+    assert scan.downstream_task_ids == set()
+    assert refresh.upstream_task_ids == set()
+    assert scan._init_kwargs["pool"] == "transfermarkt_control"
     assert refresh._init_kwargs["pool"] == "transfermarkt_proxy"
 
 
@@ -60,6 +60,8 @@ def test_run_scan_task_rotates_leases_across_chunks(monkeypatch, tmp_path):
     monkeypatch.setenv("TM_STANDING_POLICY_ENABLED", "true")
     monkeypatch.setenv("TM_DAILY_REFRESH_MAX_PACKETS", "3")
     monkeypatch.setenv("TM_DAILY_REFRESH_PACKETS_PER_LEASE", "1")
+    monkeypatch.delenv("TM_DAILY_REFRESH_TMAPI_RPM", raising=False)
+    monkeypatch.delenv("TM_TMAPI_REQUESTS_PER_MINUTE", raising=False)
     monkeypatch.setattr(mod, "STATE_DIR", tmp_path)
 
     universe = [
@@ -80,7 +82,9 @@ def test_run_scan_task_rotates_leases_across_chunks(monkeypatch, tmp_path):
         def close(self):
             self.closed = True
 
-    def _fake_build_live_client(*, cycle_id: str, task_id: str):
+    def _fake_build_live_client(*, cycle_id: str, task_id: str, rate_max_requests: int = 11, lane: str = "default"):
+        assert lane == "tmapi"
+        assert rate_max_requests == 18
         c = _FakeClient(cycle_id)
         clients.append(c)
         return c

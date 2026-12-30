@@ -21,12 +21,15 @@ from scrapers.transfermarkt.daily_refresh import (
     DEFAULT_DAILY_REFRESH_DIR,
     DEFAULT_MIN_RESCAN_HOURS,
     DEFAULT_STATE_FILE,
+    LEGACY_JSON_STATE_FILE,
     build_live_client,
     build_targeted_refresh_plan,
     daily_refresh_status,
+    daily_refresh_status_from_path,
     filter_due_players,
     load_daily_state,
     load_player_universe,
+    migrate_daily_state_json_to_sqlite,
     pack_signal_packets,
     refresh_changed_players,
     scan_player_signals,
@@ -126,6 +129,23 @@ def _build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="Inspect persisted signal freshness and changed queue")
     _add_common(status)
     status.add_argument("--skip-iceberg", action="store_true")
+
+    migrate = sub.add_parser(
+        "migrate-state",
+        help="Atomically migrate legacy JSON state into verified SQLite WAL DB (read-only on JSON)",
+    )
+    migrate.add_argument(
+        "--json-path",
+        type=Path,
+        default=DEFAULT_DAILY_REFRESH_DIR / LEGACY_JSON_STATE_FILE,
+    )
+    migrate.add_argument(
+        "--sqlite-path",
+        type=Path,
+        default=DEFAULT_DAILY_REFRESH_DIR / DEFAULT_STATE_FILE,
+    )
+    migrate.add_argument("--overwrite", action="store_true")
+    migrate.add_argument("--summary-out", type=Path)
     return parser
 
 
@@ -158,7 +178,6 @@ def _cmd_plan(args: argparse.Namespace, *, writer: PyIcebergBronzeWriter | None 
 
 
 def _cmd_status(args: argparse.Namespace, *, writer: PyIcebergBronzeWriter | None = None) -> int:
-    state = load_daily_state(_state_path(args.state_dir, args.state_file))
     universe_count: int | None = None
     if not args.skip_iceberg:
         w = writer or PyIcebergBronzeWriter()
@@ -166,8 +185,10 @@ def _cmd_status(args: argparse.Namespace, *, writer: PyIcebergBronzeWriter | Non
             w, leagues=_parse_csv(args.leagues), players=_parse_csv(args.players)
         )
         universe_count = len(universe)
-    report = daily_refresh_status(
-        state, universe_count=universe_count, min_rescan_hours=args.min_rescan_hours
+    report = daily_refresh_status_from_path(
+        _state_path(args.state_dir, args.state_file),
+        universe_count=universe_count,
+        min_rescan_hours=args.min_rescan_hours,
     )
     _emit(report, None)
     return 0
@@ -185,6 +206,14 @@ def main(
         return _cmd_plan(args, writer=writer)
     if args.command == "status":
         return _cmd_status(args, writer=writer)
+    if args.command == "migrate-state":
+        report = migrate_daily_state_json_to_sqlite(
+            args.json_path,
+            args.sqlite_path,
+            overwrite=args.overwrite,
+        )
+        _emit(report, args.summary_out)
+        return 0
 
     state_file = _state_path(args.state_dir, args.state_file)
     stop_flag = {"stop": False}
@@ -207,7 +236,17 @@ def main(
         )
         if args.dry_run:
             return _cmd_plan(args, writer=w)
-        live_client = client or build_live_client(cycle_id=args.cycle_id, task_id="daily_scan")
+        tmapi_rpm = int(
+            os.getenv("TM_DAILY_REFRESH_TMAPI_RPM")
+            or os.getenv("TM_TMAPI_REQUESTS_PER_MINUTE")
+            or "18"
+        )
+        live_client = client or build_live_client(
+            cycle_id=args.cycle_id,
+            task_id="daily_scan",
+            rate_max_requests=tmapi_rpm,
+            lane="tmapi",
+        )
         try:
             summary = scan_player_signals(
                 universe=universe,

@@ -10128,3 +10128,54 @@ def test_sofascore_1365_finished_claim_latched_lease_releases_retained_reservati
     assert lease.reserved_bytes == 0
     assert lease.provider_reserved_bytes == 0
     assert shared_mod._daily_reserved_bytes == 0
+
+
+def test_transfermarkt_tmapi_lane_coexists_with_web_and_enforces_origin_and_rpm(
+    shared_mod, monkeypatch, tmp_path
+):
+    _boot_transfermarkt_only(
+        shared_mod,
+        monkeypatch,
+        tmp_path,
+        extra_argv=("--transfermarkt-tmapi-requests-per-minute", "18"),
+    )
+    mgr = _FakeManager(["http://u:p@pool1.invalid:10001", "http://u:p@pool2.invalid:10002"])
+    web_meta = _tm_metadata()
+    web_meta["canonical_url"] = "https://www.transfermarkt.com/ceapi/marketValueDevelopment/graph/7"
+    tmapi_meta = _tm_metadata()
+    tmapi_meta["canonical_url"] = "https://tmapi.transfermarkt.technology/players?ids%5B%5D=7"
+    tmapi_meta["lane"] = "tmapi"
+
+    web_lease = shared_mod._create_lease(
+        mgr, max_bytes=1024 * 1024, ttl_seconds=300, metadata=web_meta, require_context=True
+    )
+    tmapi_lease = shared_mod._create_lease(
+        mgr, max_bytes=1024 * 1024, ttl_seconds=300, metadata=tmapi_meta, require_context=True
+    )
+    assert web_lease.stream_id == "current-0" and web_lease.lane == "default"
+    assert tmapi_lease.stream_id == "current-0" and tmapi_lease.lane == "tmapi"
+    assert web_lease.upstream != tmapi_lease.upstream
+
+    # Second web lease on default lane AND second tmapi lease on tmapi lane are both refused.
+    with pytest.raises(RuntimeError, match="reserved stream concurrency limit"):
+        shared_mod._create_lease(
+            mgr, max_bytes=1024, ttl_seconds=60, metadata=web_meta, require_context=True
+        )
+    with pytest.raises(RuntimeError, match="reserved stream concurrency limit"):
+        shared_mod._create_lease(
+            mgr, max_bytes=1024, ttl_seconds=60, metadata=tmapi_meta, require_context=True
+        )
+
+    # tmapi lane cannot request web host tunnels or use a web canonical_url.
+    assert shared_mod._lease_host_allowed(tmapi_lease, "tmapi.transfermarkt.technology", 443) is True
+    assert shared_mod._lease_host_allowed(tmapi_lease, "www.transfermarkt.com", 443) is False
+    bad_meta = dict(tmapi_meta, canonical_url="https://www.transfermarkt.com/")
+    with pytest.raises(ValueError, match="tmapi canonical_url"):
+        shared_mod._create_lease(
+            mgr, max_bytes=1024, ttl_seconds=60, metadata=bad_meta, require_context=True
+        )
+
+    # tmapi controller paces at 18 rpm while web controller remains at 12 rpm.
+    assert shared_mod.TRANSFERMARKT_TMAPI_REQUEST_PERMITS.requests_per_minute == 18
+    assert shared_mod.TRANSFERMARKT_REQUEST_PERMITS.requests_per_minute == 12
+    assert shared_mod._transfermarkt_permit_health()["transfermarkt_tmapi_requests_per_minute"] == 18

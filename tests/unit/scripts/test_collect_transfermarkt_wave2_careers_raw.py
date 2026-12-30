@@ -257,3 +257,63 @@ def test_cli_collect_requires_transport_permission_and_plan_is_offline(tmp_path,
         "remaining": 1,
         "targets_total": 2,
     }
+
+
+@pytest.mark.parametrize("web_failure", ["pause", "waf_202"])
+def test_dual_lane_keeps_tmapi_running_when_web_stops_and_resumes_only_ceapi(tmp_path, web_failure):
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    targets = [
+        CareerTarget("1000273", "MLS1", "2026", "2025"),
+        CareerTarget("52896", "BRA1", "2026", "2025"),
+        CareerTarget("122155", "BRA1", "2026", "2025"),
+    ]
+    tmapi_client = _Client(raw_store, lambda _url: (200, {"data": []}))
+
+    def failing_web(url):
+        if web_failure == "pause":
+            return SourceStreamPaused(1798000000.0)
+        return (202, {"challenge": "aws-waf"})
+
+    web_client = _Client(raw_store, failing_web)
+    checkpoint_path = tmp_path / "wave2-compact.json"
+    checkpoint: dict = {}
+
+    first = collect_careers_raw(
+        targets,
+        checkpoint,
+        tmapi_client_factory=lambda: tmapi_client,
+        web_client_factory=lambda: web_client,
+        close_client=lambda c: c.close(),
+        save_checkpoint=lambda data: collector._save_compact_checkpoint(checkpoint_path, data),
+        log=lambda _line: None,
+    )
+
+    assert first.tmapi_stopped_reason is None
+    assert first.web_stopped_reason is not None
+    assert first.tmapi_captures_run == 12
+    assert first.web_captures_run == 0
+    assert len(tmapi_client.calls) == 12
+    assert all(collector.is_tmapi_url(u) for u in tmapi_client.calls)
+    assert len(web_client.calls) == 1
+    assert not collector.is_tmapi_url(web_client.calls[0])
+    assert tmapi_client.closed and web_client.closed
+    raw_text = checkpoint_path.read_text(encoding="utf-8")
+    assert "\n" not in raw_text  # compact single-line JSON
+
+    # Second run resumes ONLY the missing 6 ceapi URLs (0 duplicate tmapi requests).
+    tmapi_2 = _Client(raw_store, lambda _url: (200, {"data": []}))
+    web_2 = _Client(raw_store, lambda _url: (200, {"data": []}))
+    second = collect_careers_raw(
+        targets,
+        json.loads(raw_text),
+        tmapi_client_factory=lambda: tmapi_2,
+        web_client_factory=lambda: web_2,
+        close_client=lambda c: c.close(),
+        save_checkpoint=lambda data: collector._save_compact_checkpoint(checkpoint_path, data),
+        log=lambda _line: None,
+    )
+    assert second.stopped_reason is None
+    assert second.complete_total == 3
+    assert tmapi_2.calls == []
+    assert len(web_2.calls) == 6
+    assert all(not collector.is_tmapi_url(u) for u in web_2.calls)
