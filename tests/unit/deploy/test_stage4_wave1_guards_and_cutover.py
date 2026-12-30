@@ -286,3 +286,29 @@ def test_cutover_script_has_no_dotenv_substring_and_runs_check_and_fails_closed(
     cln = subprocess.run(["bash", str(CUTOVER_SH), "--cleanup-legacy"], env=env, capture_output=True, text=True)
     assert cln.returncode == 1
     assert "refusing cleanup" in cln.stderr
+
+    # Even with valid mount/state/dirs, --cleanup-legacy must refuse if crontab still points to legacy paths
+    # or if `docker ps` fails while checking legacy release roots.
+    (tmp_path / "varlib" / "espn" / "state").mkdir(parents=True)
+    (tmp_path / "varlib" / "espn" / "state" / "accepted").write_text("a" * 40 + "\n", encoding="utf-8")
+    (tmp_path / "varlib" / "clubelo" / "deliveries").mkdir(parents=True)
+    (tmp_path / "varlib" / "understat" / "deliveries").mkdir(parents=True)
+    legacy_rel = tmp_path / "legacy-root" / "espn-release-old"
+    legacy_rel.mkdir(parents=True)
+    docker_stub.write_text(
+        "#!/bin/bash\n"
+        f"if [ \"$1\" = inspect ]; then echo {tmp_path / 'opt-espn-releases' / 'release-abc' / 'deploy/espn/dags'}; exit 0; fi\n"
+        "if [ \"$1\" = ps ]; then exit 1; fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    crontab_stub.write_text("#!/bin/bash\necho '10 * * * * /root/understat-auto-deliver.sh'\n", encoding="utf-8")
+    cln_cron = subprocess.run(["bash", str(CUTOVER_SH), "--cleanup-legacy"], env=env, capture_output=True, text=True)
+    assert cln_cron.returncode == 1
+    assert "crontab still references legacy" in cln_cron.stderr
+
+    crontab_stub.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    cln_ps = subprocess.run(["bash", str(CUTOVER_SH), "--cleanup-legacy"], env=env, capture_output=True, text=True)
+    assert cln_ps.returncode == 1
+    assert "docker ps failed" in cln_ps.stderr
+    assert legacy_rel.is_dir()

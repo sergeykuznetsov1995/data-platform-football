@@ -176,6 +176,14 @@ apply_mode() {
   [ -f "$LEGACY_UNDERSTAT_SCRIPT" ] && cp -a "$LEGACY_UNDERSTAT_SCRIPT" "$bk/understat-auto-deliver.sh.before"
 
   if [ -d "$LEGACY_ESPN_DEPLOY/state" ]; then
+    if [ -e "$LEGACY_ESPN_DEPLOY/state/inflight" ]; then
+      echo "ERROR: refusing apply — $LEGACY_ESPN_DEPLOY/state/inflight exists" >&2
+      exit 1
+    fi
+    if [ -f "$LEGACY_ESPN_DEPLOY/state/lock" ]; then
+      exec 8>"$LEGACY_ESPN_DEPLOY/state/lock"
+      flock -n 8 || { echo "ERROR: refusing apply — legacy ESPN auto_deliver lock is held" >&2; exit 1; }
+    fi
     for entry in "$LEGACY_ESPN_DEPLOY/state"/*; do
       [ -e "$entry" ] || continue
       local base
@@ -185,6 +193,9 @@ apply_mode() {
         cp -a "$entry" "$ESPN_NEW_STATE/$base"
       fi
     done
+    if [ -f "$LEGACY_ESPN_DEPLOY/state/lock" ]; then
+      exec 8>&-
+    fi
   fi
 
   accepted_sha=$(cat "$ESPN_NEW_STATE/accepted" 2>/dev/null || true)
@@ -220,7 +231,7 @@ apply_mode() {
 }
 
 cleanup_legacy_mode() {
-  local mount_src ts bk root refs
+  local mount_src ts bk root refs rc cron_dump
   mount_src=$(read_espn_mount)
   if [[ "$mount_src" != "$ESPN_RELEASES"/release-* ]]; then
     echo "ERROR: refusing cleanup — $ESPN_CONTAINER is not mounted on $ESPN_RELEASES/release-* (got: ${mount_src:-empty})" >&2
@@ -234,15 +245,34 @@ cleanup_legacy_mode() {
     echo "ERROR: refusing cleanup — new delivery dirs are missing" >&2
     exit 1
   fi
+  cron_dump=$(crontab -l 2>/dev/null || true)
+  if printf '%s\n' "$cron_dump" | grep -qE "${OLD_CRON_ESPN}|${OLD_CRON_CLUBELO}|${OLD_CRON_UNDERSTAT}"; then
+    echo "ERROR: refusing cleanup — crontab still references legacy auto_deliver path(s)" >&2
+    exit 1
+  fi
 
   for root in "$LEGACY_ESPN_GLOB_PARENT"/espn-release-*; do
     [ -d "$root" ] || continue
-    refs=$(docker ps -a -q --filter "label=espn.release_root=$root" 2>/dev/null || true)
+    set +e
+    refs=$(docker ps -a -q --filter "label=espn.release_root=$root" 2>/dev/null)
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+      echo "ERROR: refusing cleanup — docker ps failed (rc=$rc) while checking $root" >&2
+      exit 1
+    fi
     if [ -n "$refs" ]; then
       echo "ERROR: refusing cleanup — container(s) still reference $root: $refs" >&2
       exit 1
     fi
   done
+
+  if [ -d "$LEGACY_CLUBELO_DELIVERIES" ]; then
+    cp -a -n "$LEGACY_CLUBELO_DELIVERIES"/. "$CLUBELO_NEW_OUT"/
+  fi
+  if [ -d "$LEGACY_UNDERSTAT_DELIVERIES" ]; then
+    cp -a -n "$LEGACY_UNDERSTAT_DELIVERIES"/. "$UNDERSTAT_NEW_OUT"/
+  fi
 
   ts=$(date -u +%Y%m%dT%H%M%SZ)
   bk="$BACKUP_ROOT/stage4-wave1-legacy-$ts"
@@ -273,7 +303,7 @@ cleanup_legacy_mode() {
 }
 
 rollback_mode() {
-  local bk="$1"
+  local bk="$1" new_acc old_acc
   if [ -z "$bk" ] || [ ! -d "$bk" ]; then
     echo "ERROR: rollback requires an existing BACKUP_DIR" >&2
     exit 2
@@ -283,6 +313,11 @@ rollback_mode() {
   [ -f "$bk/dpf-watchdog-varlib.before" ] && atomic_install "$bk/dpf-watchdog-varlib.before" "$LOGROTATE_FILE" 0644
   [ -f "$bk/clubelo-auto-deliver.sh.before" ] && atomic_install "$bk/clubelo-auto-deliver.sh.before" "$LEGACY_CLUBELO_SCRIPT" 0755
   [ -f "$bk/understat-auto-deliver.sh.before" ] && atomic_install "$bk/understat-auto-deliver.sh.before" "$LEGACY_UNDERSTAT_SCRIPT" 0755
+  new_acc=$(cat "$ESPN_NEW_STATE/accepted" 2>/dev/null || true)
+  old_acc=$(cat "$LEGACY_ESPN_DEPLOY/state/accepted" 2>/dev/null || true)
+  if [ -n "$new_acc" ] && [ "$new_acc" != "$old_acc" ]; then
+    echo "WARNING: ESPN accepted differs after rollback (new=$new_acc legacy=${old_acc:-absent}); reconcile $LEGACY_ESPN_DEPLOY/state/accepted before enabling legacy cron" >&2
+  fi
   echo "ROLLBACK_RESULT=OK"
 }
 

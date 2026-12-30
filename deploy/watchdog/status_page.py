@@ -1032,7 +1032,7 @@ def _espn_extra() -> tuple[list[str], str, str]:
                 break
     if Path("/var/lib/dpf/espn/state/off").exists() or Path("/root/espn-deploy/state/off").exists():
         meta.append("Автодоставка: hold (r7)")
-    if Path("/var/lib/dpf/espn/state/needs_owner.json").is_file():
+    if _read_runtime_needs_owner("espn"):
         meta.append("Автодоставка: NEEDS_OWNER")
     return meta, "", ""
 

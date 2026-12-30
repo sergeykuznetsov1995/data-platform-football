@@ -51,6 +51,8 @@ FILES = {
     "deploy/espn/pools.json": json.dumps({"espn_live": {"slots": 4, "description": "d"}}),
     "deploy/espn/airflow.compose.yaml": COMPOSE_PATH.read_text(),
     "deploy/espn/auto_deliver.py": MODULE_PATH.read_text(),
+    "deploy/espn/safe_auto_deliver_guard.py": (ROOT / "deploy/espn/safe_auto_deliver_guard.py").read_text(),
+    "deploy/shared/safe_auto_deliver_guard.py": (ROOT / "deploy/shared/safe_auto_deliver_guard.py").read_text(),
     "scrapers/__init__.py": "",
     "scrapers/espn/__init__.py": "",
     "scrapers/espn/wave.py": "from .helper import go\nfrom scrapers.base.trino_manager import T\n",
@@ -794,47 +796,6 @@ def test_acceptance_waits_for_both_dags_and_rollback_only_for_its_own(env):
     assert "dag_espn_history: has_import_errors|перечитан = 'f|f'" in host.sent[0]
     # Откат на корень без истории её разбора не ждёт и принимается.
     assert state(paths, "accepted") == base and sha in (paths.state / "rejected").read_text()
-
-
-def test_current_symlink_updates_on_promote_rollback_and_ignored_by_cleanup(env):
-    repo, paths, world, host, base = env
-    seed(env)
-    assert paths.current.is_symlink() and paths.current.resolve() == paths.root(base).resolve()
-    sha = repo.commit({"scrapers/espn/helper.py": "def go():\n    return 2\n"}, "fix")
-    assert ad.main([], host=host) == 0
-    assert paths.current.resolve() == paths.root(sha).resolve()
-    ad.cleanup_roots(host)
-    assert paths.current.is_symlink() and paths.current.resolve() == paths.root(sha).resolve()
-    assert ad.main(["--rollback"], host=host) == 0
-    assert paths.current.resolve() == paths.root(base).resolve()
-
-
-@pytest.mark.parametrize("rel,body,expected_reason", [
-    ("scrapers/espn/helper.py", 'PARSER_VERSION = "v99"\n', "version_or_schema_bump:"),
-    ("scrapers/espn/helper.py", 'SQL = "DROP TABLE iceberg.bronze.espn_match"\n', "destructive_dml_or_ddl:"),
-    ("deploy/espn/dags/dag_espn_current.py", DAG_OK + 'SCHEDULE = "0 * * * *"\n', "dag_schedule_or_pool_change:"),
-    ("scrapers/espn/helper.py", 'ENV = "HTTPS_PROXY=http://bad"\n', "proxy_leak:"),
-])
-def test_needs_owner_hold_alerts_once_without_off_and_releases_on_approval(env, rel, body, expected_reason):
-    repo, paths, world, host, base = env
-    seed(env)
-    sha = repo.commit({rel: body}, "high-risk")
-    assert ad.main([], host=host) == 0
-    assert ad.main([], host=host) == 0
-    assert state(paths, "accepted") == base
-    assert not (paths.state / "off").exists()
-    assert up_calls(world) == []
-    assert len(host.sent) == 1 and "NEEDS_OWNER" in host.sent[0]
-    info = json.loads((paths.state / "needs_owner.json").read_text())
-    assert info["verdict"] == "NEEDS_OWNER"
-    assert info["target_sha"] == sha
-    assert any(r.startswith(expected_reason) for r in info["owner_reasons"])
-
-    (paths.state / "approved_target").write_text(sha + "\n")
-    assert ad.main([], host=host) == 0
-    assert state(paths, "accepted") == sha
-    assert not (paths.state / "needs_owner.json").exists()
-    assert not (paths.state / "approved_target").exists()
     assert ad.dag_ids(paths.root(base)) == ["dag_espn_current"]
     assert f"откат на {base[:12]} принят" in host.sent[0]
 

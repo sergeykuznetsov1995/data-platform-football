@@ -18,10 +18,15 @@ def _load_shared():
     )
     for candidate in candidates:
         if candidate.is_file():
-            spec = importlib.util.spec_from_file_location("dpf_shared_safe_auto_deliver_guard", candidate)
+            resolved = candidate.resolve()
+            mod_name = f"dpf_shared_safe_auto_deliver_guard_{abs(hash(str(resolved)))}"
+            existing = sys.modules.get(mod_name)
+            if existing is not None:
+                return existing
+            spec = importlib.util.spec_from_file_location(mod_name, resolved)
             if spec is not None and spec.loader is not None:
                 mod = importlib.util.module_from_spec(spec)
-                sys.modules.setdefault("dpf_shared_safe_auto_deliver_guard", mod)
+                sys.modules[mod_name] = mod
                 spec.loader.exec_module(mod)
                 return mod
     raise RuntimeError(f"shared safe_auto_deliver_guard.py not found near {here}")

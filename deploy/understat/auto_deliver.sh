@@ -212,6 +212,10 @@ while IFS=$'\t' read -r st p1 p2; do
   esac
 done < <(g diff --name-status "$ACC" "$SHA" -- $UNDERSTAT_PATHS ':(glob)dags/**/*understat*.py')
 if [ "${#ST[@]}" = 0 ]; then
+  if [ "$MODE" = night ]; then
+    rm -f "$STATE/understat-needs-owner.json"
+    [ "$(cat "$STATE/understat-approved-target" 2>/dev/null)" = "$SHA" ] && rm -f "$STATE/understat-approved-target"
+  fi
   [ "$ACC" = "$SHA" ] && [ "$MODE" = night ] && exit 0   # тик каждый час: без шума в логе и журнале
   log "нечего доставлять: файлы Understat ${ACC:0:7} = ${SHA:0:7}"
   [ "$MODE" = night ] && { set_accepted "$SHA" || stop "не записан $ACCEPTED_F"; journal "нечего доставлять, база сдвинута"; }
@@ -220,12 +224,14 @@ fi
 WORK_TMP=""
 GUARD_TMP=$(mktemp -d) || stop "ОТМЕНА: временный каталог классификатора"
 trap '[ -z "${WORK_TMP:-}" ] || rm -rf "${WORK_TMP:?}"; [ -z "${GUARD_TMP:-}" ] || rm -rf "${GUARD_TMP:?}"' EXIT
-g archive "$SHA" -- deploy/shared/safe_auto_deliver_guard.py deploy/understat/safe_auto_deliver_guard.py 2>/dev/null \
-  | tar -x -C "$GUARD_TMP" 2>/dev/null || true
 GUARD_SCRIPT="$GUARD_TMP/deploy/understat/safe_auto_deliver_guard.py"
 GUARD_JSON="$GUARD_TMP/guard.json"
 APPROVED_F="$STATE/understat-approved-target"
 NEEDS_OWNER_F="$STATE/understat-needs-owner.json"
+if g cat-file -e "$SHA:deploy/understat/safe_auto_deliver_guard.py" 2>/dev/null; then
+  g archive "$SHA" -- deploy/shared/safe_auto_deliver_guard.py deploy/understat/safe_auto_deliver_guard.py \
+    | tar -x -C "$GUARD_TMP" || stop "ОТМЕНА: извлечение safe_auto_deliver_guard"
+fi
 if [ -f "$GUARD_SCRIPT" ]; then
   python3 "$GUARD_SCRIPT" --source-only --repo "$REPO" --prod-sha "$ACC" --target-sha "$SHA" --json > "$GUARD_JSON"
   GUARD_RC=$?

@@ -613,6 +613,16 @@ def self_check(h: Host) -> str:
     if want is None or want.encode() != h.paths.self_file.read_bytes():
         raise Stop(f"копия автомата {h.paths.self_file} ≠ master {master[:12]} — обнови автомат (README «Доставка»)",
                    "self")
+    for rel, local in (
+        ("deploy/espn/safe_auto_deliver_guard.py", h.paths.self_file.with_name("safe_auto_deliver_guard.py")),
+        ("deploy/shared/safe_auto_deliver_guard.py", h.paths.self_file.parents[1] / "shared" / "safe_auto_deliver_guard.py"),
+    ):
+        want_guard = git_file(h, master, rel)
+        if want_guard is not None and (not local.is_file() or want_guard.encode() != local.read_bytes()):
+            raise Stop(
+                f"копия классификатора {local} ≠ master {master[:12]} ({rel}) — обнови классификатор",
+                "self",
+            )
     return master
 
 
