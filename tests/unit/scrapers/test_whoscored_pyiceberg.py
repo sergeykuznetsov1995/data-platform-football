@@ -3299,3 +3299,212 @@ def test_pyiceberg_cleans_superseded_scope_and_catalog_batches_safely(tmp_path):
         ].to_pylist()
         assert b_xg_1 not in tbl_batches
         assert tbl_batches.count(b_xg_2) == 3
+
+
+@pytest.mark.unit
+def test_offline_replay_single_scope_and_all_scopes_zero_transport(
+    tmp_path, monkeypatch
+):
+    """Wave 4: offline replay reads raw blobs by SHA-256 with zero transport/proxy."""
+    import gzip
+    import hashlib
+    import json
+    from datetime import date
+    from pathlib import Path
+
+    from dags.scripts import run_whoscored_scraper as runner
+    from scrapers.whoscored.catalog import WhoScoredCatalog
+    from scrapers.whoscored.raw_store import WhoScoredRawStore, match_page_target
+    from scrapers.whoscored.repository import (
+        MATCH_MANIFEST_TABLE,
+        catalog_payload_sha256,
+        catalog_raw_provenance_sha256,
+    )
+    from scrapers.whoscored.transport import WhoScoredTransport
+
+    def _forbid_transport(*_args, **_kwargs):
+        raise AssertionError("transport forbidden in offline replay")
+
+    monkeypatch.setattr(WhoScoredTransport, "__init__", _forbid_transport)
+    repo = _make_repo(tmp_path)
+    repo.ensure_schema()
+
+    comp_row = {
+        "competition_id": "ENG-Premier League",
+        "region_id": 252,
+        "region_name": "England",
+        "tournament_id": 2,
+        "tournament_name": "Premier League",
+        "eligibility": "included",
+        "classification_reason": "senior_men",
+        "classifier_version": "senior-men-v3",
+    }
+    season_row = {
+        "competition_id": "ENG-Premier League",
+        "region_id": 252,
+        "tournament_id": 2,
+        "season_id": "2526",
+        "source_season_id": 9155,
+        "season_format": "split_year",
+        "is_active": True,
+        "eligibility": "included",
+        "classification_reason": "inherited_from_tournament",
+    }
+    stage_row = {
+        "competition_id": "ENG-Premier League",
+        "league": "ENG-Premier League",
+        "season": "2526",
+        "region_id": 252,
+        "tournament_id": 2,
+        "source_season_id": 9155,
+        "stage_id": 20001,
+        "stage": "Premier League",
+        "eligibility": "included",
+        "classification_reason": "inherited_from_tournament",
+    }
+    cat = WhoScoredCatalog.from_discovery_rows(
+        [comp_row], [season_row], [stage_row]
+    )
+    as_of = date(2026, 10, 1)
+    inputs = [
+        {
+            "target_id": "whoscored:catalog:off",
+            "url": "https://www.whoscored.com/",
+            "raw_uri": "s3://raw/cat-off.html.gz",
+            "sha256": "a" * 64,
+            "as_of_date": as_of.isoformat(),
+        }
+    ]
+    repo.persist_discovered_catalog(
+        cat,
+        discovery_batch_id="wscat-off-1",
+        raw_uri="s3://raw/cat-off.html.gz",
+        payload_sha256=catalog_payload_sha256(cat.to_rows()),
+        raw_inputs=inputs,
+        raw_provenance_sha256=catalog_raw_provenance_sha256(inputs),
+        discovery_mode="full_history",
+        as_of_date=as_of,
+        parent_catalog_batch_id=None,
+        parent_catalog_payload_sha256=None,
+        parent_catalog_raw_provenance_sha256=None,
+    )
+
+    league, season, game_id = "ENG-Premier League", "2526", 1946345
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "fixtures"
+        / "whoscored"
+        / f"match-{game_id}.raw.gz"
+    )
+    with gzip.open(fixture, "rb") as fh:
+        html_bytes = fh.read()
+    raw_dir = tmp_path / "raw-store"
+    raw_store = WhoScoredRawStore.from_uri(raw_dir.as_uri())
+    rec = raw_store.store_bytes(
+        match_page_target(game_id),
+        html_bytes,
+        content_type="text/html",
+        charset="utf-8",
+    )
+    # Verify single-GET hash loader verifies integrity directly.
+    text, uri, wire = raw_store.load_blob_by_hash(rec.content_hash)
+    assert hashlib.sha256(text.encode("utf-8")).hexdigest() == rec.content_hash
+    assert wire == rec.encoded_bytes and uri
+
+    repo.commit_scope_bundle(
+        league=league,
+        season=season,
+        entity_group="schedule",
+        datasets={
+            "whoscored_schedule": [
+                {
+                    "league": league,
+                    "season": season,
+                    "game_id": game_id,
+                    "game": "Bayern Munich-Chelsea",
+                    "date": datetime(2025, 9, 17, 19, 0),
+                    "status": 6,
+                    "is_lineup_confirmed": True,
+                    "match_is_opta": True,
+                    "stage_id": 20001,
+                }
+            ]
+        },
+        distinct_keys={"whoscored_schedule": "game_id"},
+        payload_sha256="b" * 64,
+        raw_uris=["s3://raw/sched-off.json.gz"],
+    )
+    repo._write_pyiceberg_table(
+        MATCH_MANIFEST_TABLE,
+        pd.DataFrame(
+            [
+                {
+                    "league": league,
+                    "season": season,
+                    "game_id": game_id,
+                    "game": "Bayern Munich-Chelsea",
+                    "batch_id": "ws2-v3-" + "1" * 64,
+                    "payload_sha256": rec.content_hash,
+                    "raw_uri": uri,
+                    "parser_version": "whoscored-parser-v8",
+                    "availability_version": "v1",
+                    "state": "success",
+                    "is_final": True,
+                    "is_opta": True,
+                    "events_count": 0,
+                    "lineups_count": 0,
+                    "lineups_available": True,
+                    "fetched_at": datetime(2026, 10, 1, 10, 0),
+                    "completed_at": datetime(2026, 10, 1, 10, 0),
+                    "_ingested_at": datetime(2026, 10, 1, 10, 0),
+                }
+            ]
+        ),
+        mode="append",
+    )
+
+    monkeypatch.setattr(runner, "_new_repository", lambda: repo)
+    monkeypatch.setattr(runner, "_new_offline_raw_store", lambda: raw_store)
+    monkeypatch.setenv("WHOSCORED_SCHEMA_READY", "1")
+    out1 = tmp_path / "offline-scope.json"
+    rc1 = runner.main(
+        [
+            "replay",
+            "--offline",
+            "--scope",
+            f"{league}={season}",
+            "--replay-io-workers",
+            "2",
+            "--replay-parse-workers",
+            "1",
+            "--output",
+            str(out1),
+        ]
+    )
+    assert rc1 == 0
+    rep1 = json.loads(out1.read_text(encoding="utf-8"))
+    assert rep1["transport_policy"] == "offline"
+    assert rep1["direct_only"] is False
+    assert rep1["entities"]["events"]["rows_written"] > 100
+    assert (
+        repo.pyiceberg_writer.scan_table("bronze", "whoscored_events").num_rows
+        == rep1["entities"]["events"]["rows_written"]
+    )
+
+    # Re-running --all-scopes --only-outdated-parser now skips the upgraded v9 match!
+    out2 = tmp_path / "offline-all.json"
+    rc2 = runner.main(
+        [
+            "replay",
+            "--offline",
+            "--all-scopes",
+            "--only-outdated-parser",
+            "--replay-parse-workers",
+            "1",
+            "--output",
+            str(out2),
+        ]
+    )
+    assert rc2 == 0
+    rep2 = json.loads(out2.read_text(encoding="utf-8"))
+    assert rep2["rows"] == 0

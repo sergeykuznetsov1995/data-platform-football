@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
+from functools import lru_cache
 from typing import Any, Mapping, Optional, Sequence
 
 from bs4 import BeautifulSoup
@@ -227,19 +228,47 @@ def _dataset(
     return ParsedDataset(name, empty_status, reason=empty_reason)
 
 
+_CANONICAL_JSON_ENCODER = json.JSONEncoder(
+    ensure_ascii=False,
+    sort_keys=True,
+    separators=(",", ":"),
+    allow_nan=False,
+)
+
+
 def canonical_json(value: Any) -> str:
     """Serialize a nested source value deterministically for Bronze storage."""
 
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    value_type = type(value)
+    if value_type is int:
+        return str(value)
+    if value_type is list:
+        if not value:
+            return "[]"
+        if all(type(item) is int for item in value):
+            return "[" + ",".join(str(item) for item in value) + "]"
+    elif value_type is dict and not value:
+        return "{}"
     try:
-        return json.dumps(
-            value,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
+        return _CANONICAL_JSON_ENCODER.encode(value)
     except (TypeError, ValueError) as exc:
         raise WhoScoredParseError(f"Value is not canonical JSON: {exc}") from exc
+
+
+@lru_cache(maxsize=4096)
+def _encode_json_key(key: str) -> str:
+    return _CANONICAL_JSON_ENCODER.encode(key)
+
+
+@lru_cache(maxsize=4096)
+def _sha256_hex(payload: str) -> str:
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _schema_shape(value: Any) -> Any:
@@ -276,11 +305,74 @@ def _schema_shape(value: Any) -> Any:
     return f"unsupported:{type(value).__name__}"
 
 
+def _schema_shape_json(value: Any) -> str:
+    """Single-pass canonical JSON encoding matching ``canonical_json(_schema_shape(value))``."""
+
+    if value is None:
+        return '"null"'
+    value_type = type(value)
+    if value_type is bool:
+        return '"boolean"'
+    if value_type is int:
+        return '"integer"'
+    if value_type is float:
+        return '"number"'
+    if value_type is str:
+        return '"string"'
+    if isinstance(value, Mapping):
+        if not value:
+            return "{}"
+        if all(type(key) is str for key in value):
+            items = sorted(value.items())
+        else:
+            dedup = {
+                str(key): item
+                for key, item in sorted(
+                    value.items(), key=lambda pair: str(pair[0])
+                )
+            }
+            items = sorted(dedup.items())
+        return (
+            "{"
+            + ",".join(
+                f"{_encode_json_key(key)}:{_schema_shape_json(item)}"
+                for key, item in items
+            )
+            + "}"
+        )
+    if isinstance(value, list):
+        if not value:
+            return '{"array":"empty"}'
+        if all(type(item) is int for item in value):
+            return '{"array":"integer"}'
+        if all(type(item) is str for item in value):
+            return '{"array":"string"}'
+        encoded = [_schema_shape_json(item) for item in value]
+        first = encoded[0]
+        if all(token == first for token in encoded[1:]):
+            return '{"array":' + first + "}"
+        if all(isinstance(item, (Mapping, list)) for item in value):
+            return (
+                '{"array_variants":['
+                + ",".join(sorted(set(encoded)))
+                + "]}"
+            )
+        return '{"tuple":[' + ",".join(encoded) + "]}"
+    if isinstance(value, bool):
+        return '"boolean"'
+    if isinstance(value, int):
+        return '"integer"'
+    if isinstance(value, float):
+        return '"number"'
+    if isinstance(value, str):
+        return '"string"'
+    return _CANONICAL_JSON_ENCODER.encode(f"unsupported:{value_type.__name__}")
+
+
 def schema_fingerprint(value: Any) -> str:
     """SHA-256 of the complete source field/type shape."""
 
-    encoded = canonical_json(_schema_shape(value)).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return _sha256_hex(_schema_shape_json(value))
 
 
 def _source_metadata(value: Any) -> dict[str, str]:
@@ -1598,20 +1690,18 @@ def _stat_leaf_rows(
         numeric_value = _optional_float(value, ".".join(path) or "stat")
     elif isinstance(value, str):
         text_value = value
+    minute = None
+    for idx in range(len(path) - 1, -1, -1):
+        if path_kinds[idx] == "key" and path[idx].isdecimal():
+            minute = int(path[idx])
+            break
     rows.append(
         {
             "category": path[0] if path else None,
             "subcategory": path[1] if len(path) > 2 else None,
             "stat": path[-1] if path else None,
             "filter": ".".join(path[1:-1]) or None,
-            "minute": next(
-                (
-                    int(part)
-                    for part, kind in reversed(tuple(zip(path, path_kinds)))
-                    if kind == "key" and part.isdecimal()
-                ),
-                None,
-            ),
+            "minute": minute,
             "numeric_value": numeric_value,
             "text_value": text_value,
             "boolean_value": boolean_value,

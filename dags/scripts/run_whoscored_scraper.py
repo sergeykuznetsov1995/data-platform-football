@@ -349,6 +349,42 @@ def _build_parser() -> argparse.ArgumentParser:
             "would otherwise be skipped when already verified in Bronze"
         ),
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        default=False,
+        help="replay only: reparse persisted raw blobs without transport, proxies, or browser",
+    )
+    parser.add_argument(
+        "--all-scopes",
+        action="store_true",
+        default=False,
+        help="replay --offline only: replay every catalog scope with persisted match manifests",
+    )
+    parser.add_argument(
+        "--only-outdated-parser",
+        action="store_true",
+        default=False,
+        help="replay --offline only: skip matches already succeeded under the current parser version",
+    )
+    parser.add_argument(
+        "--replay-batch-size",
+        type=int,
+        default=500,
+        help="replay --offline only: matches committed per batch (1..1000)",
+    )
+    parser.add_argument(
+        "--replay-io-workers",
+        type=int,
+        default=16,
+        help="replay --offline only: parallel raw-store read threads (1..32)",
+    )
+    parser.add_argument(
+        "--replay-parse-workers",
+        type=int,
+        default=4,
+        help="replay --offline only: parallel HTML parse processes (1..16)",
+    )
     parser.add_argument("--output", default="/tmp/whoscored_result.json")
     return parser
 
@@ -498,8 +534,32 @@ def _validate_args(
         parser.error("--scope and --all-catalog are mutually exclusive")
     if args.command == "backfill" and args.game_id and len(scopes) != 1:
         parser.error("backfill --game-id requires exactly one --scope")
-    if args.command == "replay" and (not scopes or not args.game_id):
-        parser.error("replay requires both --scope and --game-id")
+    if args.command == "replay":
+        if args.offline:
+            if bool(scopes) == bool(args.all_scopes):
+                parser.error("replay --offline requires either --scope or --all-scopes")
+            if args.all_scopes and args.game_id:
+                parser.error("--game-id cannot be combined with --all-scopes")
+            if not 1 <= args.replay_batch_size <= 1000:
+                parser.error("--replay-batch-size must be in 1..1000")
+            if not 1 <= args.replay_io_workers <= 32:
+                parser.error("--replay-io-workers must be in 1..32")
+            if not 1 <= args.replay_parse_workers <= 16:
+                parser.error("--replay-parse-workers must be in 1..16")
+        else:
+            if args.all_scopes or args.only_outdated_parser:
+                parser.error("--all-scopes/--only-outdated-parser require --offline")
+            if not scopes or not args.game_id:
+                parser.error("replay requires both --scope and --game-id")
+    elif (
+        args.offline
+        or args.all_scopes
+        or args.only_outdated_parser
+        or args.replay_batch_size != 500
+        or args.replay_io_workers != 16
+        or args.replay_parse_workers != 4
+    ):
+        parser.error("offline replay flags are valid only for replay")
     if args.command != "daily" and (args.skip_profiles or args.profiles_only):
         parser.error("--skip-profiles/--profiles-only are valid only for daily")
     if args.skip_profiles and args.profiles_only:
@@ -2657,6 +2717,99 @@ def _merge_history_worker(report, child):
     report["catalog_batch_id"] = report["catalog_batch_id"] or child.get("catalog_batch_id")
 
 
+def _new_offline_raw_store() -> Any:
+    from scrapers.whoscored.raw_store import WhoScoredRawStore
+
+    return WhoScoredRawStore.from_env(optional=False)
+
+
+def _run_offline_replay(
+    args: argparse.Namespace,
+    scopes: list[RunnerScope],
+    report: dict[str, Any],
+) -> int:
+    """Execute zero-transport offline replay without importing transport/service."""
+    for name in _RUNNER_FORBIDDEN_AUTHORITY_ENV_NAMES:
+        os.environ.pop(name, None)
+    report["transport_policy"] = "offline"
+    report["direct_only"] = False
+    try:
+        from scrapers.whoscored.offline_replay import replay_scope_offline
+
+        with _closing_repository(_new_repository()) as repository:
+            if os.environ.get("WHOSCORED_SCHEMA_READY") != "1":
+                repository.ensure_schema()
+                os.environ["WHOSCORED_SCHEMA_READY"] = "1"
+            generation, catalog_snapshot = (
+                repository.load_catalog_generation_snapshot()
+            )
+            selected = _select_catalog_snapshot_scopes(
+                catalog_snapshot,
+                [] if args.all_scopes else scopes,
+                active_only=False,
+            )
+            non_empty_scopes: Optional[set[tuple[str, str]]] = None
+            if args.all_scopes:
+                finder = getattr(
+                    repository, "scopes_with_persisted_match_manifests", None
+                )
+                if callable(finder):
+                    non_empty_scopes = set(finder())
+            report = _new_report("replay", [item[0] for item in selected])
+            report["transport_policy"] = "offline"
+            report["direct_only"] = False
+            report["catalog_batch_id"] = str(generation["catalog_batch_id"])
+            raw_store = _new_offline_raw_store()
+            match_ids = (
+                sorted({int(value) for value in args.game_id})
+                if args.game_id
+                else None
+            )
+            for scope, runtime_scope in selected:
+                scope_record = _scope_record(report, scope)
+                if (
+                    non_empty_scopes is not None
+                    and (scope.competition_id, scope.season_id)
+                    not in non_empty_scopes
+                ):
+                    _set_scope_status(scope_record)
+                    continue
+                scope_record["status"] = "running"
+                try:
+                    domain_scope = getattr(runtime_scope, "scope", runtime_scope)
+                    result = replay_scope_offline(
+                        scope=domain_scope,
+                        repository=repository,
+                        raw_store=raw_store,
+                        match_ids=match_ids,
+                        limit=args.max_matches,
+                        only_outdated_parser=bool(args.only_outdated_parser),
+                        batch_size=int(args.replay_batch_size),
+                        io_workers=int(args.replay_io_workers),
+                        parse_workers=int(args.replay_parse_workers),
+                        ensure_schema=False,
+                    )
+                    _merge_result(report, result, scope_record=scope_record)
+                    _record_result_state(
+                        report, scope_record, scope, "matches", result
+                    )
+                except Exception as exc:
+                    _record_error(report, scope_record, scope, "offline_replay", exc)
+                _set_scope_status(scope_record)
+    except Exception as exc:
+        report["errors"].append(f"offline_replay: {exc}")
+        report["error_details"].append(
+            {
+                "scope": None,
+                "entity": "offline_replay",
+                "type": type(exc).__name__,
+                "message": str(exc),
+                "retryable": _is_retryable(exc),
+            }
+        )
+    return _finish(report, args.output)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -2673,6 +2826,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             WEEKLY_GATE_BEFORE_HOUR_UTC,
         )
         return _finish(report, args.output)
+    if args.command == "replay" and args.offline:
+        return _run_offline_replay(args, scopes, report)
 
     try:
         _configure_transport_environment(args)
