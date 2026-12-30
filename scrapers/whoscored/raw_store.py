@@ -1362,7 +1362,7 @@ class WhoScoredRawStore:
     def load_blob_by_hash(
         self, content_hash: str, *, charset: str = "utf-8"
     ) -> tuple[str, str, int]:
-        """Read and verify one content-addressed gzip blob in a single GET."""
+        """Read and verify one content-addressed gzip blob without reading its manifest."""
         if (
             not isinstance(content_hash, str)
             or re.fullmatch(r"[0-9a-f]{64}", content_hash) is None

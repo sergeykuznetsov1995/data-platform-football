@@ -7,14 +7,9 @@ processes, and commits matches in large batches.
 
 from __future__ import annotations
 
-import hashlib
-import json
-import logging
-import os
-import re
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from datetime import datetime, timezone
-from typing import Any, Mapping, Optional, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Optional, Sequence
 
 from .domain import WhoScoredScope
 from .parsers import (
@@ -32,10 +27,68 @@ from .repository import (
     MatchCommit,
     WhoScoredTruncatedMatchError,
     deterministic_match_not_available_batch_id,
+    entity_id_payload_sha256,
+    event_type_dictionary_sha256,
 )
-from .service import EntityResult, entity_id_payload_sha256
+
+import logging
+import os
+import re
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class OfflineReplayResult:
+    """Lightweight ``EntityResult``-compatible outcome without importing service/transport."""
+
+    entity: str
+    scope: str
+    attempted: int = 0
+    succeeded: int = 0
+    skipped: int = 0
+    retryable: list[str] = field(default_factory=list)
+    terminal: list[str] = field(default_factory=list)
+    tables: list[str] = field(default_factory=list)
+    counts: dict[str, int] = field(default_factory=dict)
+    committed_batches: dict[str, list[str]] = field(default_factory=dict)
+    attempted_snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    traffic: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def status(self) -> str:
+        if self.errors:
+            return "failed"
+        if self.retryable:
+            return "retryable"
+        return "success"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "entity": self.entity,
+            "scope": self.scope,
+            "status": self.status,
+            "attempted": self.attempted,
+            "succeeded": self.succeeded,
+            "skipped": self.skipped,
+            "retryable": list(self.retryable),
+            "terminal": list(self.terminal),
+            "tables": list(dict.fromkeys(self.tables)),
+            "counts": dict(self.counts),
+            "committed_batches": {
+                str(kind): list(batch_ids)
+                for kind, batch_ids in self.committed_batches.items()
+            },
+            "attempted_snapshots": {
+                str(kind): dict(snapshot)
+                for kind, snapshot in self.attempted_snapshots.items()
+            },
+            "metadata": dict(self.metadata),
+            "errors": list(self.errors),
+            "traffic": dict(self.traffic),
+        }
 
 DEFAULT_OFFLINE_REPLAY_BATCH_SIZE = 500
 MAX_OFFLINE_REPLAY_BATCH_SIZE = 1000
@@ -122,7 +175,7 @@ def _run_parse_batch(
         try:
             with ProcessPoolExecutor(max_workers=parse_workers) as pool:
                 return list(pool.map(_parse_offline_match_worker, payloads))
-        except (OSError, PermissionError) as exc:
+        except (OSError, PermissionError, NotImplementedError) as exc:
             logger.warning(
                 "Offline replay process pool unavailable (%s); falling back to in-process parsing",
                 exc,
@@ -133,16 +186,14 @@ def _run_parse_batch(
 def _record_chunk_dictionaries(
     repository: Any,
     pending: Sequence[tuple[MatchCommit, Any]],
-    result: EntityResult,
+    result: OfflineReplayResult,
 ) -> None:
     seen_digests: set[str] = set()
     for commit, parsed in pending:
         event_types = getattr(parsed, "event_types", None)
         if not event_types:
             continue
-        digest = hashlib.sha256(
-            json.dumps(event_types, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+        digest = event_type_dictionary_sha256(event_types)
         if digest in seen_digests:
             continue
         seen_digests.add(digest)
@@ -175,7 +226,7 @@ def replay_scope_offline(
     io_workers: int = DEFAULT_OFFLINE_IO_WORKERS,
     parse_workers: int = DEFAULT_OFFLINE_PARSE_WORKERS,
     ensure_schema: bool = True,
-) -> EntityResult:
+) -> OfflineReplayResult:
     """Replay persisted match HTML blobs for one scope without any network/proxy."""
     if not 1 <= int(batch_size) <= MAX_OFFLINE_REPLAY_BATCH_SIZE:
         raise ValueError(
@@ -196,7 +247,7 @@ def replay_scope_offline(
         only_outdated_parser=only_outdated_parser,
         limit=limit,
     )
-    result = EntityResult(
+    result = OfflineReplayResult(
         "matches",
         scope.spec,
         committed_batches={"match": [], "match_not_available": []},

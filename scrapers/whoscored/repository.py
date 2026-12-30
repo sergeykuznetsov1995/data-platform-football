@@ -11709,10 +11709,10 @@ class WhoScoredRepository:
     def scopes_with_persisted_match_manifests(self) -> set[tuple[str, str]]:
         """Return ``(league, season)`` pairs having at least one match manifest row."""
         if self.uses_pyiceberg:
-            self._match_manifest_all_scopes()
+            all_scopes = self._match_manifest_all_scopes()
             return {
                 sk
-                for sk, (best_all, _best_succ, _na) in self._match_manifest_by_scope.items()
+                for sk, (best_all, _best_succ, _na) in all_scopes.items()
                 if best_all
             }
         if not self.trino.table_exists(self.schema, MATCH_MANIFEST_TABLE):
@@ -11738,6 +11738,8 @@ class WhoScoredRepository:
         """List persisted match raw blobs eligible for zero-network offline replay."""
         if limit is not None and int(limit) < 0:
             raise ValueError("offline replay candidate limit must be non-negative")
+        if limit is not None and int(limit) == 0:
+            return []
         explicit_ids = None if match_ids is None else sorted({int(g) for g in match_ids})
         if explicit_ids is not None and not explicit_ids:
             return []
@@ -11896,7 +11898,7 @@ class WhoScoredRepository:
                     continue
             if (
                 only_outdated_parser
-                and state == "success"
+                and state in {"success", "not_available"}
                 and str(pver or "") == PARSER_VERSION
             ):
                 continue

@@ -547,8 +547,14 @@ def _validate_args(
             if not 1 <= args.replay_parse_workers <= 16:
                 parser.error("--replay-parse-workers must be in 1..16")
         else:
-            if args.all_scopes or args.only_outdated_parser:
-                parser.error("--all-scopes/--only-outdated-parser require --offline")
+            if (
+                args.all_scopes
+                or args.only_outdated_parser
+                or args.replay_batch_size != 500
+                or args.replay_io_workers != 16
+                or args.replay_parse_workers != 4
+            ):
+                parser.error("offline replay flags require --offline")
             if not scopes or not args.game_id:
                 parser.error("replay requires both --scope and --game-id")
     elif (

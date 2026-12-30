@@ -2914,6 +2914,9 @@ def test_offline_replay_cli_validation():
         ["replay", "--offline", "--all-scopes", "--replay-batch-size", "0"],
         ["replay", "--offline", "--all-scopes", "--replay-io-workers", "33"],
         ["replay", "--offline", "--all-scopes", "--replay-parse-workers", "17"],
+        ["replay", "--scope", "ENG-Premier League=2526", "--game-id", "123", "--replay-batch-size", "100"],
+        ["replay", "--scope", "ENG-Premier League=2526", "--game-id", "123", "--replay-io-workers", "4"],
+        ["replay", "--scope", "ENG-Premier League=2526", "--game-id", "123", "--replay-parse-workers", "2"],
         ["daily", "--skip-profiles", "--offline"],
     ):
         with pytest.raises(SystemExit):
