@@ -24,6 +24,11 @@ if str(ROOT) not in sys.path:
 from deploy.sofascore.pipeline_metrics import pool_wait, red_share  # noqa: E402
 
 LANES = {"history": red_share.HISTORY_DAG_ID, "refresh": red_share.REFRESH_DAG_ID}
+AUX_LANES = {
+    "players": "dag_players_sofascore_all_mens",
+    "heatmaps": "dag_heatmaps_sofascore_all_mens",
+}
+ALL_LANES = {**LANES, **AUX_LANES}
 STALL_SECONDS = 6 * 3600
 STOP_SECONDS = 15 * 60
 SNAPSHOT_MAX_AGE = 30 * 60
@@ -52,7 +57,7 @@ def number(value, *, integer=False):
 def pauses_for(pauses: list[dict], lane: str) -> list[tuple[datetime, datetime | None]]:
     intervals = []
     for pause in pauses:
-        if pause["lane"] not in LANES and pause["lane"] != "daily":
+        if pause["lane"] not in ALL_LANES and pause["lane"] != "daily":
             raise ValueError("invalid pause lane")
         if not pause.get("reason") or not pause.get("approval"):
             raise ValueError("pause needs reason and approval reference")
@@ -91,7 +96,7 @@ def evaluate(snapshot: dict, pauses: list[dict], now: datetime, state: dict) -> 
     observed = timestamp(snapshot["observed_at"])
     if not 0 <= (now - observed).total_seconds() <= SNAPSHOT_MAX_AGE:
         raise ValueError("snapshot is stale or from the future")
-    for lane in (*LANES, "daily"):
+    for lane in (*ALL_LANES, "daily"):
         pauses_for(pauses, lane)  # Validate the entire policy before changing state.
 
     def rule(key, verdict, detail):
@@ -184,7 +189,10 @@ def evaluate(snapshot: dict, pauses: list[dict], now: datetime, state: dict) -> 
     timers = state.setdefault("timers", {})
     demands = state.setdefault("demands", {})
     baselines = state.setdefault("silence_baselines", {})
-    for lane in LANES:
+    active_lanes = list(LANES) + [
+        lane for lane in AUX_LANES if lane in (snapshot.get("lanes") or {})
+    ]
+    for lane in active_lanes:
         sample = snapshot.get("lanes", {}).get(lane, {})
         intervals = pauses_for(pauses, lane)
         paused = any(p0 <= now and (p1 is None or now < p1) for p0, p1 in intervals)

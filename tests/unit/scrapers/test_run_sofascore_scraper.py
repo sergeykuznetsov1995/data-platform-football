@@ -1127,3 +1127,29 @@ def test_sofascore_traffic_line_is_not_an_error_when_decoded_bytes_are_absent(
         assert "paid_proxy_bytes=734003" in lines[0].getMessage()
     else:
         assert "total=1.00 MB" in lines[0].getMessage()
+
+
+@pytest.mark.unit
+def test_verified_deleted_player_404_ids_accepts_only_raw_backed_not_supported_404():
+    from types import SimpleNamespace
+    from dags.scripts import run_sofascore_scraper as runner
+    from scrapers.sofascore.manifest import ManifestKey, ManifestStatus
+
+    def _res(pid, endpoint, status, http_status, blob_key):
+        return SimpleNamespace(
+            manifest=SimpleNamespace(
+                key=ManifestKey("32688", "90756", "player", str(pid), endpoint, "final"),
+                status=status,
+                http_status=http_status,
+                raw_blob_key=blob_key,
+            )
+        )
+
+    replayed = [
+        _res(2485582, "player_profile", ManifestStatus.NOT_SUPPORTED, 404, "raw/2485582"),
+        _res(111, "player_profile", ManifestStatus.NOT_SUPPORTED, 404, None),
+        _res(222, "player_profile", ManifestStatus.RETRYABLE_FAILURE, 404, "raw/222"),
+        _res(333, "player_profile", ManifestStatus.NOT_SUPPORTED, 410, "raw/333"),
+        _res(444, "player_season_statistics", ManifestStatus.NOT_SUPPORTED, 404, "raw/444"),
+    ]
+    assert runner._verified_deleted_player_404_ids(replayed) == {"2485582"}

@@ -193,11 +193,31 @@ def _recover_players_reservation(snapshot: dict[str, Any], run_id: str) -> None:
         _finalize_players_run(ti=RecoveredTI(), dag_run=old, run_id=previous["run_id"])
 
 
+def _players_pool_slots(pool_name: str) -> int | None:
+    """Return live slot count for ``pool_name``, or ``None`` when offline."""
+    if not os.environ.get("AIRFLOW__DATABASE__SQL_ALCHEMY_CONN", "").strip():
+        return None
+    try:
+        from airflow.models import Pool
+        from airflow.utils.session import create_session
+
+        with create_session() as session:
+            lane = session.query(Pool).filter(Pool.pool == pool_name).one_or_none()
+            return int(lane.slots) if lane is not None else None
+    except Exception:
+        return None
+
+
 def _plan_players_batch(**context: Any) -> list[dict[str, str]]:
     snapshot = state.read_snapshot(SNAPSHOT_PATH, policy_path=POLICY_PATH)
     campaign_id = str(snapshot.get("campaign_id") or "")
     run_id = str(context.get("run_id") or "manual")
     _recover_players_reservation(snapshot, run_id)
+    # When deploy.sh drains the players pool to 0 slots, do not open a new
+    # 0-byte controller reservation that would park tasks in wait_drained.
+    slots = _players_pool_slots(PLAYERS_POOL)
+    if slots is not None and slots <= 0:
+        return []
     dag_run = context.get("dag_run")
     deadline = (
         (dag_run.start_date + PLAYERS_DAGRUN_TIMEOUT).isoformat()

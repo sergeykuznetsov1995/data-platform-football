@@ -505,3 +505,48 @@ def test_collector_combines_legacy_tis_with_finalized_scope_attempts(tmp_path, m
     assert sample["red_share"][red_share.HISTORY_DAG_ID] == (-1, -1)
     assert sample["red_share"][red_share.REFRESH_DAG_ID] == (0, 10)
     assert "history_slot_reports" in sample["collection_errors"]
+
+
+def test_detect_delivery_since_covers_manual_deploy_lock_and_recent_done(tmp_path):
+    import fcntl
+
+    runtime = tmp_path / "all-men"
+    runtime.mkdir()
+    assert metrics._detect_delivery_since(runtime, NOW) is None
+
+    # Active flock on deploy.lock suppresses watchdog stop alarms.
+    lock_file = tmp_path / "deploy.lock"
+    with lock_file.open("w") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        detected = metrics._detect_delivery_since(runtime, NOW)
+        assert detected is not None
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    assert metrics._detect_delivery_since(runtime, NOW) is None
+
+    # Recent DONE line in deploy.log gives a 30-minute post-deploy grace window.
+    deploy_log = runtime / "deploy.log"
+    recent = (NOW - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    deploy_log.write_text(f"[{recent}] DONE artifact_id=abc release=/opt/x\n", encoding="utf-8")
+    assert metrics._detect_delivery_since(runtime, NOW) == (NOW - timedelta(minutes=10)).isoformat()
+
+    stale = (NOW - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    deploy_log.write_text(f"[{stale}] DONE artifact_id=abc release=/opt/x\n", encoding="utf-8")
+    assert metrics._detect_delivery_since(runtime, NOW) is None
+
+
+def test_aux_lanes_evaluated_when_present_and_skipped_in_legacy_snapshots():
+    sample = snapshot()
+    # Legacy snapshot without players/heatmaps omits aux rules.
+    legacy_rules = watch.evaluate(sample, [], NOW, {})["rules"]
+    assert "players:stop" not in legacy_rules
+    assert "heatmaps:stop" not in legacy_rules
+
+    sample["lanes"]["players"] = demand(closed=True)
+    sample["lanes"]["heatmaps"] = demand(closed=False, delivery_since=(NOW - timedelta(minutes=5)).isoformat())
+    rules = watch.evaluate(sample, [], NOW, {})["rules"]
+    assert rules["players:stop"]["verdict"] == "ok"
+    assert rules["heatmaps:stop"]["verdict"] == "suppressed"
+
+    policy = [pause(lane="players")]
+    suppressed = watch.evaluate(sample, policy, NOW, {})["rules"]
+    assert suppressed["players:stop"]["verdict"] == "suppressed"
