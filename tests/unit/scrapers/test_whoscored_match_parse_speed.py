@@ -144,3 +144,58 @@ def test_profile_without_character_card_has_no_characteristics():
 
     assert parsed.characteristics.rows == ()
     assert parsed.profiles.rows[0]["name"] == "Kim Min-Jae"
+
+
+def test_schema_shape_json_and_canonical_json_fast_paths_match_reference():
+    from enum import IntEnum
+    from scrapers.whoscored.parsers import (
+        WhoScoredParseError,
+        _schema_shape,
+        _schema_shape_json,
+        canonical_json,
+    )
+
+    class Code(IntEnum):
+        X = 7
+
+    samples = [
+        None,
+        True,
+        False,
+        0,
+        42,
+        -13,
+        3.5,
+        "привет\n\"мир\"",
+        [],
+        {},
+        [1, 2, 3],
+        [True, 1],
+        ["a", "b"],
+        [1, "a", None, True, 2.5],
+        {1: "a", "1": 2, "b": {"c": [1, 2], "d": []}},
+        [{"a": 1, "b": 2}, {"a": 1, "b": "x"}, {"a": 1, "b": 2}],
+        [{"a": 1}, [1, 2], {"a": 1}],
+        {"enum": Code.X, "obj": object()},
+    ]
+    for sample in samples:
+        assert _schema_shape_json(sample) == canonical_json(_schema_shape(sample))
+
+    for json_safe in samples[:-1]:
+        if isinstance(json_safe, dict) and any(
+            not isinstance(k, str) for k in json_safe
+        ):
+            continue
+        expected = __import__("json").dumps(
+            json_safe,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        assert canonical_json(json_safe) == expected
+
+    with pytest.raises(WhoScoredParseError):
+        canonical_json(float("nan"))
+    with pytest.raises(WhoScoredParseError):
+        canonical_json(float("inf"))

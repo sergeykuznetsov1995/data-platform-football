@@ -2141,6 +2141,25 @@ class PreviewFailure:
 
 
 @dataclass(frozen=True)
+class OfflineReplayCandidate:
+    game_id: int
+    league: str
+    season: str
+    game: Optional[str] = None
+    kickoff: Optional[datetime] = None
+    match_is_opta: Optional[bool] = None
+    schedule_status: Optional[int] = None
+    attempt_no: int = 1
+    payload_sha256: Optional[str] = None
+    raw_uri: Optional[str] = None
+    manifest_parser_version: Optional[str] = None
+    manifest_state: Optional[str] = None
+    http_status: int = 200
+    direct_bytes: int = 0
+    transport_mode: str = "offline_replay"
+
+
+@dataclass(frozen=True)
 class ProfileCommit:
     player_id: int
     profile: Mapping[str, Any]
@@ -11686,3 +11705,229 @@ class WhoScoredRepository:
             self.trino.drop_table(self.schema, table, if_exists=True)
             dropped.append(table)
         return dropped
+
+    def scopes_with_persisted_match_manifests(self) -> set[tuple[str, str]]:
+        """Return ``(league, season)`` pairs having at least one match manifest row."""
+        if self.uses_pyiceberg:
+            all_scopes = self._match_manifest_all_scopes()
+            return {
+                sk
+                for sk, (best_all, _best_succ, _na) in all_scopes.items()
+                if best_all
+            }
+        if not self.trino.table_exists(self.schema, MATCH_MANIFEST_TABLE):
+            return set()
+        rows = self.trino.execute_query(
+            f"SELECT DISTINCT league, season FROM {self._manifest}"
+        )
+        return {
+            (str(row[0]), str(row[1]))
+            for row in rows
+            if row and row[0] is not None and row[1] is not None
+        }
+
+    def list_offline_replay_candidates(
+        self,
+        league: str,
+        season: str,
+        *,
+        match_ids: Optional[Iterable[int]] = None,
+        only_outdated_parser: bool = False,
+        limit: Optional[int] = None,
+    ) -> list[OfflineReplayCandidate]:
+        """List persisted match raw blobs eligible for zero-network offline replay."""
+        if limit is not None and int(limit) < 0:
+            raise ValueError("offline replay candidate limit must be non-negative")
+        if limit is not None and int(limit) == 0:
+            return []
+        explicit_ids = None if match_ids is None else sorted({int(g) for g in match_ids})
+        if explicit_ids is not None and not explicit_ids:
+            return []
+
+        schedule_by_id: dict[int, dict[str, Any]] = {}
+        latest_by_id: dict[int, dict[str, Any]] = {}
+
+        if self.uses_pyiceberg:
+            by_group = self._latest_scope_batches_by_group(league, season)
+            sched_batches = {
+                str(m["batch_id"])
+                for m in by_group.values()
+                if m.get("batch_id")
+                and _json_has_key(m.get("entity_counts_json"), "whoscored_schedule")
+            }
+            sched_target, _ = self._load_table_with_snapshot_id("whoscored_schedule")
+            if sched_target is not None:
+                sched_fields = {f.name for f in sched_target.schema().fields}
+                in_filters = (
+                    {"_scope_batch_id": list(sched_batches)}
+                    if sched_batches and "_scope_batch_id" in sched_fields
+                    else None
+                )
+                arrow_tbl, _req, missing, _n = self._scan_target_projected_arrow(
+                    sched_target,
+                    ("game_id", "game", "date", "match_is_opta", "status", "_scope_batch_id"),
+                    scope_filter={"league": league, "season": season},
+                    in_filters=in_filters,
+                )
+                if arrow_tbl is not None and arrow_tbl.num_rows > 0:
+                    for row in self._arrow_to_rows(arrow_tbl, missing):
+                        gid = row.get("game_id")
+                        if gid is None:
+                            continue
+                        sb = row.get("_scope_batch_id")
+                        if sched_batches:
+                            if sb not in sched_batches:
+                                continue
+                        elif sb is not None:
+                            continue
+                        schedule_by_id[int(gid)] = row
+
+            m_target, _ = self._load_table_with_snapshot_id(MATCH_MANIFEST_TABLE)
+            if m_target is not None:
+                replay_cols = tuple(
+                    dict.fromkeys(
+                        (
+                            *_MATCH_MANIFEST_CACHE_COLUMNS,
+                            "game",
+                            "kickoff",
+                            "is_opta",
+                            "http_status",
+                            "direct_bytes",
+                            "transport_mode",
+                        )
+                    )
+                )
+                m_scope: dict[str, Any] = {"league": league, "season": season}
+                m_in = {"game_id": explicit_ids} if explicit_ids is not None else None
+                m_tbl, _req, m_missing, _n = self._scan_target_projected_arrow(
+                    m_target,
+                    replay_cols,
+                    scope_filter=m_scope,
+                    in_filters=m_in,
+                )
+                if m_tbl is not None and m_tbl.num_rows > 0:
+                    best_rank: dict[int, tuple[Any, ...]] = {}
+                    for row in self._arrow_to_rows(m_tbl, m_missing):
+                        gid_raw = row.get("game_id")
+                        if gid_raw is None:
+                            continue
+                        gid = int(gid_raw)
+                        rank = (
+                            _nl(row.get("completed_at") or row.get("fetched_at") or row.get("_ingested_at")),
+                            _nl(row.get("batch_id")),
+                            _nl(row.get("_batch_id")),
+                        )
+                        prev_rank = best_rank.get(gid)
+                        if prev_rank is None or rank > prev_rank:
+                            best_rank[gid] = rank
+                            latest_by_id[gid] = row
+        else:
+            if self.trino.table_exists(self.schema, "whoscored_schedule"):
+                sched_id_filter = (
+                    f"AND CAST(game_id AS BIGINT) IN ({','.join(str(g) for g in explicit_ids)}) "
+                    if explicit_ids is not None
+                    else ""
+                )
+                for row in self.trino.execute_query(
+                    f"SELECT game_id, game, date, match_is_opta, status "
+                    f"FROM {self.catalog}.{self.schema}.whoscored_schedule_current "
+                    f"WHERE league = {_sql_string(league)} AND season = {_sql_string(season)} "
+                    f"{sched_id_filter}"
+                ):
+                    if row[0] is not None:
+                        schedule_by_id[int(row[0])] = {
+                            "game_id": int(row[0]),
+                            "game": row[1],
+                            "date": row[2],
+                            "match_is_opta": row[3],
+                            "status": row[4],
+                        }
+            if self.trino.table_exists(self.schema, MATCH_MANIFEST_TABLE):
+                m_id_filter = (
+                    f"AND game_id IN ({','.join(str(g) for g in explicit_ids)}) "
+                    if explicit_ids is not None
+                    else ""
+                )
+                for row in self.trino.execute_query(
+                    "SELECT game_id, game, kickoff, is_opta, attempt_no, payload_sha256, "
+                    "raw_uri, parser_version, state, http_status, direct_bytes, transport_mode "
+                    "FROM ("
+                    "SELECT m.*, ROW_NUMBER() OVER (PARTITION BY game_id "
+                    "ORDER BY COALESCE(completed_at, fetched_at, _ingested_at) DESC, "
+                    "batch_id DESC, _batch_id DESC) AS rn "
+                    f"FROM {self._manifest} m "
+                    f"WHERE league = {_sql_string(league)} AND season = {_sql_string(season)} "
+                    f"{m_id_filter}"
+                    ") WHERE rn = 1"
+                ):
+                    gid = int(row[0])
+                    latest_by_id[gid] = {
+                        "game_id": gid,
+                        "game": row[1],
+                        "kickoff": row[2],
+                        "is_opta": row[3],
+                        "attempt_no": row[4],
+                        "payload_sha256": row[5],
+                        "raw_uri": row[6],
+                        "parser_version": row[7],
+                        "state": row[8],
+                        "http_status": row[9],
+                        "direct_bytes": row[10],
+                        "transport_mode": row[11],
+                    }
+
+        if explicit_ids is not None:
+            target_ids = explicit_ids
+        else:
+            target_ids = sorted(latest_by_id)
+
+        candidates: list[OfflineReplayCandidate] = []
+        for gid in target_ids:
+            manifest = latest_by_id.get(gid) or {}
+            sched = schedule_by_id.get(gid) or {}
+            sha = manifest.get("payload_sha256")
+            raw_uri = manifest.get("raw_uri")
+            state = manifest.get("state")
+            pver = manifest.get("parser_version")
+            http_status_raw = manifest.get("http_status")
+            http_status = int(http_status_raw) if http_status_raw is not None else 200
+            if explicit_ids is None:
+                if not sha and not raw_uri:
+                    continue
+                if state == "not_available" and not sha and http_status in {404, 410}:
+                    continue
+            if (
+                only_outdated_parser
+                and state in {"success", "not_available"}
+                and str(pver or "") == PARSER_VERSION
+            ):
+                continue
+            raw_attempt = manifest.get("attempt_no")
+            raw_status = sched.get("status")
+            raw_bytes = manifest.get("direct_bytes")
+            candidates.append(
+                OfflineReplayCandidate(
+                    game_id=gid,
+                    league=league,
+                    season=season,
+                    game=sched.get("game") or manifest.get("game"),
+                    kickoff=sched.get("date") or manifest.get("kickoff"),
+                    match_is_opta=(
+                        sched.get("match_is_opta")
+                        if sched.get("match_is_opta") is not None
+                        else manifest.get("is_opta")
+                    ),
+                    schedule_status=int(raw_status) if raw_status is not None else None,
+                    attempt_no=max(1, int(raw_attempt)) if raw_attempt is not None else 1,
+                    payload_sha256=str(sha) if sha else None,
+                    raw_uri=str(raw_uri) if raw_uri else None,
+                    manifest_parser_version=str(pver) if pver else None,
+                    manifest_state=str(state) if state else None,
+                    http_status=http_status,
+                    direct_bytes=int(raw_bytes) if raw_bytes is not None else 0,
+                    transport_mode=str(manifest.get("transport_mode") or "offline_replay"),
+                )
+            )
+            if limit is not None and len(candidates) >= int(limit):
+                break
+        return candidates

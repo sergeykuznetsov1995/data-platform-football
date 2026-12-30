@@ -2901,3 +2901,34 @@ def test_weekly_profiles_daily_part_and_history_include_profiles_flag(
                 ["history", "--daily-part", "profiles", "--transport-policy", "direct_only"]
             ),
         )
+
+
+@pytest.mark.unit
+def test_offline_replay_cli_validation():
+    parser = runner._build_parser()
+    for bad in (
+        ["replay", "--offline"],
+        ["replay", "--offline", "--scope", "ENG-Premier League=2526", "--all-scopes"],
+        ["replay", "--offline", "--all-scopes", "--game-id", "123"],
+        ["replay", "--all-scopes", "--scope", "ENG-Premier League=2526", "--game-id", "123"],
+        ["replay", "--offline", "--all-scopes", "--replay-batch-size", "0"],
+        ["replay", "--offline", "--all-scopes", "--replay-io-workers", "33"],
+        ["replay", "--offline", "--all-scopes", "--replay-parse-workers", "17"],
+        ["replay", "--scope", "ENG-Premier League=2526", "--game-id", "123", "--replay-batch-size", "100"],
+        ["replay", "--scope", "ENG-Premier League=2526", "--game-id", "123", "--replay-io-workers", "4"],
+        ["replay", "--scope", "ENG-Premier League=2526", "--game-id", "123", "--replay-parse-workers", "2"],
+        ["daily", "--skip-profiles", "--offline"],
+    ):
+        with pytest.raises(SystemExit):
+            runner._validate_args(parser, parser.parse_args(bad))
+
+    ok = parser.parse_args(
+        ["replay", "--offline", "--all-scopes", "--only-outdated-parser"]
+    )
+    assert runner._validate_args(parser, ok) == []
+    legacy = parser.parse_args(
+        ["replay", "--scope", "ENG-Premier League=2526", "--game-id", "123"]
+    )
+    assert [s.spec for s in runner._validate_args(parser, legacy)] == [
+        "ENG-Premier League=2526"
+    ]

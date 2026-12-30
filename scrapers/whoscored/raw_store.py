@@ -1359,6 +1359,42 @@ class WhoScoredRawStore:
             self.quarantine(target, reason=str(error), record=record)
             raise error from exc
 
+    def load_blob_by_hash(
+        self, content_hash: str, *, charset: str = "utf-8"
+    ) -> tuple[str, str, int]:
+        """Read and verify one content-addressed gzip blob without reading its manifest."""
+        if (
+            not isinstance(content_hash, str)
+            or re.fullmatch(r"[0-9a-f]{64}", content_hash) is None
+        ):
+            raise RawStoreError("Invalid raw content SHA-256")
+        blob_key = self._blob_key(content_hash)
+        try:
+            encoded = self._read_bytes(
+                blob_key,
+                max_bytes=_max_raw_encoded_bytes(MAX_RAW_DECODED_BYTES),
+            )
+            raw = _decompress_gzip_bounded(
+                encoded,
+                max_bytes=MAX_RAW_DECODED_BYTES,
+                label=blob_key,
+            )
+        except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
+            raise RawObjectCorrupt(f"Invalid gzip blob: {blob_key}") from exc
+        actual_hash = hashlib.sha256(raw).hexdigest()
+        if actual_hash != content_hash:
+            raise RawObjectCorrupt(
+                f"Content integrity mismatch for {blob_key}: "
+                f"expected={content_hash}, actual={actual_hash}"
+            )
+        try:
+            text = raw.decode(charset)
+        except (LookupError, UnicodeDecodeError) as exc:
+            raise RawObjectCorrupt(
+                f"Raw object cannot be decoded as {charset}: {blob_key}"
+            ) from exc
+        return text, self.object_uri(blob_key), len(encoded)
+
     def get_or_fetch(
         self,
         target: RawTarget,
