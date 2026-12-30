@@ -189,23 +189,6 @@ def _validate_silver_quality(**context) -> Dict[str, Any]:
             'silver.sofifa_player_profile',
             pk=['player_id', 'league', 'season'],
         ),
-        # canonical_id coverage — WARNING by ratio. Resolver dry-run (issue #42)
-        # measured ~84% non-orphan APL 2025/26.
-        CHECK.coverage(
-            'silver.sofifa_player_profile',
-            column='canonical_id',
-            warn_threshold=0.80,
-            error_threshold=0.50,
-            severity='WARNING',
-            name='canonical_coverage[silver.sofifa_player_profile]',
-        ),
-        # Ref integrity to xref_player — WARNING (orphans expected).
-        CHECK.ref_integrity(
-            'silver.sofifa_player_profile',
-            'silver.xref_player',
-            'canonical_id',
-            severity='WARNING',
-        ),
         # Freshness — WARNING (weekly ingest, 48h grace).
         CHECK.freshness(
             'silver.sofifa_player_profile',
@@ -241,23 +224,6 @@ def _validate_silver_quality(**context) -> Dict[str, Any]:
         CHECK.no_duplicates(
             'silver.sofifa_team_profile',
             pk=['team_id', 'league', 'season'],
-        ),
-        # canonical_id coverage — WARNING. sofifa team-name → xref_team alias;
-        # unmatched spellings stay orphan (canonical_id NULL).
-        CHECK.coverage(
-            'silver.sofifa_team_profile',
-            column='canonical_id',
-            warn_threshold=0.80,
-            error_threshold=0.50,
-            severity='WARNING',
-            name='canonical_coverage[silver.sofifa_team_profile]',
-        ),
-        # Ref integrity to xref_team — WARNING (orphans expected).
-        CHECK.ref_integrity(
-            'silver.sofifa_team_profile',
-            'silver.xref_team',
-            'canonical_id',
-            severity='WARNING',
         ),
         # Freshness — WARNING (weekly ingest, 48h grace).
         CHECK.freshness(

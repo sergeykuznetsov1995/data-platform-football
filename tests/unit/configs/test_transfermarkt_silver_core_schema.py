@@ -419,5 +419,5 @@ def test_retired_legacy_sql_and_silver_openmetadata_deleted():
         assert 'iceberg.bronze.transfermarkt_players' not in players_sql.read_text(encoding='utf-8').lower()
     present_om = sorted(p.name for p in OPENMETADATA_DIR.glob('silver_transfermarkt_*.yaml'))
     assert present_om == [], f'Retired Transfermarkt Silver OpenMetadata YAMLs still present: {present_om}'
-    # Gold OpenMetadata YAML must stay intact (#2676)
-    assert (OPENMETADATA_DIR / 'transfermarkt_team_season_market_value_v2.yaml').exists()
+    # Legacy Gold OpenMetadata YAML retired in #2903.
+    assert not (OPENMETADATA_DIR / 'transfermarkt_team_season_market_value_v2.yaml').exists()

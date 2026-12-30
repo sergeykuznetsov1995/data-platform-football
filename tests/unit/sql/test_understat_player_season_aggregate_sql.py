@@ -38,54 +38,25 @@ def test_sql_file_exists():
     assert SQL_PATH.exists(), f"missing SQL file: {SQL_PATH}"
 
 
-def test_reads_bronze_understat_and_xref_player():
-    """Reads bronze.understat_players (season-grain) + silver.xref_player."""
+def test_reads_bronze_understat_only():
+    """Reads bronze.understat_players without retired silver.xref_player."""
     body = _strip_comments(_read_sql())
     assert "iceberg.bronze.understat_players" in body
-    assert "iceberg.silver.xref_player" in body
-    # No other silver sources — this aggregate is a thin bridge
+    assert "iceberg.silver.xref_player" not in body
+    # No other silver sources — this aggregate is a thin source-scoped projection
     assert "fbref_player_season_profile" not in body
     assert "fotmob_player_season_profile" not in body
     assert "whoscored_player_season_aggregate" not in body
 
 
-def test_xref_filtered_to_understat_source():
+def test_canonical_id_uses_source_scoped_prefix():
     body = _strip_comments(_read_sql())
-    assert re.search(r"WHERE\s+source\s*=\s*'understat'", body), (
-        "xp CTE must filter xref_player to source='understat'"
-    )
-
-
-def test_xref_excludes_orphan_confidence():
-    """Orphan-confidence understat rows cannot bridge to FBref-spine in Gold
-    layer anyway — exclude at Silver to avoid downstream noise."""
-    body = _strip_comments(_read_sql())
-    assert re.search(r"confidence\s*<>\s*'orphan'", body, re.IGNORECASE) or \
-           re.search(r"confidence\s*!=\s*'orphan'", body, re.IGNORECASE), (
-        "xp CTE must exclude confidence='orphan' rows"
-    )
-
-
-def test_xref_join_has_league_season_predicate():
-    """CLAUDE.md hard rule: every xref JOIN MUST include (league, season)
-    predicate or you get 1.5–4× fan-out from per-(source, season) rows."""
-    body = _strip_comments(_read_sql())
-    assert re.search(r"b\.league\s*=\s*xp\.league", body), (
-        "xref_player JOIN missing league predicate — fan-out risk"
-    )
-    assert re.search(r"b\.season\s*=\s*xp\.season", body), (
-        "xref_player JOIN missing season predicate — fan-out risk"
-    )
-
-
-def test_source_id_cast_to_varchar():
-    """bronze.understat_players.player_id is BIGINT but xref_player.source_id
-    is varchar — JOIN must explicitly CAST or it silently returns 0 rows."""
-    body = _strip_comments(_read_sql())
+    assert re.search(r"b\.player_id\s+IS\s+NOT\s+NULL", body, re.IGNORECASE)
     assert re.search(
-        r"CAST\s*\(\s*b\.player_id\s+AS\s+varchar\s*\)\s*=\s*xp\.source_id",
-        body, re.IGNORECASE,
-    ), "player_id JOIN must CAST bronze BIGINT to varchar for xref"
+        r"'us_'\s*\|\|\s*CAST\s*\(\s*b\.player_id\s+AS\s+varchar\s*\)\s+AS\s+canonical_id",
+        body,
+        re.IGNORECASE,
+    )
 
 
 def test_hard_fact_columns_projected():

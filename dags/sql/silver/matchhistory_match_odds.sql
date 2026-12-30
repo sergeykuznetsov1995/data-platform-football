@@ -215,14 +215,12 @@ mh_keyed AS (
 ),
 
 -- =============================================================================
--- mh_bridged: bridge to canonical FBref match_id via silver.xref_match.
--- INNER JOIN + confidence='date_team_match' preserves the original behaviour
--- (only matches that bridge to FBref survive; orphans dropped). xref_match PK
--- is (source, source_id, season) → season predicate prevents fan-out.
+-- mh_bridged: legacy silver.xref_match join retired in #2903; use deterministic
+-- 'mh_<xxhash64>' source-native match key directly.
 -- =============================================================================
 mh_bridged AS (
     SELECT
-        xm.canonical_id    AS match_id_canonical,
+        c.mh_source_id     AS match_id_canonical,
         c.match_date,
         c.league,
         c.season,
@@ -266,12 +264,7 @@ mh_bridged AS (
         c.maxc_o25,  c.maxc_u25,
         c.avgc_o25,  c.avgc_u25
     FROM mh_keyed c
-    INNER JOIN iceberg.silver.xref_match xm
-        ON  xm.source     = 'matchhistory'
-        AND xm.source_id  = c.mh_source_id
-        AND xm.league     = c.league
-        AND xm.season     = c.season
-        AND xm.confidence = 'date_team_match'
+    WHERE c.mh_source_id IS NOT NULL
 ),
 
 -- =============================================================================

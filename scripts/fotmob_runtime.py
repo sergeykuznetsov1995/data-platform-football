@@ -126,15 +126,11 @@ SHARED_REQUIRED_RUNTIME_PATHS = {
     "dags/dag_trigger_fotmob_daily.py",
     "dags/dag_transform_e3.py",
     "dags/dag_transform_e4.py",
-    "dags/dag_transform_fbref_gold.py",
-    "dags/dag_transform_xref.py",
     "dags/scripts/run_fotmob_scraper.py",
-    "dags/sql/silver/xref_manager.sql.j2",
     "dags/utils/fotmob_publication.py",
     "dags/utils/fotmob_orchestration.py",
     "dags/utils/maintenance_tasks.py",
     "dags/utils/silver_tasks.py",
-    "dags/utils/xref_player_resolver.py",
     "scrapers/base/iceberg_writer.py",
     "scrapers/base/trino_manager.py",
     "scrapers/fbref/control/store.py",
@@ -166,10 +162,8 @@ SHARED_STATE_DAGS = {
     "dag_master_pipeline",
     "dag_sofascore_pipeline",
     "dag_ingest_fotmob",
-    "dag_transform_xref",
     "dag_transform_e3",
     "dag_transform_e4",
-    "dag_transform_fbref_gold",
     "dag_trigger_fotmob_daily",
     "dag_refresh_fotmob",
     "dag_backfill_fotmob",
@@ -948,13 +942,13 @@ def _validate_shared_handoff_report(
             sofa.get(key) is not True
             for key in (
                 "sensor_present",
-                "xref_present",
+                "e3_present",
                 "e4_present",
                 "finalizer_present",
             )
         )
-        or "wait_for_fotmob_publication" not in set(sofa.get("xref_upstream") or ())
-        or "trigger_xref_transforms" not in set(sofa.get("sensor_downstream") or ())
+        or "wait_for_fotmob_publication" not in set(sofa.get("e3_upstream") or ())
+        or "trigger_e3_transforms" not in set(sofa.get("sensor_downstream") or ())
         or set(sofa.get("finalizer_upstream") or ())
         != {"wait_for_fotmob_publication", "trigger_e4_transforms"}
         or "finalize_fotmob_publication" not in set(sofa.get("e4_downstream") or ())
@@ -962,41 +956,10 @@ def _validate_shared_handoff_report(
     ):
         raise RuntimeBindingError("deployment report has unsafe serialized Sofa DAG")
 
-    xref = handoff.get("serialized_xref")
-    xref_writers = {
-        "xref_transforms.xref_team",
-        "xref_transforms.xref_referee",
-        "xref_transforms.xref_match",
-        "xref_transforms.xref_manager",
-        "xref_player",
-    }
-    if not isinstance(xref, Mapping):
-        raise RuntimeBindingError("deployment report misses serialized xref DAG")
-    xref_task_ids = set(xref.get("task_ids") or ())
-    xref_descendants = set(xref.get("preflight_descendants") or ())
-    xref_rules = xref.get("task_trigger_rules")
-    if (
-        xref.get("present") is not True
-        or xref.get("fileloc") != "/opt/airflow/dags/dag_transform_xref.py"
-        or xref.get("start_present") is not True
-        or xref.get("preflight_present") is not True
-        or set(xref.get("start_downstream") or ())
-        != {"validate_fotmob_publication_consumer"}
-        or set(xref.get("preflight_upstream") or ()) != {"start_marker"}
-        or xref.get("preflight_trigger_rule") != "all_success"
-        or not xref_writers.issubset(xref_task_ids)
-        or xref_task_ids - {"start_marker", "validate_fotmob_publication_consumer"}
-        != xref_descendants
-        or not isinstance(xref_rules, Mapping)
-        or any(xref_rules.get(task_id) != "all_success" for task_id in xref_writers)
-    ):
-        raise RuntimeBindingError("deployment report has unsafe serialized xref DAG")
-
     downstream = handoff.get("serialized_downstream")
     if not isinstance(downstream, Mapping) or set(downstream) != {
         "dag_transform_e3",
         "dag_transform_e4",
-        "dag_transform_fbref_gold",
     }:
         raise RuntimeBindingError("deployment report misses downstream fence proofs")
     _validate_fenced_downstream_proof(
@@ -1012,13 +975,6 @@ def _validate_shared_handoff_report(
         fileloc="/opt/airflow/dags/dag_transform_e4.py",
         first_tasks={"silver_e4.matchhistory_match_odds"},
         has_start=True,
-    )
-    _validate_fenced_downstream_proof(
-        downstream["dag_transform_fbref_gold"],
-        dag_id="dag_transform_fbref_gold",
-        fileloc="/opt/airflow/dags/dag_transform_fbref_gold.py",
-        first_tasks={"transfermarkt_reader_precondition"},
-        has_start=False,
     )
 
     orchestration = handoff.get("orchestration_state")
@@ -1348,7 +1304,6 @@ def validate_automatic_rollout_activation(
             consumer = shared_recovery.get("consumer_run")
             task_states = consumer.get("task_states") if isinstance(consumer, Mapping) else None
             downstream = {
-                "trigger_xref_transforms",
                 "trigger_e3_transforms",
                 "trigger_e4_transforms",
                 "finalize_fotmob_publication",
@@ -1379,7 +1334,6 @@ def validate_automatic_rollout_activation(
                 }
             )
             terminal_downstream = {
-                "trigger_xref_transforms": "upstream_failed",
                 "trigger_e3_transforms": "upstream_failed",
                 "trigger_e4_transforms": "upstream_failed",
                 "finalize_fotmob_publication": "failed",

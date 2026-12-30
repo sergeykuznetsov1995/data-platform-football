@@ -347,19 +347,6 @@ def test_missing_group_playoff_round_and_bracket_tables_are_not_claimed(coverage
     }.isdisjoint(coverage["tables"])
 
 
-def test_post_shot_fact_is_claimed_only_after_real_dag_wiring(coverage):
-    table = "gold.fct_sofascore_team_match_post_shot_xg"
-    assert (ROOT / "dags/sql/gold/fct_sofascore_team_match_post_shot_xg.sql").is_file()
-    assert table in coverage["tables"]
-    assert table in coverage["endpoints"]["shotmap"]["destination"]
-    assert "fct_sofascore_team_match_post_shot_xg" in (
-        ROOT / "dags/dag_transform_e3.py"
-    ).read_text(encoding="utf-8")
-    fact = coverage["tables"][table]
-    assert fact["natural_key"] == ["match_id", "team_id"]
-    assert fact["allowed_values"]["metric_source"] == ["sofascore"]
-
-
 def test_no_nonexistent_silver_contracts_are_advertised(coverage):
     nonexistent = {
         "silver.sofascore_standings",
@@ -400,9 +387,7 @@ def test_claimed_physical_tables_are_the_exact_current_sofascore_set(coverage):
         "bronze.sofascore_referee_profile",
     }
     assert {name for name in claimed if name.startswith("silver.")} == set()
-    assert {name for name in claimed if name.startswith("gold.")} == {
-        "gold.fct_sofascore_team_match_post_shot_xg"
-    }
+    assert {name for name in claimed if name.startswith("gold.")} == set()
 
 
 def test_every_normalized_table_has_a_stage_appropriate_duplicate_gate(coverage):

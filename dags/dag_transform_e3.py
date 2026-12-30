@@ -1,15 +1,15 @@
 """
-E3 Core-Facts Transformation DAG  (Medallion E3 / Wave 1+2)
-============================================================
+E3 Silver Transformation DAG (Medallion E3)
+===========================================
 
-Materialises the Gold-layer **core fact tables** that complete the
-E3 wave of the medallion redesign, plus the remaining Understat Silver-layer
-prerequisite tables they depend on (legacy pre-charter WhoScored Silver
-transforms were retired in #2854, epic #2853; legacy SofaScore Silver in #2827):
+Materialises the remaining Understat Silver-layer tables from E3 (legacy
+Gold facts retired in #2903; legacy pre-charter WhoScored Silver transforms
+retired in #2854, epic #2853; legacy SofaScore Silver in #2827):
 
-    iceberg.gold.fct_event                  -- xref-resolved SPADL event spine
-    iceberg.gold.fct_shot                   -- shot-level facts (xG / xA capable)
-    iceberg.gold.fct_lineup                 -- starting XI + sub-on / sub-off
+    iceberg.silver.understat_player_season_aggregate
+    iceberg.silver.understat_player_match_aggregate
+    iceberg.silver.understat_team_match
+    iceberg.silver.understat_shots
 
 Topology
 --------
@@ -25,12 +25,6 @@ Topology
         |-- understat_*              (run_silver_transform)
         |
         v
-    TaskGroup: gold_e3
-        |-- fct_event    (run_gold_transform, partitions=['league','season'])
-        |-- fct_shot     (run_gold_transform, partitions=['league','season'])
-        |-- fct_lineup   (run_gold_transform, partitions=['league','season'])
-        |
-        v
     validate_sofascore_committed_state
         |               (active-registry endpoint/table DQ, fail closed)
         v
@@ -39,63 +33,14 @@ Topology
         v
     end_marker
 
-Tasks inside each TaskGroup are wired with explicit ``>>`` dependencies AND
-``max_active_tasks=1`` is set on the DAG. Either alone would serialise the
-group; both together keep the topology readable in the UI and provide
-defence-in-depth against Trino/HDFS overload (the same OOM-safety pattern
-used by ``dag_transform_xref`` and the FBref Silver/Gold DAGs).
+Tasks inside ``silver_e3`` are wired with explicit ``>>`` dependencies AND
+``max_active_tasks=1`` is set on the DAG.
 
 Trigger model
 -------------
-``schedule=None`` -- the DAG is triggered only by ``dag_master_pipeline`` or
-``dag_sofascore_pipeline`` after ``dag_transform_xref`` has produced the
-Silver xref spine. Direct/manual runs have no exact active FotMob consumer
-binding and fail before the first transform.
-
-Normal transforms use atomic ``CREATE OR REPLACE``. The partition-staged
-helper remains available in ``_run_silver_e3`` for future large Silver tables.
-
-Upstream dependencies
----------------------
-* Silver: ``silver.xref_match``, ``silver.xref_team``, ``silver.xref_player``
-  (built by ``dag_transform_xref``).
-* Bronze: ``bronze.understat_shot_events``, ``bronze.understat_players``,
-  ``bronze.understat_player_match_stats``, ``bronze.understat_team_match_stats``,
-  ``bronze.understat_shots``, ``bronze.fbref_match_lineups``.
-
-Known limitations (carried over from the SQL-level ADRs)
---------------------------------------------------------
-* **fct_event.match_id_canonical = NULL** for WhoScored events: WhoScored
-  does NOT publish FBref-compatible match identifiers, so the xref bridge
-  cannot resolve the match. We retain the row with the SPADL action and
-  team_id_canonical, leaving downstream joins on match_id deferred until
-  E3.5 ships an ESPN-mediated fuzzy bridge. Tracked in
-  ``dags/sql/gold/fct_event.sql`` ADR.
-* **fct_shot rejection ~1.8%** -- shots whose (date, home_canonical, away_canonical)
-  do not resolve to a Gold dim_match row are dropped (INNER JOIN). Acceptable
-  per E3.4 spec.
-
-DQ wiring (validate_e3)
------------------------
-``validate_sofascore_committed_state`` first executes the versioned
-SofaScore endpoint/table contract for every capture-allowed registry
-competition-season. SQL/planning failures and threshold violations fail the
-DAG before the cross-source E3 summary can publish a false success.
-
-DQ builders live in ``utils.e3_dq`` (E3.8). The validator imports
-``build_all_e3_checks`` (39 standard checks) and the standalone
-``completeness_check_events`` (Bronze schedule->events gate)
-from that module. ERROR-severity failures raise ``AirflowException`` after
-the Telegram summary is posted.
-
-Notes for maintainers
----------------------
-* All callables defer their imports inside the function body. The DAG
-  parser must NOT pull ``scrapers/__init__.py`` (~1.5 GB RAM) -- the
-  Silver / Gold runners use ``import trino`` directly.
-* ``start_date=datetime(2026, 5, 9)`` is one day after ``today=2026-05-08``
-  -- ``catchup=False`` plus ``schedule=None`` means no historical runs
-  will ever be created.
+``schedule=None`` -- triggered by ``dag_master_pipeline`` or
+``dag_sofascore_pipeline``. Direct/manual runs have no exact active FotMob
+consumer binding and fail before the first transform.
 """
 
 from __future__ import annotations
@@ -176,44 +121,8 @@ SILVER_E3_PARTITION_STAGED: Dict[str, Dict[str, Any]] = {}
 
 SILVER_E3_TASK_OVERRIDES: Dict[str, Dict[str, Any]] = {}
 
-GOLD_E3_TRANSFORMS = [
-    (
-        'fct_event',
-        'dags/sql/gold/fct_event.sql',
-        'fct_event',
-    ),
-    (
-        'fct_shot',
-        'dags/sql/gold/fct_shot.sql',
-        'fct_shot',
-    ),
-    (
-        # issue #602: cross-source shot audit (Understat fct_shot vs SofaScore
-        # silver.sofascore_shots). MUST run after fct_shot (reads it as the
-        # Understat spine). WARNING-only DQ table, grain (match_id, team_id).
-        'fct_shot_audit',
-        'dags/sql/gold/fct_shot_audit.sql',
-        'fct_shot_audit',
-    ),
-    (
-        # #876: source-explicit SofaScore xGOT. Keep this fact separate from
-        # cross-provider psxg/xG models so a COALESCE can never silently mix
-        # incompatible provider definitions.
-        'fct_sofascore_team_match_post_shot_xg',
-        'dags/sql/gold/fct_sofascore_team_match_post_shot_xg.sql',
-        'fct_sofascore_team_match_post_shot_xg',
-    ),
-    (
-        'fct_lineup',
-        'dags/sql/gold/fct_lineup.sql',
-        'fct_lineup',
-    ),
-]
-
-# Partition columns common to all three Gold facts (per the SQL files'
-# SELECT lists -- league/season are emitted as last columns to feed the
-# Iceberg ``partitioning`` clause set up by ``run_silver_transform``).
-GOLD_E3_PARTITION_COLUMNS = ['league', 'season']
+# Legacy Gold E3 facts (fct_event, fct_shot, fct_shot_audit,
+# fct_sofascore_team_match_post_shot_xg, fct_lineup) retired in #2903.
 
 
 # ---------------------------------------------------------------------------
@@ -282,31 +191,6 @@ def _run_silver_e3(
         table_name,
         result.get('rows', 0),
         result.get('table'),
-    )
-    return result
-
-
-def _run_gold_e3(sql_file: str, table_name: str, **context) -> Dict[str, Any]:
-    """Run an E3 Gold CTAS via :func:`utils.gold_tasks.run_gold_transform`.
-
-    Always partitions by ``(league, season)`` -- all three E3 facts are
-    APL-only at MVP but partitioning future-proofs them for E8 multi-
-    competition expansion. The partition columns MUST be the last columns
-    in the SELECT (which they are -- see SQL files).
-    """
-    from utils.gold_tasks import run_gold_transform
-
-    result = run_gold_transform(
-        sql_file=sql_file,
-        table_name=table_name,
-        partition_columns=list(GOLD_E3_PARTITION_COLUMNS),
-    )
-    logger.info(
-        "gold_e3.%s CTAS complete: %d rows in %s (partitions=%s)",
-        table_name,
-        result.get('rows', 0),
-        result.get('table'),
-        GOLD_E3_PARTITION_COLUMNS,
     )
     return result
 
@@ -419,14 +303,13 @@ with DAG(
     dag_id='dag_transform_e3',
     default_args=SILVER_ARGS,
     description=(
-        'Materialise E3 core facts: Understat silver_e3 -> '
-        'gold.fct_event / fct_shot / fct_lineup. '
-        'Triggered after dag_transform_xref by master pipeline.'
+        'Materialise E3 Understat silver_e3 tables (legacy Gold facts retired in #2903). '
+        'Triggered by master/sofascore pipeline.'
     ),
     schedule=None,                 # Triggered by dag_master_pipeline (E3.10)
     start_date=datetime(2026, 5, 9),
     catchup=False,
-    tags=['silver', 'gold', 'medallion-e3', 'transform', 'core-facts'],
+    tags=['silver', 'medallion-e3', 'transform'],
     max_active_runs=1,
     max_active_tasks=1,            # Sequential -- OOM-safety, same as Silver/xref/fbref
     doc_md=__doc__,
@@ -464,24 +347,6 @@ with DAG(
             prev = t
 
     # =========================================================================
-    # TaskGroup: gold_e3 (sequential pure-SQL CTAS, max_active_tasks=1)
-    # =========================================================================
-    with TaskGroup(group_id='gold_e3') as gold_group:
-        prev = None
-        for task_id, sql_file, table_name in GOLD_E3_TRANSFORMS:
-            t = PythonOperator(
-                task_id=task_id,
-                python_callable=_run_gold_e3,
-                op_kwargs={
-                    'sql_file': sql_file,
-                    'table_name': table_name,
-                },
-            )
-            if prev is not None:
-                prev >> t
-            prev = t
-
-    # =========================================================================
     # Validation -- source-specific committed state, then general E3 summary
     # =========================================================================
     sofascore_committed_dq_task = PythonOperator(
@@ -505,7 +370,6 @@ with DAG(
         start
         >> publication_preflight
         >> silver_group
-        >> gold_group
         >> sofascore_committed_dq_task
         >> validate_task
         >> end

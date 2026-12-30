@@ -88,9 +88,6 @@ logger = logging.getLogger(__name__)
 SILVER_ODDS_SOURCES: List[str] = ['matchhistory']
 SILVER_RATING_SOURCES: List[str] = ['sofascore']
 
-GOLD_ODDS_SOURCES: List[str] = ['matchhistory']
-GOLD_RATING_SOURCES: List[str] = ['sofascore']
-
 
 # ---------------------------------------------------------------------------
 # Silver — matchhistory_match_odds
@@ -170,249 +167,25 @@ def _build_silver_matchhistory_match_odds_checks() -> List[Check]:
     ]
 
 
-# ---------------------------------------------------------------------------
-# Gold — fct_match_odds
-# ---------------------------------------------------------------------------
-
-def _build_gold_fct_match_odds_checks() -> List[Check]:
-    """DQ for ``iceberg.gold.fct_match_odds`` (E4.5).
-
-    Passthrough from silver.matchhistory_match_odds.
-    PK = odds_id (xxhash64). Source ENUM = {'matchhistory'}.
-
-    Odds bounds
-    -----------
-    Decimal odds quoted by football-data.co.uk live in [1.01, 1000.0].
-    The lower bound is the minimum bookmaker margin (no quote of 1.00
-    or below, that would imply free money). The upper bound is the
-    practical cap on long-shot odds (1000+ is reserved for clearly
-    impossible outcomes like 50+1 minute corner). Out-of-range rows
-    indicate either a parser bug or a malformed CSV cell upstream.
-    """
-    table = 'iceberg.gold.fct_match_odds'
-    return [
-        # Volume floor — silver baseline 47K.
-        CHECK.row_count(table, min_rows=30_000, severity='ERROR'),
-
-        # PK uniqueness (ERROR).
-        CHECK.no_duplicates(
-            table, pk=['odds_id'], severity='ERROR',
-        ),
-
-        # NULL guards (ERROR). #426: gold columns renamed (match_id,
-        # bookmaker, is_closing); silver keeps the old names.
-        CHECK.no_nulls(
-            table,
-            cols=['match_id', 'bookmaker', 'market',
-                  'is_closing', 'odds_id', 'odds_source',
-                  'odds_version'],
-            severity='ERROR',
-        ),
-
-        # R0.4 canonical completeness. fct_match_odds has no `*_canonical`
-        # column (PK is odds_id), so CHECK.canonical_completeness rejects it
-        # at build time — express the same invariant (id rows must carry
-        # odds_source + odds_version) as an explicit offender count.
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=0,
-            where=('odds_id IS NOT NULL '
-                   'AND (odds_source IS NULL OR odds_version IS NULL)'),
-            severity='ERROR',
-            name='canonical_completeness[gold.fct_match_odds.odds_id]',
-        ),
-
-        # Decimal-odds bounds (ERROR). Filter NULL via WHERE because
-        # some bookmakers don't quote certain markets.
-        CHECK.value_range(
-            table=table, column='odds_home',
-            min_val=1.01, max_val=1000.0,
-            where='odds_home IS NOT NULL',
-            severity='ERROR',
-        ),
-        CHECK.value_range(
-            table=table, column='odds_draw',
-            min_val=1.01, max_val=1000.0,
-            where='odds_draw IS NOT NULL',
-            severity='ERROR',
-        ),
-        CHECK.value_range(
-            table=table, column='odds_away',
-            min_val=1.01, max_val=1000.0,
-            where='odds_away IS NOT NULL',
-            severity='ERROR',
-        ),
-
-        # odds_source ENUM presence.
-        CHECK.row_count(
-            table=table, min_rows=1,
-            where="odds_source = 'matchhistory'",
-            severity='WARNING',
-            name='gold_odds_source_matchhistory',
-        ),
-
-        # DoD: closing-odds coverage gate (ERROR <50%, WARNING <80%).
-        # 30K floor × 50% = 15K; × 80% = 24K. Same idiom as Silver.
-        CHECK.row_count(
-            table=table, min_rows=15_000,
-            where='is_closing = TRUE',
-            severity='ERROR',
-            name='gold_dod_closing_odds_50pct',
-        ),
-        CHECK.row_count(
-            table=table, min_rows=24_000,
-            where='is_closing = TRUE',
-            severity='WARNING',
-            name='gold_dod_closing_odds_80pct',
-        ),
-
-        # ref_integrity to dim_match — WARNING (Phase B bridging
-        # for non-FBref sources). Matchhistory uses bookmaker fixture
-        # IDs that don't always map 1:1 to FBref hex match IDs.
-        CHECK.ref_integrity(
-            child='gold.fct_match_odds',
-            parent='gold.dim_match',
-            key='match_id',
-            parent_key='match_id',
-            severity='WARNING',
-        ),
-
-        # Freshness.
-        CHECK.freshness(
-            table=table, ts_col='_ingested_at',
-            max_age_hours=14 * 24,
-            severity='WARNING',
-        ),
-    ]
-
-
-# ---------------------------------------------------------------------------
-# Gold — fct_match_rating
-# ---------------------------------------------------------------------------
-
-def _build_gold_fct_match_rating_checks() -> List[Check]:
-    """DQ for ``iceberg.gold.fct_match_rating`` (E4.5).
-
-    Passthrough from silver.sofascore_player_ratings. PK =
-    rating_id (xxhash64). Source ENUM = {'sofascore'}.
-
-    Smoke-test status (May 2026): ~200 rows on 5 APL 2526 fixtures.
-    Thresholds match the silver layer (50-row floor) — will be
-    bumped to season-floor after E4 Phase 1.5 full backfill.
-    """
-    table = 'iceberg.gold.fct_match_rating'
-    return [
-        # Volume floor — smoke 200; min 50 (smoke-tolerant).
-        CHECK.row_count(table, min_rows=50, severity='ERROR'),
-
-        # PK uniqueness (ERROR).
-        CHECK.no_duplicates(
-            table, pk=['rating_id'], severity='ERROR',
-        ),
-
-        # NULL guards (ERROR).
-        CHECK.no_nulls(
-            table,
-            cols=['match_id', 'team_side',
-                  'rating_id', 'rating_source', 'rating_version'],
-            severity='ERROR',
-        ),
-
-        # R0.4 canonical completeness. Same shape as fct_match_odds above:
-        # no `*_canonical` column here (PK is rating_id), so express the
-        # invariant as an explicit offender count.
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=0,
-            where=('rating_id IS NOT NULL '
-                   'AND (rating_source IS NULL OR rating_version IS NULL)'),
-            severity='ERROR',
-            name='canonical_completeness[gold.fct_match_rating.rating_id]',
-        ),
-
-        # Rating bounds — Sofascore [0, 10].
-        CHECK.value_range(
-            table=table, column='rating',
-            min_val=0, max_val=10,
-            severity='ERROR',
-        ),
-
-        # rating_source ENUM presence.
-        CHECK.row_count(
-            table=table, min_rows=1,
-            where="rating_source = 'sofascore'",
-            severity='WARNING',
-            name='gold_rating_source_sofascore',
-        ),
-
-        # ref_integrity to dim_player — WARNING (orphan-tolerant
-        # because Sofascore→canonical resolver isn't 100% on smoke).
-        CHECK.ref_integrity(
-            child='gold.fct_match_rating',
-            parent='gold.dim_player',
-            key='player_id',
-            parent_key='player_id',
-            severity='WARNING',
-        ),
-
-        # ref_integrity to dim_match — WARNING (Phase B).
-        CHECK.ref_integrity(
-            child='gold.fct_match_rating',
-            parent='gold.dim_match',
-            key='match_id',
-            parent_key='match_id',
-            severity='WARNING',
-        ),
-
-        # Freshness.
-        CHECK.freshness(
-            table=table, ts_col='_ingested_at',
-            max_age_hours=14 * 24,
-            severity='WARNING',
-        ),
-    ]
-
-
 def build_silver_e4_checks() -> List[Check]:
     """Return DQ checks for Silver E4 tables.
 
     Composition: ``matchhistory_match_odds``.
     (``match_cards`` / ``match_substitutions`` were folded into Gold #382;
-    legacy ``sofascore_player_ratings`` was retired in #2827.)
+    legacy ``sofascore_player_ratings`` was retired in #2827; legacy Gold E4
+    facts were retired in #2903.)
     """
     return _build_silver_matchhistory_match_odds_checks()
 
 
-def build_gold_e4_checks() -> List[Check]:
-    """Return DQ checks for Gold E4 tables.
-
-    Composition: ``fct_match_odds`` + ``fct_match_rating``.
-    (``fct_goal`` / ``fct_card`` / ``fct_substitution`` checks removed in
-    #448 together with the tables.)
-    """
-    return (
-        _build_gold_fct_match_odds_checks()
-        + _build_gold_fct_match_rating_checks()
-    )
-
-
 def build_all_e4_checks() -> List[Check]:
-    """Convenience: silver + gold E4 checks.
-
-    The DAG ``dag_transform_e4`` (E4.6) calls this in its
-    ``validate_e4`` task.
-    """
-    return build_silver_e4_checks() + build_gold_e4_checks()
+    """Return E4 DQ checks (Silver-only after Gold retirement in #2903)."""
+    return build_silver_e4_checks()
 
 
 __all__ = [
     'SILVER_ODDS_SOURCES',
     'SILVER_RATING_SOURCES',
-    'GOLD_ODDS_SOURCES',
-    'GOLD_RATING_SOURCES',
     'build_silver_e4_checks',
-    'build_gold_e4_checks',
     'build_all_e4_checks',
 ]

@@ -75,17 +75,12 @@ bronze_dedup AS (
     WHERE rn = 1
 ),
 
-xt AS (
-    SELECT canonical_id, source_id, league, season
-    FROM iceberg.silver.xref_team
-    WHERE source = 'understat'
-      AND confidence <> 'orphan'
-),
-
+-- Legacy silver.xref_team dependency retired in #2903; team_id_canonical uses
+-- source-scoped prefix 'us_' || team_id.
 -- Home perspective: team = home, opponent = away
 home AS (
     SELECT
-        xt.canonical_id                                    AS team_id_canonical,
+        'us_' || CAST(b.home_team_id AS varchar)           AS team_id_canonical,
         CAST(b.game_id      AS varchar)                    AS match_id,
         CAST(b.home_team_id AS varchar)                    AS team_id,
         CAST(b.away_team_id AS varchar)                    AS opponent_team_id,
@@ -111,18 +106,12 @@ home AS (
         b.league,
         b.season
     FROM bronze_dedup b
-    JOIN xt
-      -- xref_team.source_id for Understat = display name string (e.g. 'Liverpool'),
-      -- NOT the numeric `team_id`. See `silver/xref_team.sql.j2`.
-      ON b.home_team = xt.source_id
-     AND b.league    = xt.league
-     AND b.season    = xt.season
 ),
 
 -- Away perspective: team = away, opponent = home
 away AS (
     SELECT
-        xt.canonical_id                                    AS team_id_canonical,
+        'us_' || CAST(b.away_team_id AS varchar)           AS team_id_canonical,
         CAST(b.game_id      AS varchar)                    AS match_id,
         CAST(b.away_team_id AS varchar)                    AS team_id,
         CAST(b.home_team_id AS varchar)                    AS opponent_team_id,
@@ -144,10 +133,6 @@ away AS (
         b.league,
         b.season
     FROM bronze_dedup b
-    JOIN xt
-      ON b.away_team = xt.source_id
-     AND b.league    = xt.league
-     AND b.season    = xt.season
 )
 
 SELECT

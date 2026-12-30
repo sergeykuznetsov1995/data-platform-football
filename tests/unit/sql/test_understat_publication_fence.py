@@ -15,15 +15,6 @@ SQL_READERS = (
     PROJECT_ROOT / "dags/sql/silver/understat_player_match_aggregate.sql",
     PROJECT_ROOT / "dags/sql/silver/understat_shots.sql",
     PROJECT_ROOT / "dags/sql/silver/understat_team_match.sql",
-    PROJECT_ROOT / "dags/sql/silver/xref_match.sql",
-    PROJECT_ROOT / "dags/sql/silver/xref_team.sql.j2",
-    PROJECT_ROOT / "dags/sql/gold/fct_shot.sql",
-)
-
-TOP_FIVE_SCHEDULE_CONSUMERS = (
-    PROJECT_ROOT / "dags/sql/silver/xref_match.sql",
-    PROJECT_ROOT / "dags/sql/silver/xref_team.sql.j2",
-    PROJECT_ROOT / "dags/sql/gold/fct_shot.sql",
 )
 
 pytestmark = pytest.mark.unit
@@ -66,23 +57,6 @@ def test_understat_reader_allows_only_legacy_or_exact_complete_batch(path: Path)
     assert re.search(
         r"\w+\._batch_id\s*=\s*m\.batch_id", sql, re.IGNORECASE
     ), f"{path.name} must read only the batch certified by the manifest"
-
-
-@pytest.mark.parametrize(
-    "path", TOP_FIVE_SCHEDULE_CONSUMERS, ids=lambda path: path.name
-)
-def test_cross_source_schedule_consumers_explicitly_exclude_rfpl(path: Path):
-    sql = _body(path)
-
-    for league in (
-        "ENG-Premier League",
-        "ESP-La Liga",
-        "GER-Bundesliga",
-        "ITA-Serie A",
-        "FRA-Ligue 1",
-    ):
-        assert league in sql
-    assert "RUS-Premier League" not in sql
 
 
 def test_score_crossvalidation_uses_the_same_understat_publication_fence():

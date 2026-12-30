@@ -127,18 +127,11 @@ joined AS (
     LEFT JOIN ratings_dedup r
         ON r.team_id      = t.team_id
        AND r.fifa_edition = t.fifa_edition
-),
-
-xr AS (
-    SELECT canonical_id, source_id, league, season
-    FROM iceberg.silver.xref_team
-    WHERE source = 'sofifa'
-      AND confidence <> 'orphan'
 )
 
 SELECT
     j.team_id,
-    xr.canonical_id,
+    CAST(NULL AS VARCHAR)                           AS canonical_id,
     j.team                                          AS team_name,
 
     j.overall,
@@ -160,7 +153,3 @@ SELECT
     j.season
 
 FROM joined j
-LEFT JOIN xr
-    ON xr.source_id = j.team
-   AND xr.league    = j.league
-   AND xr.season    = j.season

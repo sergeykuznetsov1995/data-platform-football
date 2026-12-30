@@ -179,11 +179,6 @@ def test_source_config_includes_cross_named_consumers_when_present():
         'tests/unit/scripts/test_filter_proxy.py',
         'tests/unit/scrapers/test_silver_tasks.py',
         'tests/unit/sql/test_silver_dedup_hardening_464.py',
-        'tests/unit/sql/test_xref_manager_sql.py',
-        'tests/unit/sql/test_xref_match_sql.py',
-        'tests/unit/sql/test_xref_referee_logic.py',
-        'tests/unit/sql/test_xref_referee_sql.py',
-        'tests/unit/sql/test_xref_team_sql.py',
         'tests/unit/utils/test_medallion_config.py',
     ]
     verdict_ss, payload_ss = mod.select_tests(

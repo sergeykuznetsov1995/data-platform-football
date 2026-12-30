@@ -192,10 +192,8 @@ def test_shared_owner_rejects_skipped_fotmob_trigger():
     "task_id",
     [
         "wait_for_scheduled_fbref",
-        "trigger_xref_transforms",
         "trigger_e3_transforms",
         "trigger_e4_transforms",
-        "trigger_fbref_gold",
     ],
 )
 def test_required_publication_child_failure_is_not_an_allowed_state(task_id):
@@ -212,7 +210,6 @@ def test_required_source_gate_waits_for_all_ingestion_and_blocks_transforms():
     fbref_sensor = _task("wait_for_scheduled_fbref")
     fotmob_sensor = _task("wait_for_fotmob_publication")
     scope = _task("resolve_fbref_publication_scope")
-    xref = _task("trigger_xref_transforms")
     e3 = _task("trigger_e3_transforms")
 
     # #933: FBref is externally scheduled at 06:00 and only sensed here — it
@@ -241,8 +238,7 @@ def test_required_source_gate_waits_for_all_ingestion_and_blocks_transforms():
     assert fotmob_sensor._init_kwargs["timeout"] == 16 * 60 * 60
     assert fotmob_sensor.task_id in scope.upstream_task_ids
     assert fbref_sensor.task_id in scope.upstream_task_ids
-    assert scope.task_id in xref.upstream_task_ids
-    assert xref.task_id in e3.upstream_task_ids
+    assert scope.task_id in e3.upstream_task_ids
     assert fbref_sensor._init_kwargs["external_dag_id"] == "dag_ingest_fbref"
     assert fbref_sensor._init_kwargs["execution_delta"].total_seconds() == (
         8 * 60 * 60
@@ -254,20 +250,18 @@ def test_required_source_gate_waits_for_all_ingestion_and_blocks_transforms():
 def test_master_pins_every_fotmob_child_to_exact_claimed_generation():
     module = _reload_master()
     scope = _task("resolve_fbref_publication_scope")
-    xref = _task("trigger_xref_transforms")
     e3 = _task("trigger_e3_transforms")
     e4 = _task("trigger_e4_transforms")
-    gold = _task("trigger_fbref_gold")
     release = _task("release_fbref_publication_lock")
 
     expected_template = (
         "{{ ti.xcom_pull(task_ids='resolve_fbref_publication_scope') }}"
     )
     assert scope._init_kwargs["retries"] == 0
-    assert xref._init_kwargs["conf"]["fbref_control_run_id"] == (
+    assert e3._init_kwargs["conf"]["fbref_control_run_id"] == (
         expected_template
     )
-    for child in (xref, e3, e4, gold):
+    for child in (e3, e4):
         conf = child._init_kwargs["conf"]
         assert conf["publication_owner"] == "dag_master_pipeline"
         assert conf["master_run_id"] == "{{ run_id }}"
@@ -288,9 +282,6 @@ def test_master_pins_every_fotmob_child_to_exact_claimed_generation():
             for value in fotmob_conf["binding"].values()
         )
         assert "fotmob_generation_id" not in conf
-    assert gold._init_kwargs["conf"]["fbref_control_run_id"] == (
-        expected_template
-    )
     assert module.MASTER_ARGS["retries"] == 0
     assert module.MASTER_DAGRUN_TIMEOUT_HOURS == (
         module.MASTER_CRITICAL_PATH_HOURS
@@ -407,14 +398,12 @@ def test_master_cleanup_releases_unstarted_path_but_preserves_failed_verdict(
     monkeypatch.setattr(
         fbref_pipeline_tasks, "release_fbref_publication_lock", release
     )
-    publication_ids = {
-        "trigger_xref_transforms",
+    publication_ids = (
         "trigger_e3_transforms",
         "trigger_e4_transforms",
         "trigger_silver_transfermarkt",
         "trigger_silver_sofifa",
-        "trigger_fbref_gold",
-    }
+    )
     instances = [
         SimpleNamespace(
             task_id="wait_for_scheduled_fbref", state="success"
@@ -490,9 +479,7 @@ def test_required_publication_gate_rejects_every_non_success_state(state):
     run = _dag_run(
         wait_for_fotmob_publication="success",
         wait_for_scheduled_fbref="success",
-        trigger_xref_transforms="success",
         trigger_e3_transforms=state,
-        trigger_fbref_gold="success",
     )
     with pytest.raises(
         AirflowException,
@@ -502,37 +489,13 @@ def test_required_publication_gate_rejects_every_non_success_state(state):
 
 
 @pytest.mark.parametrize("state", ["failed", "upstream_failed", "skipped", "none"])
-def test_master_xref_failure_blocks_e3_and_gold_without_changing_source_verdict(
-    state,
-):
-    module = _reload_master()
-    from airflow.exceptions import AirflowException
-
-    run = _dag_run(
-        wait_for_scheduled_fbref="success",
-        trigger_xref_transforms=state,
-        trigger_e3_transforms="success",
-        trigger_fbref_gold="success",
-    )
-    with pytest.raises(AirflowException, match=f"dag_transform_xref={state}"):
-        module.enforce_required_publication_success(dag_run=run)
-
-    # The independently sensed FBref source evidence remains successful.
-    states = module.REQUIRED_PUBLICATION_TASKS
-    assert states["dag_ingest_fbref"] == "wait_for_scheduled_fbref"
-
-
-@pytest.mark.parametrize("state", ["failed", "upstream_failed", "skipped", "none"])
 def test_fbref_bronze_publication_rejects_every_non_success_state(state):
     module = _reload_master()
     from airflow.exceptions import AirflowException
 
-    # The sensed source run is FBref-only; xref is independent master evidence.
     run = _dag_run(
         wait_for_scheduled_fbref=state,
-        trigger_xref_transforms="success",
         trigger_e3_transforms="success",
-        trigger_fbref_gold="success",
     )
     with pytest.raises(
         AirflowException,
@@ -546,9 +509,7 @@ def test_fbref_bronze_publication_rejects_missing_current_run_evidence():
     from airflow.exceptions import AirflowException
 
     run = _dag_run(
-        trigger_xref_transforms="success",
         trigger_e3_transforms="success",
-        trigger_fbref_gold="success",
     )
     with pytest.raises(
         AirflowException,
@@ -562,24 +523,19 @@ def test_required_publication_gate_accepts_exact_current_master_success():
     run = _dag_run(
         wait_for_fotmob_publication="success",
         wait_for_scheduled_fbref="success",
-        trigger_xref_transforms="success",
         trigger_e3_transforms="success",
-        trigger_fbref_gold="success",
     )
 
     assert module.enforce_required_publication_success(dag_run=run) == {
         "fotmob_publication": "success",
         "dag_ingest_fbref": "success",
-        "dag_transform_xref": "success",
         "dag_transform_e3": "success",
-        "dag_transform_fbref_gold": "success",
     }
 
 
 def test_no_downstream_publication_task_uses_all_done():
     _reload_master()
     for task_id in (
-        "trigger_xref_transforms",
         "trigger_e3_transforms",
         "trigger_e4_transforms",
         "trigger_silver_transfermarkt",
@@ -612,9 +568,7 @@ def test_terminal_check_rejects_failed_downstream_publication():
             "wait_for_scheduled_understat": "success",
             "wait_for_scheduled_whoscored": "success",
             "wait_for_scheduled_fbref": "success",
-            "trigger_xref_transforms": "success",
             "trigger_e3_transforms": "failed",
-            "trigger_fbref_gold": "upstream_failed",
         }
     )
     with pytest.raises(AirflowException, match="dag_transform_e3=failed"):

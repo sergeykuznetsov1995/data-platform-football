@@ -1,35 +1,10 @@
 """
-DQ check builders for E3 — Core Match Facts
-=============================================
+DQ check builders for E3 — Silver tables & Bronze schedule->events gate.
 
-Universal builder helpers for Iteration **E3** Silver / Gold tables:
-
-* ``iceberg.silver.understat_team_match``   — Understat team match-aggregate
-  (legacy pre-charter WhoScored Silver checks retired in #2854, epic #2853;
-  legacy SofaScore Silver checks retired in #2827).
-* ``iceberg.gold.fct_event``                — match_id passthrough +
-  team_id 2-hop bridge + player_id LEFT JOIN xref (E3.3).
-* ``iceberg.gold.fct_shot``                 — shots fact, INNER JOIN bridge
-  for match_id (1.8% rejection on smoke-test, E3.4).
-* ``iceberg.gold.fct_lineup``               — FBref + SofaScore + WhoScored
-  unified lineup (E3.5; legacy soccerdata ESPN detached in #2708).
-
-Pattern mirrors ``utils.xref_dq.build_all_xref_checks`` — pure Check builder
-functions using the universal :mod:`utils.data_quality` primitives. The DAG
-``dag_transform_e3`` (E3.7) imports :func:`build_all_e3_checks` for the
-``validate_e3`` callable.
-
-Open TODOs (E1.5 cutover and beyond)
-------------------------------------
-* **schema-version literal pin** for fct_event — currently the file checks
-  ``action_source != 'whoscored_spadl_proprietary_v1'`` only. When the
-  SPADL spec evolves to v2, bump both the SQL and this allow-list.
-* **fct_lineup PK with NULL player_id** — rows where
-  resolver returns NULL leave ``player_id IS NULL``. The
-  ``no_duplicates`` runner uses ``COUNT(*) - COUNT(DISTINCT (...))``;
-  NULL group by produces a single bucket per (match, team, NULL), so a
-  duplicate ``(m, t, NULL)`` IS caught. Documented for posterity — full
-  PK contract verification lives in E3.9 unit tests.
+Legacy Gold E3 checks (``fct_event``, ``fct_shot``, ``fct_shot_audit``,
+``fct_lineup``) and ``silver.xref_*`` references were retired in #2903.
+Legacy pre-charter SofaScore Silver checks were retired in #2827; legacy
+pre-charter WhoScored Silver checks were retired in #2854.
 """
 
 from __future__ import annotations
@@ -48,64 +23,8 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# SPADL action vocabulary (R3 D2: 25 enum values; own_goal added in #572)
-# ---------------------------------------------------------------------------
-# Retained for frozen Gold ``gold.fct_event`` checks (_build_fct_event_checks).
-# Legacy Silver ``whoscored_events_spadl`` was retired in #2854 (epic #2853).
-
-SPADL_ACTION_ENUM: List[str] = [
-    "pass",
-    "cross",
-    "throw_in",
-    "freekick_crossed",
-    "freekick_short",
-    "corner_crossed",
-    "corner_short",
-    "take_on",
-    "foul",
-    "tackle",
-    "interception",
-    "shot",
-    "shot_penalty",
-    "shot_freekick",
-    "keeper_save",
-    "keeper_claim",
-    "keeper_punch",
-    "keeper_pick_up",
-    "clearance",
-    "bad_touch",
-    "dribble",
-    "goalkick",
-    "ball_recovery",
-    "own_goal",
-    "unknown",
-]
-
-# Schema-version literals (R0.4 schema-versioning contract, used by Gold fct_event).
-SPADL_ACTION_SOURCE = "whoscored_spadl_proprietary_v1"
-SPADL_ACTION_VERSION = "v1"
-
-
-# ---------------------------------------------------------------------------
 # Sanctioned known-missing game_ids — WhoScored events backfill (#895)
 # ---------------------------------------------------------------------------
-# The #878 top-5 × 10-season events backfill (PR #885 fast-schedule path +
-# PR #890 player_id parser fix) loaded 17901/17950 scheduled fixtures into
-# bronze.whoscored_events (99.73%). The 49 residual fixtures below are a
-# SANCTIONED completeness floor — NOT a scraper defect. Validated 2026-07-08
-# against the live table (the schedule↔events missing set == this list, exact)
-# and cross-checked against the backfill run logs (/root/ws878_backfill/state/).
-#
-# Three sanctioned reasons (full register:
-# docs/decisions/whoscored-events-backfill-known-missing.md §2):
-#   * FRA-1920 ×21 — Ligue 1 COVID cancellation (fixtures 2020-03, never played);
-#   * FRA-1617 ×2  — abandoned matches (Bastia–Lyon pitch invasion, Metz–Lyon);
-#   * ×26 played fixtures WhoScored serves no matchCentreData for (3 backfill
-#     retry rounds, ~12 attempts/match, all re-confirmed absent).
-#
-# The completeness gate (:func:`completeness_check_events`) treats these as
-# expected: any scheduled game_id absent from events but NOT in this set is a
-# real gap → ERROR. Source of truth = the decision record; keep both in sync.
 WHOSCORED_KNOWN_MISSING_GAME_IDS: frozenset = frozenset(
     {
         # FRA-Ligue 1 1920 — COVID cancellation (21)
@@ -169,19 +88,8 @@ assert len(WHOSCORED_KNOWN_MISSING_GAME_IDS) == 49, (
 )
 
 
-# ---------------------------------------------------------------------------
-# Per-season DQ helpers (E3.5 backfill)
-# ---------------------------------------------------------------------------
-
-
 def _safe_predicate_value(value: str) -> str:
-    """Single-quote-escape a value for a Trino predicate.
-
-    Local helper to avoid importing the gold_tasks/silver_tasks _safe helpers
-    (those have stricter rules suited for partition values; here we accept
-    league strings with apostrophes etc. but still defend against injection
-    of comment markers / statement terminators).
-    """
+    """Single-quote-escape a value for a Trino predicate."""
     if not isinstance(value, str) or not value:
         raise ValueError(f"predicate value must be non-empty str, got {value!r}")
     if any(ch in value for ch in ("\x00", "\n", "\r", ";")):
@@ -191,443 +99,8 @@ def _safe_predicate_value(value: str) -> str:
     return value.replace("'", "''")
 
 
-def build_per_season_e3_checks(
-    season: str,
-    league: str = "ENG-Premier League",
-) -> List[Check]:
-    """E3.5 backfill DQ — Gold checks scoped to one (season, league) tuple.
-
-    Legacy ``silver.whoscored_events_spadl`` checks were retired in #2854
-    (epic #2853).
-    """
-    safe_season = _safe_predicate_value(season)
-    safe_league = _safe_predicate_value(league)
-    season_filter = f"season = '{safe_season}' AND league = '{safe_league}'"
-
-    return [
-        # ===== PK uniqueness scoped to season =====
-        CHECK.no_duplicates(
-            "iceberg.gold.fct_event",
-            pk=["match_id", "event_id"],
-            where=season_filter,
-            name=f"no_duplicates[gold.fct_event season={season}]",
-        ),
-        CHECK.no_duplicates(
-            "iceberg.gold.fct_shot",
-            pk=["match_id", "shot_id"],
-            where=season_filter,
-            name=f"no_duplicates[gold.fct_shot season={season}]",
-        ),
-        # ===== Schema-version drift per-season =====
-        CHECK.row_count(
-            table="iceberg.gold.fct_event",
-            min_rows=0,
-            max_rows=0,
-            where=(f"{season_filter} AND action_source != '{SPADL_ACTION_SOURCE}'"),
-            severity="ERROR",
-            name=f"schema_version_drift[gold.fct_event season={season}]",
-        ),
-    ]
-
-
-def _enum_violation_where(column: str, allowed: List[str]) -> str:
-    """Build a NOT IN (...) WHERE for an enum check.
-
-    Mirrors the helper in ``xref_dq.check_enum_compliance`` but kept inline
-    here to avoid a cross-module import. Each value is single-quoted; reject
-    embedded quotes early to keep the predicate safe for f-string interp.
-    """
-    safe: List[str] = []
-    for v in allowed:
-        if not isinstance(v, str) or "'" in v or ";" in v or "--" in v:
-            raise ValueError(f"Unsafe enum value: {v!r}")
-        safe.append(f"'{v}'")
-    return f"{column} NOT IN ({', '.join(safe)})"
-
-
-# ---------------------------------------------------------------------------
-# Gold — fct_event
-# ---------------------------------------------------------------------------
-
-
-def _build_fct_event_checks() -> List[Check]:
-    """DQ for ``iceberg.gold.fct_event`` (E3.3 / Task 2.1).
-
-    ref_integrity for match_id
-    --------------------------
-    Phase B (Task 2.1) shipped a 7-source ``silver.xref_match`` cascade,
-    so every WhoScored game has a row in xref_match (bridged-fbref or
-    orphan-prefixed ``ws_<id>``). The ref_integrity check on
-    ``fct_event.match_id → silver.xref_match.canonical_id`` is
-    now ENABLED at ERROR severity.
-
-    Orphan-rate proxies
-    -------------------
-    Two complementary non-strict guards:
-      * ``orphan_team_rate``   — team_id IS NULL    (alias-YAML drift)
-      * ``orphan_player_rate_non_meta`` — player_id IS NULL on
-        non-meta events (Card/Goal/Sub may legitimately have NULL player
-        in bronze, so we exclude unmappable rows from the orphan count).
-    """
-    table = "iceberg.gold.fct_event"
-    return [
-        # PK + NULL guards (ERROR)
-        CHECK.no_duplicates(
-            table,
-            pk=["match_id", "event_id"],
-        ),
-        CHECK.no_nulls(
-            table,
-            cols=["match_id", "event_id", "action", "action_source", "action_version"],
-        ),
-        # Phase B bridging COMPLETE (#40): every WhoScored game in
-        # gold.fct_event resolves to a silver.xref_match.canonical_id row.
-        # The whoscored_schedule backfill-from-events (#128/#126/#106,
-        # 2026-05-28) closed the schedule⊇events gap that left ~470 games
-        # unbridged at WARNING; verified 0 orphan on live data 2026-05-31.
-        # Re-enabled at ERROR — the check is now the guard against a
-        # regression in the schedule⊇events invariant.
-        CHECK.ref_integrity(
-            child="gold.fct_event",
-            parent="silver.xref_match",
-            key="match_id",
-            parent_key="canonical_id",
-            severity="ERROR",
-        ),
-        # Volume — Bronze→Silver→Gold passthrough, expect ~Silver count.
-        # WARNING severity (legacy SPADL parity helper retired in #2854).
-        CHECK.row_count(table, min_rows=500_000, severity="WARNING"),
-        # team_id orphan guard. Non-zero count is normal during alias-YAML
-        # rollout; high count signals drift. Threshold 10K ≈ 1.4% of 700K.
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=10_000,
-            where="team_id IS NULL",
-            severity="WARNING",
-            name="orphan_team_rate",
-        ),
-        # Player orphan rate (non-meta only). E1 verdict: WhoScored player
-        # rejection 4.89% on the corpus → ~34K orphans expected on 700K
-        # rows. Threshold 50K accommodates that with slack. We exclude
-        # 'unmappable' confidence because those are bronze-NULL meta-events
-        # (Card/Sub/Goal placeholders) where player_id legitimately absent.
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=50_000,
-            where="player_id IS NULL AND _action_confidence != 'unmappable'",
-            severity="WARNING",
-            name="orphan_player_rate_non_meta",
-        ),
-        # Pitch coords — WARNING (boundary quirks pass through from Silver).
-        CHECK.value_range(
-            table, column="x", min_val=0, max_val=100, severity="WARNING"
-        ),
-        CHECK.value_range(
-            table, column="y", min_val=0, max_val=100, severity="WARNING"
-        ),
-        # Minute bounds — APL has 90' regulation + ET, allow up to 130 for
-        # second-half stoppage in extra time. WARNING because Opta minute
-        # for ET goals can spike to 120+5.
-        CHECK.value_range(
-            table, column="minute", min_val=0, max_val=130, severity="WARNING"
-        ),
-        # Schema-version literal pin (mirrors silver guard).
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=0,
-            where=f"action_source != '{SPADL_ACTION_SOURCE}'",
-            severity="ERROR",
-            name="schema_version_literal_drift[fct_event]",
-        ),
-        CHECK.freshness(
-            table=table,
-            ts_col="_silver_created_at",
-            max_age_hours=48,
-            severity="WARNING",
-        ),
-    ]
-
-
-# ---------------------------------------------------------------------------
-# Gold — fct_shot
-# ---------------------------------------------------------------------------
-
-
-def _build_fct_shot_checks() -> List[Check]:
-    """DQ for ``iceberg.gold.fct_shot`` (E3.4).
-
-    Unlike fct_event, this table CAN enforce ``match_id →
-    silver.xref_match`` ref_integrity because E3.4 uses an INNER JOIN
-    bridge through (date, home_canonical_id, away_canonical_id) to
-    derive match_id from the FBref hex (which IS resident in
-    xref_match.source='fbref'). 1.8% of shots get filtered here — the
-    surviving rows MUST all have a parent match.
-
-    Multi-source (#699)
-    -------------------
-    fct_shot is now Understat-primary + SofaScore-fallback, merged at the
-    MATCH level (each match keeps shots from exactly one source). All the
-    checks below still hold unchanged:
-      * SofaScore rows are filtered to fbref-spine match_ids only, so
-        ref_integrity → xref_match still passes.
-      * PK (match_id, shot_id) stays unique — one source per match, and
-        distinct matches have distinct match_ids.
-    No hard "source distribution" floor is added: SofaScore today covers a
-    strict subset of Understat (APL 2526), so the sofascore_v1 row count is
-    ~0 and any min-floor would false-alarm. The "exactly one source per
-    match" invariant is covered by unit tests (test_fct_shot_multisource).
-    """
-    table = "iceberg.gold.fct_shot"
-
-    # Player orphan threshold: E1 verdict — Understat player rejection
-    # 6.94%. Smoke-test row count 47,105 → ~3,300 orphans expected.
-    # Cap at 7% × 47K ≈ 3,290 → round to 3,300 safety margin.
-    shot_orphan_max = int(0.07 * 47_000)
-
-    return [
-        CHECK.no_duplicates(
-            table,
-            pk=["match_id", "shot_id"],
-        ),
-        CHECK.no_nulls(
-            table,
-            cols=["match_id", "shot_id", "xg"],
-        ),
-        # Strict ref_integrity — E3.4 uses INNER JOIN bridge so any survivor
-        # MUST be in xref_match. Leakage = upstream regression.
-        # parent_key='canonical_id' because silver.xref_match has the column
-        # 'canonical_id' (not 'match_id'); see DESCRIBE 2026-05-08.
-        CHECK.ref_integrity(
-            child="gold.fct_shot",
-            parent="silver.xref_match",
-            key="match_id",
-            parent_key="canonical_id",
-        ),
-        # xG bounded probability. ERROR-severity: violations indicate a model
-        # output regression (Understat upstream issue) and would poison
-        # downstream features. xa is not materialized in fct_shot — assist
-        # tracking lives in the assist_player_id column only.
-        CHECK.value_range(table, column="xg", min_val=0, max_val=1),
-        # Volume — APL multi-season ≈ 47K shots smoke-tested. Min 20K
-        # WARNING for partial-backfill grace.
-        # #913 Phase 4: scope out INT-World Cup (no Understat coverage).
-        CHECK.row_count(
-            table,
-            min_rows=20_000,
-            where="league <> 'INT-World Cup'",
-            severity="WARNING",
-        ),
-        # Player orphan rate guard — see threshold derivation above.
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=shot_orphan_max,
-            where="player_id IS NULL AND league <> 'INT-World Cup'",
-            severity="WARNING",
-            name="shot_orphan_player_rate",
-        ),
-        CHECK.freshness(
-            table=table,
-            ts_col="_silver_created_at",
-            max_age_hours=48,
-            severity="WARNING",
-        ),
-    ]
-
-
-# ---------------------------------------------------------------------------
-# Gold — fct_lineup
-# ---------------------------------------------------------------------------
-
-
-def _build_fct_lineup_checks() -> List[Check]:
-    """DQ for ``iceberg.gold.fct_lineup`` (E3.5; SofaScore source added #693).
-
-    Lineup_source distribution
-    --------------------------
-    row_count guards lock the active source distribution:
-      * fbref     ≥ 100K (ERROR — FBref is the canonical source, must dominate)
-      * espn      — no floor since #2708 (legacy soccerdata ESPN lineup source
-        removed together with the legacy ESPN Silver layer).
-      * sofascore ≥ 500  (WARNING, #693 — net contribution = matches/players
-        FBref does NOT already cover; most SofaScore rows dedup UNDER FBref, so
-        the surviving count is small. Live 2026-06-20: 682 rows survived as
-        lineup_source='sofascore' (of 15,189 SS lineup rows — the other ~14.5K
-        deduped under FBref and supplied is_captain). Floor catches a dead branch.)
-      * fotmob — no floor since #1590 (FotMob lineup source removed together
-        with the legacy FotMob Silver layer).
-      * whoscored ≥ 10 (WARNING, #693 — inferred lineup; ~99.8% dedup under
-        FBref, so only ~32 net rows survive live 2026-06-20. Low dead-branch floor.)
-    """
-    table = "iceberg.gold.fct_lineup"
-
-    # Orphan rate measured on FBref rows ONLY (#519). Scoping to FBref keeps
-    # this guard meaningful even after #692 wired the ESPN player resolver:
-    # ESPN rows now resolve via xref_player, but resolved ones dedup into their
-    # FBref twin (FBref priority wins), so the surviving ESPN population is the
-    # noisy tail (ESPN-exclusive / bridge-miss / out-of-scope) and would still
-    # muddy a whole-table orphan rate.
-    #
-    # #839: the residual FBref orphan is a STRUCTURAL floor, not the
-    # out-of-scope seasons #519 assumed. Live 2026-07-01: 2,746 / 145,614 FBref
-    # rows = 1.89%, and ALL of it is is_starter=false — unused substitutes
-    # (mostly 3rd-choice keepers benched a whole season) who never earned a
-    # senior FBref appearance, so bronze.fbref_player_stats has no stats row to
-    # anchor them in xref_player. Of the 573 distinct orphan players, 0 are
-    # present in fbref_player_stats under any other stat_type, so no filter
-    # relaxation recovers them. Decision (#839): accept the floor; the strong
-    # invariant — every STARTER resolves — is enforced as ERROR below. Tighten
-    # this rate ceiling 10% → 3% (~1.6× the 1.89% floor) so a real regression (a
-    # resolver break dropping actual players) trips it while the sub floor
-    # passes clean.
-    lineup_fbref_orphan_max = int(0.03 * 145_000)
-
-    return [
-        # PK guard. With player_id possibly NULL (ESPN edge case),
-        # the runner uses COUNT - COUNT(DISTINCT) — Trino groups NULLs into
-        # one bucket per (match, team, NULL), so duplicate (m, t, NULL) IS
-        # caught. Full coverage of NULL semantics moves to E3.9 unit tests.
-        # PK uniqueness is meaningful only when player_id is
-        # resolved — ESPN rows where the player resolver returned NULL
-        # collapse into a single (m, t, NULL) bucket and Trino reports
-        # them as duplicates. Scope the check to resolved rows; NULL-PK
-        # contract is verified in E3.9 unit tests.
-        CHECK.no_duplicates(
-            table,
-            pk=["match_id", "team_id", "player_id"],
-            where="player_id IS NOT NULL",
-        ),
-        CHECK.no_nulls(
-            table,
-            cols=["match_id", "team_id", "lineup_source"],
-        ),
-        # ref_integrity fct_lineup → xref_match — WARNING (not ERROR).
-        # #867: the ESPN bridge now reads xref_match itself, so a bridge MISS is
-        # no longer possible — but rows for games outside the FBref spine keep
-        # their source pseudo-id ('espn_<hash>', 'fm_'/'ss_'/'ws_'), which is not
-        # an xref_match.canonical_id. They stay orphans here by design (273K rows
-        # live 2026-07-08, mostly ESPN APL 2000/01-2015/16), hence WARNING.
-        CHECK.ref_integrity(
-            child="gold.fct_lineup",
-            parent="silver.xref_match",
-            key="match_id",
-            parent_key="canonical_id",
-            severity="WARNING",
-        ),
-        # issue #242: alt-hex FBref-дубли НЕ ловятся guard'ом выше — parent
-        # silver.xref_match сам несёт alt-hex (строится из fbref_schedule без
-        # date-фильтра, в отличие от fbref_match_enriched). dim_match — canon-
-        # only (FROM fbref_match_enriched, date IS NOT NULL), поэтому alt-hex
-        # lineup-строки становятся orphan'ами и флагаются. Scope
-        # lineup_source='fbref' исключает ESPN pseudo-id (espn_<hash> ∉
-        # dim_match). #258: грязный Bronze вычищен полным re-ingest (#241/PR#257),
-        # гейт «clean re-ingest» подтвердил orphan=0 live (2026-06-03) →
-        # severity ERROR.
-        CHECK.ref_integrity(
-            child="gold.fct_lineup",
-            parent="gold.dim_match",
-            key="match_id",
-            parent_key="match_id",
-            where="lineup_source = 'fbref'",
-            severity="ERROR",
-            name="ref_integrity[fct_lineup.fbref->dim_match]",
-        ),
-        # Lineup-source distribution. FBref must dominate (canonical source).
-        CHECK.row_count(
-            table=table,
-            min_rows=100_000,
-            where="lineup_source = 'fbref'",
-            severity="ERROR",
-            name="fbref_coverage_dominant",
-        ),
-        # SofaScore as a full source (#693). Only rows that WIN dedup carry
-        # lineup_source='sofascore' (FBref-gap matches/players); the rest dedup
-        # under FBref. Live 2026-06-20: 682 survived → floor 500 catches a dead
-        # branch with headroom. WARNING-only (net coverage naturally fluctuates).
-        CHECK.row_count(
-            table=table,
-            min_rows=500,
-            where="lineup_source = 'sofascore'",
-            severity="WARNING",
-            name="sofascore_coverage_present",
-        ),
-        # WhoScored as a full source (#693). Lineup is INFERRED from events
-        # (appeared & not subbed-on); its players resolve to FBref canonicals so
-        # ~99.8% dedup UNDER FBref — net survivors are tiny. Live 2026-06-20: 32
-        # rows. Low floor catches only a fully-dead branch. WARNING-only.
-        CHECK.row_count(
-            table=table,
-            min_rows=10,
-            where="lineup_source = 'whoscored'",
-            severity="WARNING",
-            name="whoscored_coverage_present",
-        ),
-        # Total volume — 380 APL matches/season × 22 lineup rows / (match × team)
-        # × 2 teams = ~16,720 rows / season (FBref alone). Min 380*22 = 8,360
-        # is a single-season floor; we enforce as ERROR.
-        CHECK.row_count(table, min_rows=380 * 22, severity="ERROR"),
-        # FBref player orphan guard — see threshold derivation above. Scoped to
-        # lineup_source='fbref'; ESPN rows are expected-NULL (#519) and excluded.
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=lineup_fbref_orphan_max,
-            where="player_id IS NULL AND lineup_source = 'fbref'",
-            severity="WARNING",
-            name="lineup_orphan_player_rate",
-        ),
-        # #839: every FBref STARTER must resolve to a canonical player. Unused
-        # substitutes without a senior appearance are an accepted NULL floor
-        # (see lineup_orphan_player_rate above), but a starter with a NULL
-        # player_id means the resolver dropped a player who actually played —
-        # a real regression, not a structural gap. Live 2026-07-01: 0 starter
-        # orphans (all 2,746 NULL-player rows are is_starter=false). ERROR.
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=0,
-            where="is_starter = true AND player_id IS NULL AND lineup_source = 'fbref'",
-            severity="ERROR",
-            name="lineup_starter_orphan_zero",
-        ),
-        # is_captain coverage (#439) — SofaScore /lineups enrich the FBref
-        # canonical (match, player) via xref_match + xref_player. WARNING-only:
-        # coverage is partial by design (SofaScore /lineups ⊂ FBref lineups).
-        # Live 2026-06-12: 14,507 enriched rows (760 captains) of 142,868 FBref
-        # rows. Floor well below that catches a total bridge regression while
-        # tolerating partial backfills.
-        CHECK.row_count(
-            table=table,
-            min_rows=5_000,
-            where="is_captain IS NOT NULL",
-            severity="WARNING",
-            name="is_captain_coverage_present",
-        ),
-        CHECK.freshness(
-            table=table,
-            ts_col="_silver_created_at",
-            max_age_hours=48,
-            severity="WARNING",
-        ),
-    ]
-
-
-# ---------------------------------------------------------------------------
-# Public builder API
-# ---------------------------------------------------------------------------
-
-
 def _build_understat_team_match_checks() -> List[Check]:
-    """DQ for ``iceberg.silver.understat_team_match`` (T6.2 / #91).
-
-    UNION ALL unpivot of ``bronze.understat_team_match_stats`` (wide-form),
-    joined to ``silver.xref_team`` (source='understat'). APL 2024/25:
-    380 matches × 2 sides = 760 rows. 2025/26 is intentionally looser
-    (promotee orphans, ≤5% — see MEMORY.md «silver.xref_team 78.5%»).
-    """
+    """DQ for ``iceberg.silver.understat_team_match`` (T6.2 / #91)."""
     table = "iceberg.silver.understat_team_match"
     return [
         CHECK.no_duplicates(
@@ -660,86 +133,18 @@ def _build_understat_team_match_checks() -> List[Check]:
     ]
 
 
-def _build_fct_shot_audit_checks() -> List[Check]:
-    """DQ for ``iceberg.gold.fct_shot_audit`` (issue #602).
-
-    Cross-source shot consistency (Understat fct_shot vs SofaScore). Structural
-    integrity is ERROR; coverage is WARNING (audit is a DQ table, not a gate).
-    The |xg_diff| divergence threshold is added after live calibration.
-    """
-    table = "iceberg.gold.fct_shot_audit"
-    return [
-        # Structural — ERROR.
-        CHECK.no_duplicates(table, pk=["match_id", "team_id"]),
-        CHECK.no_nulls(table, cols=["match_id", "team_id"]),
-        # SofaScore overlap must materialise — a broken xref/schedule bridge
-        # would zero this out. 2526 ≈ 760 team-matches; floor 600 WARNING.
-        CHECK.row_count(
-            table=table,
-            min_rows=600,
-            where="has_sofascore = true",
-            severity="WARNING",
-            name="fct_shot_audit_sofascore_coverage",
-        ),
-        # xG model agreement — a gross |xg_diff| > 2.0 over a single team-match
-        # signals a normalisation/mapping regression, not normal model variance
-        # (live calibration 2026-06-16: max |xg_diff| 1.65, zero rows > 2.0).
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=20,
-            where="has_sofascore = true AND ABS(xg_diff) > 2.0",
-            severity="WARNING",
-            name="fct_shot_audit_xg_divergence",
-        ),
-    ]
-
-
 def build_silver_e3_checks() -> List[Check]:
-    """Return DQ checks for Silver E3 tables.
-
-    Composition: Understat team match-aggregate (T6.2).
-    Legacy pre-charter SofaScore Silver checks were retired in #2827;
-    legacy pre-charter WhoScored Silver checks were retired in #2854.
-    """
+    """Return DQ checks for Silver E3 tables."""
     return _build_understat_team_match_checks()
 
 
-def build_gold_e3_checks() -> List[Check]:
-    """Return DQ checks for Gold E3 tables.
-
-    Composition: ``fct_event`` + ``fct_shot`` + ``fct_lineup``.
-    """
-    return (
-        _build_fct_event_checks()
-        + _build_fct_shot_checks()
-        + _build_fct_shot_audit_checks()
-        + _build_fct_lineup_checks()
-    )
-
-
 def build_all_e3_checks() -> List[Check]:
-    """Convenience: silver + gold E3 checks.
-
-    The DAG ``dag_transform_e3`` calls this in its ``validate_e3`` task.
-    """
-    return build_silver_e3_checks() + build_gold_e3_checks()
-
-
-# ---------------------------------------------------------------------------
-# Custom schedule→events completeness check (CheckResult, runs as side-task)
-# ---------------------------------------------------------------------------
+    """Return E3 DQ checks (Silver-only after Gold retirement in #2903)."""
+    return build_silver_e3_checks()
 
 
 def _run_completeness(name: str, sql: str) -> CheckResult:
-    """Execute a schedule→events completeness query and diff vs the floor.
-
-    ``sql`` must SELECT the scheduled ``game_id``s that have NO row in
-    ``bronze.whoscored_events``. Any returned id NOT in
-    :data:`WHOSCORED_KNOWN_MISSING_GAME_IDS` (the #895 sanctioned floor) is an
-    unsanctioned gap → ERROR fail. Returns a single :class:`CheckResult` ready
-    to append to a ``RunReport``.
-    """
+    """Execute a schedule->events completeness query and diff vs the floor."""
     conn = _get_conn()
     try:
         cur = conn.cursor()
@@ -796,16 +201,7 @@ def _run_completeness(name: str, sql: str) -> CheckResult:
 
 
 def completeness_check_events() -> CheckResult:
-    """Schedule→events completeness gate for ``bronze.whoscored_events``.
-
-    Every scheduled fixture (``bronze.whoscored_schedule``, ``game_id`` NOT
-    NULL) must have events. Fixtures whose only gap is in the #895 sanctioned
-    floor (:data:`WHOSCORED_KNOWN_MISSING_GAME_IDS` — COVID/abandoned/no
-    matchCentreData) are excluded, so the gate fails only on NEW gaps.
-
-    ERROR severity: an unsanctioned missing fixture means an ingest/backfill
-    silently dropped a match before Silver/Gold (custom CheckResult, not CHECK.*).
-    """
+    """Schedule->events completeness gate for ``bronze.whoscored_events``."""
     name = "completeness[bronze.whoscored_schedule→events]"
     sql = (
         "SELECT s.game_id "
@@ -832,11 +228,7 @@ def completeness_check_events_per_season(
     season: str,
     league: str = "ENG-Premier League",
 ) -> CheckResult:
-    """Per-season variant of :func:`completeness_check_events`.
-
-    Scoped to one ``(season, league)`` tuple; used by the E3.5 backfill DAG's
-    ``validate_backfill`` task.
-    """
+    """Per-season variant of :func:`completeness_check_events`."""
     name = (
         "completeness[bronze.whoscored_schedule→events "
         f"season={season} league={league}]"
@@ -866,11 +258,7 @@ def completeness_check_events_per_season(
 
 
 def append_completeness_check_to_report(report: Any) -> None:
-    """Append :func:`completeness_check_events` result to a ``RunReport``.
-
-    Convenience wrapper keeping the check on the same report surface as the
-    standard checks for Telegram / on_failure_callback formatters.
-    """
+    """Append :func:`completeness_check_events` result to a ``RunReport``."""
     result = completeness_check_events()
     report.results.append(result)
     if result.passed:
@@ -880,14 +268,9 @@ def append_completeness_check_to_report(report: Any) -> None:
 
 
 __all__ = [
-    "SPADL_ACTION_ENUM",
-    "SPADL_ACTION_SOURCE",
-    "SPADL_ACTION_VERSION",
     "WHOSCORED_KNOWN_MISSING_GAME_IDS",
     "build_silver_e3_checks",
-    "build_gold_e3_checks",
     "build_all_e3_checks",
-    "build_per_season_e3_checks",
     "completeness_check_events",
     "completeness_check_events_per_season",
     "append_completeness_check_to_report",

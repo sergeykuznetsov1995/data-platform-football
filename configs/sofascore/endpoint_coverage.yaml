@@ -125,8 +125,8 @@ committed_state_dq:
     - bronze.sofascore_cup_trees
     - bronze.sofascore_participants
     - bronze.sofascore_referee_profile
-    - gold.fct_sofascore_team_match_post_shot_xg
-  # Legacy silver.sofascore_* tables retired in #2827 (SofaScore Silver C1).
+  # Legacy silver.sofascore_* tables retired in #2827 (SofaScore Silver C1);
+  # legacy gold.fct_sofascore_team_match_post_shot_xg retired in #2903.
   later_stage_duplicate_tables: []
 
 # Silver SQL and committed-state DQ reference both legacy and source-key Bronze
@@ -181,7 +181,7 @@ tables:
       - dags/scripts/run_sofascore_scraper.py#_run_season_capture_engine
       - dags/scripts/run_sofascore_schedule_refresh.py#write_schedule_rows
     production_write_status: raw replay/no-op wired; paid live capture fails closed pending verified provider meter
-    downstream: [silver.xref_match]
+    downstream: []
 
   bronze.sofascore_league_table:
     grain: one team in one total standings block
@@ -319,7 +319,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_match_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified budget
-    downstream: [silver.xref_team]
+    downstream: []
 
   bronze.sofascore_lineups:
     grain: one listed player in one event
@@ -351,7 +351,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_match_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified budget
-    downstream: [silver.xref_player]
+    downstream: []
 
   bronze.sofascore_incidents:
     grain: one ordered incident in one event
@@ -512,7 +512,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_player_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified provider meter
-    downstream: [profile coverage DQ, silver.xref_player]
+    downstream: [profile coverage DQ]
 
   bronze.sofascore_player_season_stats:
     grain: one player in one SofaScore tournament season
@@ -528,28 +528,6 @@ tables:
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_player_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified provider meter
     downstream: []
-
-  gold.fct_sofascore_team_match_post_shot_xg:
-    grain: one team in one two-team match with complete SofaScore xGOT
-    natural_key: [match_id, team_id]
-    required_columns:
-      - match_id
-      - team_id
-      - opponent_id
-      - post_shot_xg
-      - post_shot_xg_against
-      - metric_source
-      - metric_definition
-      - metric_version
-      - league
-      - season
-    allowed_values:
-      metric_source: [sofascore]
-      metric_definition: [sum_shotmap_xgot_on_target]
-    partition_columns: [league, season]
-    materialized_by: dags/dag_transform_e3.py#GOLD_E3_TRANSFORMS
-    production_write_status: transform active over retired legacy silver.sofascore_shots (Gold frozen #2676)
-    downstream: [source-explicit goalkeeper and finishing models]
 
 endpoints:
   tournament_catalog:
@@ -741,7 +719,6 @@ endpoints:
     required_json_paths: [/shotmap]
     destination:
       - bronze.sofascore_event_shotmap
-      - gold.fct_sofascore_team_match_post_shot_xg
     grain: one shot
     natural_key: [event_id, shot_id]
     empty_semantics: legitimate for a valid source response with no shots

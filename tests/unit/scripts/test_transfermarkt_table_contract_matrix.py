@@ -73,8 +73,8 @@ def test_every_contract_has_real_catalog_file_and_closed_lineage():
     allowed_external_inputs = {'iceberg.silver.xref_player'}
     for contract in tm_v2.TABLE_CONTRACTS:
         # Legacy silver_transfermarkt_*_v2.yaml catalog files were retired in #2848
-        # (Charter §8 core schema registration; DAG contour replaced in C4 #2851).
-        if contract.layer != 'silver':
+        # and legacy Gold catalog files were retired in #2903.
+        if contract.layer == 'bronze':
             catalog = ROOT / contract.openmetadata_path
             assert catalog.is_file(), contract.output_table
             catalog_text = catalog.read_text(encoding='utf-8')
@@ -113,7 +113,7 @@ def test_silver_and_gold_contracts_match_real_sql_and_airflow_tasks():
         'dags/sql/gold/transfermarkt_team_season_market_value_v2.sql',
     )
     for sql_path in gold_sql_files:
-        assert (ROOT / sql_path).is_file(), sql_path
+        assert not (ROOT / sql_path).exists(), sql_path
 
     contracts = {contract.output_table: contract for contract in tm_v2.TABLE_CONTRACTS}
     gold_contracts = [c for c in contracts.values() if c.layer == 'gold']

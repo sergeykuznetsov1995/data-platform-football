@@ -49,8 +49,3 @@ columns:
     description: Технический timestamp ingest'а Bronze (lineage passthrough).
   - name: _silver_created_at
     description: Технический timestamp создания строки в Silver-слое (добавляется CTAS-раннером).
-relationships:
-  - from: match_id_canonical
-    to: trino_iceberg.iceberg.gold.dim_match.match_id
-    type: FOREIGN_KEY
-    description: N:1 — котировки к каноническому матчу.

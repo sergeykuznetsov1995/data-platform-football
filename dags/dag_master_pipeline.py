@@ -97,9 +97,7 @@ FOTMOB_OWNER_XCOM_KEY = 'fotmob_schedule_owner'
 REQUIRED_PUBLICATION_TASKS = {
     'fotmob_publication': 'wait_for_fotmob_publication',
     'dag_ingest_fbref': 'wait_for_scheduled_fbref',
-    'dag_transform_xref': 'trigger_xref_transforms',
     'dag_transform_e3': 'trigger_e3_transforms',
-    'dag_transform_fbref_gold': 'trigger_fbref_gold',
 }
 
 # Extended default args for master pipeline
@@ -117,7 +115,7 @@ MASTER_SOURCE_CHAIN_HOURS = MASTER_FOTMOB_TRIGGER_TIMEOUT_HOURS + (
 ) * 12
 MASTER_FOTMOB_SENSOR_TIMEOUT_HOURS = 16
 MASTER_PUBLICATION_CHAIN_HOURS = (
-    MASTER_FOTMOB_SENSOR_TIMEOUT_HOURS + 5 + 12 + 12 + 12 + 12
+    MASTER_FOTMOB_SENSOR_TIMEOUT_HOURS + 12 + 12 + 12
 )
 MASTER_CONTROL_TASK_HOURS = 2
 MASTER_TIMEOUT_SLACK_HOURS = 12
@@ -275,12 +273,10 @@ def release_scheduled_fbref_publication_lock(**context) -> dict:
         from airflow.exceptions import AirflowException
 
         publication_task_ids = {
-            'trigger_xref_transforms',
             'trigger_e3_transforms',
             'trigger_e4_transforms',
             'trigger_silver_transfermarkt',
             'trigger_silver_sofifa',
-            'trigger_fbref_gold',
         }
         publication_states = {
             task_id: states.get(task_id, 'missing')
@@ -871,44 +867,10 @@ with DAG(
         execution_timeout=timedelta(minutes=5),
     )
 
+    # Legacy E1 dag_transform_xref retired in #2903.
     # =========================================================================
-    # E1 identity publication: separate from the FBref source verdict
+    # E3 medallion-redesign: Understat Silver tables
     # =========================================================================
-    trigger_xref_transforms = TriggerDagRunOperator(
-        task_id='trigger_xref_transforms',
-        trigger_dag_id='dag_transform_xref',
-        trigger_run_id='master_xref__{{ dag.dag_id }}__{{ run_id }}',
-        logical_date='{{ ti.start_date }}',
-        conf={
-            **fotmob_consumer_trigger_conf('dag_master_pipeline'),
-            'fbref_source_dag_id': 'dag_ingest_fbref',
-            'fbref_control_run_id': (
-                "{{ ti.xcom_pull(task_ids="
-                "'resolve_fbref_publication_scope') }}"
-            ),
-        },
-        wait_for_completion=True,
-        poke_interval=30,
-        allowed_states=['success'],
-        failed_states=['failed'],
-        reset_dag_run=False,
-        # Child has a 4h DagRun timeout; leave one hour for scheduler handoff
-        # and terminal-state propagation before this parent task expires.
-        execution_timeout=timedelta(hours=5),
-        retries=0,
-        trigger_rule='all_success',
-    )
-
-    # =========================================================================
-    # E3 medallion-redesign: Core event facts (Silver + Gold)
-    # =========================================================================
-    # Runs AFTER `dag_transform_xref` (E1) so Understat `silver_e3`
-    # and the downstream Gold `fct_event` / `fct_shot` /
-    # `fct_lineup` builders can resolve identities through fresh
-    # `silver.xref_match` / `silver.xref_team` / `silver.xref_player` rows.
-    #
-    # The E3 DAG itself runs sequentially (`max_active_tasks=1`) for OOM
-    # safety. Its validation is a hard prerequisite for final Gold.
     trigger_e3_transforms = TriggerDagRunOperator(
         task_id='trigger_e3_transforms',
         trigger_dag_id='dag_transform_e3',
@@ -918,7 +880,16 @@ with DAG(
         failed_states=['failed'],
         reset_dag_run=True,
         execution_date='{{ ds }}',
-        conf=fotmob_consumer_trigger_conf('dag_master_pipeline'),
+        conf={
+            **fotmob_consumer_trigger_conf('dag_master_pipeline'),
+            'fbref_source_dag_id': 'dag_ingest_fbref',
+            'fbref_control_run_id': (
+                "{{ ti.xcom_pull(task_ids="
+                "'resolve_fbref_publication_scope') }}"
+            ),
+        },
+        execution_timeout=timedelta(hours=12),
+        retries=0,
         trigger_rule='all_success',
     )
 
@@ -975,39 +946,7 @@ with DAG(
         trigger_rule='all_success',
     )
 
-    # =========================================================================
-    # FBref Gold layer (issue #39)
-    # =========================================================================
-    # Runs AFTER E4 + TM/SoFIFA Silver so the Gold builders can read:
-    #   * silver.xref_* (E1)
-    #   * silver.sofascore_player_profile / _season_aggregate (E3) ->
-    #     gold.dim_player_attributes / fct_player_season_stats
-    #   * gold.fct_shot / fct_event (E3)
-    #   * silver.transfermarkt_players (TM Silver)
-    #     -> gold.fct_team_season_stats (squad_market_value_eur)
-    #
-    # The Gold DAG itself runs sequentially (max_active_tasks=1) for OOM safety.
-    # Child failure propagates so reporting cannot turn a failed promotion green.
-    trigger_fbref_gold = TriggerDagRunOperator(
-        task_id='trigger_fbref_gold',
-        trigger_dag_id='dag_transform_fbref_gold',
-        wait_for_completion=True,
-        poke_interval=30,
-        allowed_states=['success'],
-        failed_states=['failed'],
-        reset_dag_run=True,
-        execution_date='{{ ds }}',
-        conf={
-            **fotmob_consumer_trigger_conf('dag_master_pipeline'),
-            'fbref_control_run_id': (
-                "{{ ti.xcom_pull(task_ids="
-                "'resolve_fbref_publication_scope') }}"
-            ),
-        },
-        execution_timeout=timedelta(hours=12),
-        retries=0,
-        trigger_rule='all_success',
-    )
+    # Legacy FBref Gold layer (dag_transform_fbref_gold) retired in #2903.
 
     # Check overall pipeline success
     check_success_task = PythonOperator(
@@ -1048,7 +987,7 @@ with DAG(
     [wait_for_fotmob_publication, wait_for_scheduled_fbref] \
         >> resolve_fbref_publication_scope
     (resolve_fbref_publication_scope
-     >> trigger_xref_transforms >> trigger_e3_transforms
+     >> trigger_e3_transforms
      >> trigger_e4_transforms)
     trigger_e4_transforms >> [
         trigger_silver_transfermarkt,
@@ -1057,8 +996,7 @@ with DAG(
     [
         trigger_silver_transfermarkt,
         trigger_silver_sofifa,
-    ] >> trigger_fbref_gold
-    trigger_fbref_gold >> check_success_task >> generate_report_task
+    ] >> check_success_task >> generate_report_task
     [wait_for_scheduled_fbref, generate_report_task] \
         >> release_fbref_publication
     [wait_for_fotmob_publication, generate_report_task] \
