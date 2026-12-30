@@ -501,3 +501,24 @@ def test_manifest_writer_lock_and_optional_behavior(monkeypatch):
 
     with writer_lock.optional_manifest_writer_lock({writer_lock.WRITER_LOCK_DSN_ENV: DSN}) as acquired:
         assert acquired is True
+
+
+def test_manifest_writer_lock_clamps_timeout_to_120s(monkeypatch):
+    seen_timeouts = []
+    from contextlib import contextmanager
+
+    @contextmanager
+    def capturing_lock(environ=None, **kwargs):
+        seen_timeouts.append(environ[writer_lock.WRITER_LOCK_TIMEOUT_ENV])
+        yield True
+
+    monkeypatch.setattr(writer_lock, "bronze_writer_lock", capturing_lock)
+    with writer_lock.manifest_writer_lock(
+        {writer_lock.WRITER_LOCK_DSN_ENV: DSN, writer_lock.WRITER_LOCK_TIMEOUT_ENV: "1800"}
+    ):
+        pass
+    with writer_lock.manifest_writer_lock(
+        {writer_lock.WRITER_LOCK_DSN_ENV: DSN, writer_lock.WRITER_LOCK_TIMEOUT_ENV: "30"}
+    ):
+        pass
+    assert seen_timeouts == ["120", "30"]

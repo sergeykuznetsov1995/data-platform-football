@@ -332,4 +332,161 @@ def test_adaptive_capture_retries_camoufox_after_failed_fallback_warm():
     assert rec["status"] == 200
     assert len(attempts) == 2
     assert adaptive.used_browser is True
+    assert adaptive._browser_session_count == 2
     assert safari.exited is True
+
+
+def test_adaptive_capture_treats_captcha_redirect_as_challenge():
+    limiter = safari_capture.SafariAdaptiveRateLimiter(120)
+    safari = _FakeCapture(
+        [
+            {
+                "status": 302,
+                "json": None,
+                "challenge": False,
+                "body": b"",
+                "headers": {"Location": "https://www.sofascore.com/captcha.html"},
+            }
+        ],
+        used_browser=False,
+    )
+    camoufox = _FakeCapture(
+        [{"status": 200, "json": {"ok": 3}, "challenge": False, "body": b'{"ok":3}', "headers": {}}],
+        used_browser=True,
+    )
+    adaptive = safari_capture.SofascoreAdaptiveCapture(
+        proxy={"server": "http://gw:8080"},
+        rate_limiter_obj=limiter,
+        safari_factory=lambda **kw: safari,
+        camoufox_factory=lambda **kw: camoufox,
+    )
+    with adaptive:
+        adaptive.warm_exact_json("https://www.sofascore.com/")
+        rec = adaptive.fetch_api_json("/api/v1/event/12")
+    assert rec["status"] == 200
+    assert adaptive._browser_session_count == 1
+    assert safari_capture.is_safari_challenged() is True
+
+
+def test_live_transport_counts_adaptive_browser_sessions_on_failure_and_retry(monkeypatch):
+    from scrapers.sofascore.camoufox_capture import ProxyConnectivityError
+    from scrapers.sofascore.capture_engine import ProviderBudgetToken, TransportError
+    from scrapers.sofascore.live_capture import LeaseBackedCamoufoxTransport
+
+    class _FakeStats:
+        source = "sofascore_canary"
+        budget_artifact_id = "art"
+        dagrun_budget_bytes = 100000
+        max_bytes = 100000
+        total_bytes = 0
+        up_bytes = 0
+        down_bytes = 0
+        upstream_fingerprint = "fp1"
+        upstream_repins = 0
+        budget_exceeded = False
+        closed = False
+        endpoint_request_provider_bytes = {}
+
+    class _FakeLeaseClient:
+        def __init__(self, _url):
+            pass
+
+        def acquire(self, **kw):
+            return SimpleNamespace(
+                source="sofascore_canary", max_bytes=100000, token="t", proxy_url="http://gw:8080"
+            )
+
+        def stats(self, _lease):
+            return _FakeStats()
+
+        def begin_endpoint(self, _lease, _ep, endpoint_path=""):
+            return "b1"
+
+        def finish_endpoint(self, _lease, _b):
+            return _FakeStats()
+
+        def close(self, _lease, **kw):
+            return _FakeStats()
+
+        def playwright_proxy(self, _lease):
+            return {"server": "http://gw:8080", "username": "u", "password": "t"}
+
+    monkeypatch.setenv("PROXY_FILTER_SOFASCORE_CANARY_HARD_CAP_BYTES", "100000")
+    monkeypatch.setenv("SOFASCORE_BLOCK_RESOURCES", "1")
+    engine = SimpleNamespace(
+        run_id="r1",
+        task_id="t1",
+        budget=SimpleNamespace(policy=SimpleNamespace(artifact_id="art", hard_run_bytes=100000)),
+        rate_limiter=SimpleNamespace(acquire=lambda: True),
+    )
+
+    # (a) Safari __enter__ failure reports browser_sessions=0.
+    def _failing_safari_enter(**kw):
+        class _Boom(_FakeCapture):
+            def __enter__(self):
+                raise RuntimeError("safari init failed")
+
+        return _Boom([], used_browser=False)
+
+    transport_a = LeaseBackedCamoufoxTransport(
+        engine,
+        canonical_url="https://www.sofascore.com/",
+        scope="s",
+        entity="e",
+        mode="canary",
+        control_url="http://control:8899",
+        lease_client_factory=_FakeLeaseClient,
+        capture_factory=lambda **kw: safari_capture.SofascoreAdaptiveCapture(
+            safari_factory=_failing_safari_enter,
+            **kw,
+        ),
+    )
+    token = ProviderBudgetToken(
+        run_id="r1",
+        endpoint="event",
+        reservation_token="tok",
+        max_provider_bytes=100000,
+    )
+    with transport_a:
+        with pytest.raises(TransportError) as exc_a:
+            transport_a.request("https://www.sofascore.com/api/v1/event/1", provider_budget=token)
+    assert exc_a.value.browser_sessions == 0
+
+    # (b) Fallback warm failure (sessions=1) + retry (sessions=1) counts 2 total sessions.
+    safari_b = _FakeCapture(
+        [{"status": 403, "json": None, "challenge": False, "body": b"403", "headers": {}}],
+        used_browser=False,
+    )
+    warm_calls = []
+
+    class _FlakyCam(_FakeCapture):
+        def warm_exact_json(self, nav_url: str):
+            warm_calls.append(nav_url)
+            if len(warm_calls) == 1:
+                raise ProxyConnectivityError("dead exit")
+            super().warm_exact_json(nav_url)
+
+    transport_b = LeaseBackedCamoufoxTransport(
+        engine,
+        canonical_url="https://www.sofascore.com/",
+        scope="s",
+        entity="e",
+        mode="canary",
+        control_url="http://control:8899",
+        lease_client_factory=_FakeLeaseClient,
+        capture_factory=lambda **kw: safari_capture.SofascoreAdaptiveCapture(
+            safari_factory=lambda **_sk: safari_b,
+            camoufox_factory=lambda **_ck: _FlakyCam(
+                [{"status": 200, "json": {"ok": 1}, "challenge": False, "body": b'{"ok":1}', "headers": {}}],
+                used_browser=True,
+            ),
+            **kw,
+        ),
+    )
+    with transport_b:
+        with pytest.raises(TransportError) as exc_b1:
+            transport_b.request("https://www.sofascore.com/api/v1/event/2", provider_budget=token)
+        payload = transport_b.request("https://www.sofascore.com/api/v1/event/2", provider_budget=token)
+    assert exc_b1.value.browser_sessions == 1
+    assert payload.browser_sessions == 1
+    assert payload.status_code == 200

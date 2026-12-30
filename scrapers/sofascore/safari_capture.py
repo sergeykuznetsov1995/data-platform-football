@@ -356,6 +356,7 @@ class SofascoreAdaptiveCapture:
         self._warm_url: Optional[str] = None
         self._base_source_requests = 0
         self._base_navigations = 0
+        self._browser_session_count = 0
         self.used_browser = False
 
     @property
@@ -402,6 +403,7 @@ class SofascoreAdaptiveCapture:
             )
             self._camoufox_cm = cm
             self.used_browser = True
+            self._browser_session_count += 1
             try:
                 self._camoufox = cm.__enter__()
                 if warm and self._warm_url:
@@ -479,7 +481,10 @@ class SofascoreAdaptiveCapture:
         if status == 429:
             self._step_down_limiter()
             return rec
-        challenged = status == 403 or bool(rec.get("challenge"))
+        headers = rec.get("headers") or {}
+        location = str(headers.get("location") or headers.get("Location") or "")
+        captcha_redirect = status in (301, 302, 303, 307, 308) and "/captcha.html" in location
+        challenged = status == 403 or bool(rec.get("challenge")) or captcha_redirect
         if not challenged:
             return rec
         logger.warning(

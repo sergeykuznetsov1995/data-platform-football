@@ -928,20 +928,39 @@ class LeaseBrowserSofaScoreClient:
             self._lease = lease
             self._capture_cm = capture_cm
             self._lease_count += 1
+            tracks_browser_sessions = hasattr(capture_cm, "_browser_session_count")
+            sessions_before = int(getattr(capture_cm, "_browser_session_count", 0) or 0)
             used_browser_before = bool(getattr(capture_cm, "used_browser", True))
-            if used_browser_before:
+            if not tracks_browser_sessions and used_browser_before:
                 self._browser_sessions += 1
                 self._capture_browser_reported = True
             else:
                 self._capture_browser_reported = False
-            self._capture = capture_cm.__enter__()
-            used_browser_after = bool(getattr(self._capture, "used_browser", True))
-            if used_browser_after and not self._capture_browser_reported:
-                self._browser_sessions += 1
-                self._capture_browser_reported = True
-            if used_browser_after:
-                self._browser_navigations += 1
-            self._capture.warm_exact_json("https://www.sofascore.com/")
+            try:
+                self._capture = capture_cm.__enter__()
+                if tracks_browser_sessions:
+                    sessions_after = int(
+                        getattr(self._capture, "_browser_session_count", 0) or 0
+                    )
+                    self._browser_sessions += max(0, sessions_after - sessions_before)
+                    sessions_before = sessions_after
+                    if sessions_after > 0:
+                        self._browser_navigations += 1
+                else:
+                    used_browser_after = bool(getattr(self._capture, "used_browser", True))
+                    if used_browser_after and not self._capture_browser_reported:
+                        self._browser_sessions += 1
+                        self._capture_browser_reported = True
+                    if used_browser_after:
+                        self._browser_navigations += 1
+                self._capture.warm_exact_json("https://www.sofascore.com/")
+            except BaseException:
+                if tracks_browser_sessions:
+                    sessions_after = int(
+                        getattr(capture_cm, "_browser_session_count", 0) or 0
+                    )
+                    self._browser_sessions += max(0, sessions_after - sessions_before)
+                raise
             self._lease_provider_bytes = 0
             return self._capture
         except Exception as exc:
@@ -1076,6 +1095,8 @@ class LeaseBrowserSofaScoreClient:
                 self._sleeper(min(2 ** (attempt - 1), 4))
                 continue
             self._requests += 1
+            tracks_browser_sessions = hasattr(capture, "_browser_session_count")
+            sessions_before = int(getattr(capture, "_browser_session_count", 0) or 0)
             used_browser_before = bool(getattr(capture, "used_browser", True))
             nav_before = int(getattr(capture, "_navigation_count", 0) or 0)
             has_used_browser = hasattr(capture, "used_browser")
@@ -1097,7 +1118,12 @@ class LeaseBrowserSofaScoreClient:
                 if has_used_browser:
                     nav_after = int(getattr(capture, "_navigation_count", 0) or 0)
                     self._browser_navigations += max(0, nav_after - nav_before)
-                    if (
+                    if tracks_browser_sessions:
+                        sessions_after = int(
+                            getattr(capture, "_browser_session_count", 0) or 0
+                        )
+                        self._browser_sessions += max(0, sessions_after - sessions_before)
+                    elif (
                         not used_browser_before
                         and bool(getattr(capture, "used_browser", False))
                         and not self._capture_browser_reported

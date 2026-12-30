@@ -585,9 +585,13 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                     retryable=False,
                 )
             self._capture_cm = self._new_capture()
-            # A fresh launch is a new, not-yet-counted browser session; a prior
-            # dead-exit attempt already reported its own via ``request``.
-            self._browser_started = True
+            # Only a browser-backed capture counts as a browser session; adaptive
+            # captures expose a monotonic ``_browser_session_count`` counter.
+            self._browser_started = (
+                False
+                if hasattr(self._capture_cm, "_browser_session_count")
+                else bool(getattr(self._capture_cm, "used_browser", True))
+            )
             self._browser_reported = False
             try:
                 self._capture = self._capture_cm.__enter__()
@@ -607,6 +611,8 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                 self._broken = True
                 raise
             self._needs_rewarm = False
+            if hasattr(self._capture, "_browser_session_count"):
+                return 0, 0
             used_browser = bool(getattr(self._capture, "used_browser", True))
             if not used_browser:
                 self._browser_started = False
@@ -865,6 +871,9 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         source_before = int(
             getattr(self._capture, "_source_request_count", 0) or 0
         )
+        browser_sessions_before = int(
+            getattr(self._capture, "_browser_session_count", 0) or 0
+        )
         try:
             if self._retains_tail_owner:
                 prepared = self._prepared_boundary
@@ -879,12 +888,18 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                     endpoint_path=path,
                 )
             sessions, navigations = self._ensure_capture()
+            tracks_browser_sessions = hasattr(self._capture, "_browser_session_count")
             used_browser_before = bool(getattr(self._capture, "used_browser", True))
             nav_before = int(getattr(self._capture, "_navigation_count", 0) or 0)
             record = self._capture.fetch_api_json(path)
             nav_after = int(getattr(self._capture, "_navigation_count", 0) or 0)
             navigations += max(0, nav_after - nav_before)
-            if (
+            if tracks_browser_sessions:
+                browser_sessions_after = int(
+                    getattr(self._capture, "_browser_session_count", 0) or 0
+                )
+                sessions = max(0, browser_sessions_after - browser_sessions_before)
+            elif (
                 not used_browser_before
                 and bool(getattr(self._capture, "used_browser", False))
                 and not self._browser_reported
@@ -897,11 +912,18 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         except BaseException as exc:
             if isinstance(exc, AnchorChallengeError) and not self._anchor_attempts:
                 self._anchor_attempts = 1
-            if bool(getattr(self._capture, "used_browser", self._browser_started)):
-                self._browser_started = True
-            if self._browser_started and not self._browser_reported:
-                sessions = 1
-                self._browser_reported = True
+            active_capture = self._capture if self._capture is not None else self._capture_cm
+            if active_capture is not None and hasattr(active_capture, "_browser_session_count"):
+                browser_sessions_after = int(
+                    getattr(active_capture, "_browser_session_count", 0) or 0
+                )
+                sessions = max(0, browser_sessions_after - browser_sessions_before)
+            else:
+                if bool(getattr(active_capture, "used_browser", self._browser_started)):
+                    self._browser_started = True
+                if self._browser_started and not self._browser_reported:
+                    sessions = 1
+                    self._browser_reported = True
             navigation_after = int(
                 getattr(self._capture, "_navigation_count", navigation_before) or 0
             )
