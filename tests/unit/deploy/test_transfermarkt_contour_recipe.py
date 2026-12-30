@@ -1,6 +1,6 @@
 """Рецепт своего контура Transfermarkt в deploy/transfermarkt/ (#1387).
 
-Статически (без docker): блок-лист .airflowignore оставляет восемь TM-DAG-файлов,
+Статически (без docker): блок-лист .airflowignore оставляет семь TM-DAG-файлов,
 включая paused-at-creation achievements; оба compose-файла самодостаточны (ни одного хостового пути литералом, каждый
 bind — из переменной без дефолта, образ пинован); шлюз — в режиме transfermarkt-only без
 бюджетных флагов; скрипты читают env-файл контура общим загрузчиком. Рендер через
@@ -29,7 +29,6 @@ SCRIPTS = tuple(sorted(p for p in DEPLOY.glob("*.sh") if p.name != "env.sh"))
 TM_DAGS = {
     "dag_ingest_transfermarkt.py",
     "dag_discover_transfermarkt_registry.py",
-    "dag_backfill_transfermarkt.py",
     "dag_transform_transfermarkt_silver.py",
     "dag_ingest_transfermarkt_achievements.py",
     "dag_ingest_transfermarkt_referees.py",
@@ -113,6 +112,7 @@ def test_airflow_compose_pins_the_contour_shape() -> None:
     scheduler = cfg["services"]["airflow-scheduler"]
     env = scheduler["environment"]
     assert env["AIRFLOW__CORE__EXECUTOR"] == "LocalExecutor"
+    assert "AIRFLOW__CORE__PLUGINS_FOLDER" not in env
     assert env["AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION"] == "true"
     assert "@airflow-metadb:5432/" in env["AIRFLOW__DATABASE__SQL_ALCHEMY_CONN"]
     assert env["TM_PROXY_CONTROL_URL"] == "http://transfermarkt_gw:8899"
@@ -208,7 +208,6 @@ def test_release_contract_includes_paused_achievements() -> None:
     assert result.stdout.split() == [
         "dag_ingest_transfermarkt",
         "dag_discover_transfermarkt_registry",
-        "dag_backfill_transfermarkt",
         "dag_transform_transfermarkt_silver",
         "dag_discover_transfermarkt_registry_manual",
         "dag_ingest_transfermarkt_achievements",
@@ -221,7 +220,7 @@ def test_release_contract_includes_paused_achievements() -> None:
 @pytest.mark.unit
 def test_deploy_guards_and_pauses_new_achievements_dag() -> None:
     text = _code_lines(DEPLOY / "deploy.sh")
-    assert 'GUARD_DAGS="$INGEST $DISCOVER $BACKFILL $SILVER $MANUAL $ACHIEVEMENTS dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"' in text
+    assert 'GUARD_DAGS="$INGEST $DISCOVER $SILVER $MANUAL $ACHIEVEMENTS dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"' in text
     assert '["$ACHIEVEMENTS"]=t' in text
 
 
@@ -251,7 +250,7 @@ def test_deploy_script_order_and_pool_handling() -> None:
         "up -d --no-deps --force-recreate airflow-scheduler",
         "scrapers.transfermarkt.airflow_pools --apply",
         "last_parsed_time > TIMESTAMPTZ '$STARTED'",
-        '["$INGEST"]=f ["$DISCOVER"]=f ["$BACKFILL"]=t ["$SILVER"]=t',
+        '["$INGEST"]=f ["$DISCOVER"]=f ["$SILVER"]=t',
         'set_pause "$d" "$want"',
     ]
     positions = [text.index(marker) for marker in order]
@@ -268,7 +267,7 @@ def test_auto_deliver_window_and_contract() -> None:
     # lane_refresh добавляет уже зарегистрированные referee-расписания.
     assert "WINDOW_FROM" not in text and "set_window" not in text
     assert "NEXT_RUN_DAGS=\"'dag_discover_transfermarkt_registry'\"" in text
-    assert 'CORE_DAGS="dag_ingest_transfermarkt dag_discover_transfermarkt_registry dag_discover_transfermarkt_registry_manual dag_backfill_transfermarkt dag_transform_transfermarkt_silver dag_ingest_transfermarkt_achievements dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"' in text
+    assert 'CORE_DAGS="dag_ingest_transfermarkt dag_discover_transfermarkt_registry dag_discover_transfermarkt_registry_manual dag_transform_transfermarkt_silver dag_ingest_transfermarkt_achievements dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"' in text
     assert "'dag_transform_transfermarkt_silver','dag_ingest_transfermarkt_achievements'" in text
     assert 'live_dags=$(transfermarkt_release_dags "$TRANSFERMARKT_RELEASE_ROOT") || return 1' in text
     assert 'NEXT_RUN_DAGS="$NEXT_RUN_DAGS,\'dag_ingest_transfermarkt_achievements\'"' in text

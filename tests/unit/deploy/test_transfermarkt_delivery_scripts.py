@@ -22,7 +22,6 @@ PATH_LINE = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 DAGS = (
     "dag_ingest_transfermarkt",
     "dag_discover_transfermarkt_registry",
-    "dag_backfill_transfermarkt",
     "dag_transform_transfermarkt_silver",
 )
 POOLS = ("transfermarkt_control", "transfermarkt_proxy", "transfermarkt_backfill_proxy", "transfermarkt_backfill_control")
@@ -58,7 +57,7 @@ case "$cmd" in
         *last_parsed_time*) cat "$S/dags" ;;
         *import_error*) cat "$S/import_errors" 2>/dev/null || echo 0 ;;
         *string_agg*is_active*) cat "$S/referee_schedules" 2>/dev/null || echo R ;;
-        *timetable_description*) cat "$S/lane" 2>/dev/null || echo "Ldag_backfill_transfermarkt,dag_ingest_transfermarkt" ;;
+        *timetable_description*) cat "$S/lane" 2>/dev/null || echo "Ldag_ingest_transfermarkt" ;;
         *next_dagrun_create_after*) cat "$S/next_run" 2>/dev/null || echo 0 ;;
         *task_instance*)
           if [[ "$sql" == *dag_ingest_transfermarkt_referees* ]] && [ -e "$S/referee_busy" ]; then
@@ -183,7 +182,7 @@ class Stand:
             self.put(f"paused_{d}", "t")  # deploy.sh оборвался после паузы всех четырёх
         for p in POOLS:
             self.put(f"pool_{p}", "1")
-        self.put("dags", "4")
+        self.put("dags", "3")
         self.put(f"started_{SCHED}", "2026-09-24T01:00:00Z")
         self.put(f"created_{SCHED}", "2026-09-24T01:00:00Z")
         self.mounts_on(self.new)
@@ -326,7 +325,7 @@ def test_referee_release_dags_are_included_in_delivery_acceptance(stand: Stand) 
         "dag_dq_transfermarkt_referees.py",
     ):
         (stand.new / "dags" / name).write_text("")
-    stand.put("dags", "7")
+    stand.put("dags", "6")
     result = stand.acceptance()
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "1", stand.log()
@@ -336,7 +335,7 @@ def test_referee_release_dags_are_included_in_delivery_acceptance(stand: Stand) 
 @pytest.mark.parametrize(
     ("state", "value", "predicate"),
     [
-        ("dags", "3", "dag_parse"),
+        ("dags", "2", "dag_parse"),
         ("import_errors", "1", "dag_parse"),
         (f"health_{SCHED}", "unhealthy", "scheduler_health"),
         (f"health_{GW}", "unhealthy", "gateway_container"),
@@ -382,7 +381,7 @@ def test_interrupted_delivery_rolls_back_and_restores_the_snapshot(stand: Stand)
     window = stand.window()
     assert "OUTCOME=failed" in window and "RESTORED=t" in window
     assert (stand.state / "paused_dag_ingest_transfermarkt").read_text().strip() == "f"
-    assert (stand.state / "paused_dag_backfill_transfermarkt").read_text().strip() == "t"
+    assert (stand.state / "paused_dag_transform_transfermarkt_silver").read_text().strip() == "t"
 
 
 @pytest.mark.unit
@@ -466,8 +465,8 @@ case "$cmd" in
         printf '%s/dags\n%s/deploy/transfermarkt/.airflowignore\n%s/scrapers\n%s/scripts\n%s/configs\n' \
           "$r" "$r" "$r" "$r" "$r" > "$S/mounts_transfermarkt-airflow-scheduler"
         echo healthy > "$S/health_transfermarkt-airflow-scheduler"
-        n=4
-        grep -q '^MANUAL_DAG_ID' "$r/dags/dag_discover_transfermarkt_registry.py" && n=5
+        n=3
+        grep -q '^MANUAL_DAG_ID' "$r/dags/dag_discover_transfermarkt_registry.py" && n=4
         for d in dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees; do
           [ ! -f "$r/dags/$d.py" ] || n=$((n + 1))
         done
@@ -577,7 +576,7 @@ def test_first_deploy_on_a_fresh_metabase_registers_and_sets_pauses(tmp_path: Pa
     deploy_log = (runtime / "deploy.log").read_text(encoding="utf-8")
     assert "example.invalid" not in deploy_log + (state / "compose_calls").read_text(encoding="utf-8")
     want = {"dag_ingest_transfermarkt": "f", "dag_discover_transfermarkt_registry": "f",
-            "dag_backfill_transfermarkt": "t", "dag_transform_transfermarkt_silver": "t"}
+            "dag_transform_transfermarkt_silver": "t"}
     for dag, paused in want.items():
         assert (state / f"paused_{dag}").read_text().strip() == paused, dag
     for p in POOLS:
@@ -588,9 +587,9 @@ def test_first_deploy_on_a_fresh_metabase_registers_and_sets_pauses(tmp_path: Pa
 def test_a_manual_pause_survives_deploy(tmp_path: Path) -> None:
     """Выкат возвращает паузы, снятые до него, а не дефолт: ручная пауза ingest остаётся."""
     state, _runtime, release, stubs, env_file = _deploy_stand(tmp_path)
-    (state / "registered").write_text("4\n", encoding="utf-8")
+    (state / "registered").write_text("3\n", encoding="utf-8")
     before = {"dag_ingest_transfermarkt": "t", "dag_discover_transfermarkt_registry": "f",
-              "dag_backfill_transfermarkt": "t", "dag_transform_transfermarkt_silver": "t"}
+              "dag_transform_transfermarkt_silver": "t"}
     for dag, paused in before.items():
         (state / f"paused_{dag}").write_text(paused + "\n", encoding="utf-8")
     result = _run_deploy(release, stubs, env_file)
@@ -783,9 +782,9 @@ class Delivery(Stand):
     def put_drain(self, started_ago: int, paused: bool = True) -> None:
         """Дренаж, начатый прошлым тиком: файл, флаг, открытая запись; paused — полоса уже на паузе."""
         body = (f"TARGET={self.new_sha}\nSTARTED_AT={int(time.time()) - started_ago}\n"
-                "LANE=dag_backfill_transfermarkt dag_ingest_transfermarkt\n")
+                "LANE=dag_ingest_transfermarkt\n")
         if paused:
-            body += "PAUSED=1\nPAUSED_dag_ingest_transfermarkt=f\nPAUSED_dag_backfill_transfermarkt=t\n"
+            body += "PAUSED=1\nPAUSED_dag_ingest_transfermarkt=f\n"
             self.put("paused_dag_ingest_transfermarkt", "t")
         self.drain().write_text(body, encoding="utf-8")
         self.put_flag(3600 - started_ago)
@@ -1015,10 +1014,10 @@ def test_an_unreachable_master_mid_drain_returns_the_lane(delivery: Delivery, st
 
 
 @pytest.mark.unit
-def test_a_cron_ingest_is_external_its_run_blocks_the_drain_and_only_backfill_is_drained(
+def test_a_cron_ingest_is_external_its_run_blocks_the_drain(
     delivery: Delivery,
 ) -> None:
-    delivery.put("lane", "Ldag_backfill_transfermarkt")   # ingest без квалификации — cron 04:00
+    delivery.put("lane", "L")   # ingest без квалификации — cron 04:00
     delivery.put("ingest_running", "1")
     delivery.put("busy", "1")
     assert delivery.run().returncode == 0
@@ -1029,7 +1028,6 @@ def test_a_cron_ingest_is_external_its_run_blocks_the_drain_and_only_backfill_is
     result = delivery.run()
     assert result.returncode == 0, result.stderr + delivery.log()
     assert delivery.deployed()
-    assert "ставлю на паузу dag_backfill_transfermarkt (" in delivery.log()
     _assert_pauses_as_before(delivery)
 
 
@@ -1091,9 +1089,9 @@ def test_new_automatic_script_accepts_old_four_dag_snapshot(stand: Stand) -> Non
     result = stand.probe('snapshot_ok && echo valid')
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'valid'
-    stand.put('dags', '4')
+    stand.put('dags', '3')
     assert stand.acceptance().stdout.strip() == '0'
-    stand.put('dags', '5')
+    stand.put('dags', '4')
     for pool in POOLS:
         stand.put(f'pool_{pool}', '0' if 'backfill' in pool else '1')
     assert stand.acceptance().stdout.strip() == '1'
@@ -1188,7 +1186,7 @@ def test_invalid_manual_contract_fails_closed(stand: Stand) -> None:
 @pytest.mark.unit
 def test_direct_deploy_registers_referee_dags_paused(tmp_path: Path) -> None:
     state, _runtime, release, stubs, env_file = _deploy_stand(tmp_path)
-    (state / 'registered').write_text('4')
+    (state / 'registered').write_text('3')
     referee_dags = (
         'dag_ingest_transfermarkt_referees',
         'dag_backfill_transfermarkt_referees',
@@ -1198,7 +1196,7 @@ def test_direct_deploy_registers_referee_dags_paused(tmp_path: Path) -> None:
         (release / 'dags' / f'{dag}.py').write_text('')
     result = _run_deploy(release, stubs, env_file)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (state / 'registered').read_text().strip() == '7'
+    assert (state / 'registered').read_text().strip() == '6'
     for dag in referee_dags:
         assert (state / f'paused_{dag}').read_text().strip() == 't'
     queries = (state / 'queries').read_text().splitlines()
@@ -1210,7 +1208,7 @@ def test_direct_deploy_registers_referee_dags_paused(tmp_path: Path) -> None:
 @pytest.mark.parametrize('manual_target', [False, True])
 def test_direct_deploy_migrates_dag_contract_and_preserves_pauses(tmp_path: Path, manual_target: bool) -> None:
     state, runtime, release, stubs, env_file = _deploy_stand(tmp_path)
-    (state / 'registered').write_text('4' if manual_target else '5')
+    (state / 'registered').write_text('3' if manual_target else '4')
     for dag in DAGS:
         (state / f'paused_{dag}').write_text('t' if 'ingest' in dag else 'f')
     if manual_target:
@@ -1219,7 +1217,7 @@ def test_direct_deploy_migrates_dag_contract_and_preserves_pauses(tmp_path: Path
         (state / f'paused_{MANUAL}').write_text('f')
     result = _run_deploy(release, stubs, env_file)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (state / 'registered').read_text().strip() == ('5' if manual_target else '4')
+    assert (state / 'registered').read_text().strip() == ('4' if manual_target else '3')
     for dag in DAGS:
         assert (state / f'paused_{dag}').read_text().strip() == ('t' if 'ingest' in dag else 'f')
     # New manual defaults paused; removed manual stays paused on rollback.

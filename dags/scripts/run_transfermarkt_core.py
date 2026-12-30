@@ -580,10 +580,10 @@ def _offline_plan(args, records):
 
 
 def _write_options(args):
-    from scrapers.transfermarkt.writer import TransfermarktIcebergWriter
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 
     _ = args  # deprecated CLI trino-* flags are retained as no-ops; zero Trino connections
-    return {"writer": TransfermarktIcebergWriter()}
+    return {"writer": PyIcebergBronzeWriter()}
 
 
 def _build_live_client(args):

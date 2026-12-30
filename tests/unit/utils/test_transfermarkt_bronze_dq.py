@@ -129,7 +129,7 @@ def test_intra_batch_checks_snapshot_schema_before_first_fresh_write(
     import duckdb
     import sqlglot
     from sqlglot import exp
-    from scrapers.transfermarkt.revisions import CAREER_NULLABLE_ADDITIONS
+    from dags.utils.transfermarkt_bronze_dq import CAREER_NULLABLE_ADDITIONS
     from utils.transfermarkt_daily_dq import _PinnedCursor
 
     payload = dq.NATIVE_PAYLOAD_COLUMNS[table]
@@ -688,19 +688,8 @@ def test_run_bronze_dq_rejects_unknown_zone_or_table():
 
 def test_scope_columns_match_bronze_contracts():
     assert set(dq.NATIVE_BRONZE_SCOPE_COLUMNS) == set(dq.NATIVE_BRONZE_KEYS)
-
-    from utils import transfermarkt_native_v2 as tm_v2
-    bronze_keys = {
-        contract.output_table: tuple(contract.key_columns)
-        for contract in tm_v2.TABLE_CONTRACTS
-        if contract.layer == 'bronze'
-    }
-    assert dq.NATIVE_BRONZE_KEYS == bronze_keys
-    assert tuple(dq.ENTITY_BRONZE_TABLES) == tm_v2.NATIVE_ENTITIES
-
-    from utils import transfermarkt_scope_planner as tm_planner
-    assert dq.COMPETITIONS_REGISTRY_TABLE == tm_planner.COMPETITIONS_TABLE
-    assert dq.EDITIONS_REGISTRY_TABLE == tm_planner.EDITIONS_TABLE
+    assert dq.COMPETITIONS_REGISTRY_TABLE == 'iceberg.bronze.transfermarkt_competitions'
+    assert dq.EDITIONS_REGISTRY_TABLE == 'iceberg.bronze.transfermarkt_competition_editions'
 
 
 # ---------------------------------------------------------------------------
@@ -909,53 +898,6 @@ def test_registry_target_predicate_filters_eligible_active_editions():
     assert 'AND c.active = true' in sql
     assert 'AND e.active = true' in sql
     assert "classification_status = 'eligible'" in sql
-
-
-def test_payload_columns_match_scraper_frames():
-    from scrapers.transfermarkt import scraper as tm_scraper
-
-    lineage = (
-        set(tm_scraper._SCOPE_LINEAGE_COLUMNS)
-        | set(tm_scraper._METADATA_COLUMNS)
-    )
-    native_frames = {
-        MEMBERSHIPS: tm_scraper.SQUAD_MEMBERSHIP_COLUMNS,
-        ATTR_OBS: tm_scraper.PLAYER_ATTRIBUTE_OBSERVATION_COLUMNS,
-        CONTRACT_OBS: tm_scraper.PLAYER_CONTRACT_OBSERVATION_COLUMNS,
-        MV_POINTS: tm_scraper.MARKET_VALUE_POINT_COLUMNS,
-        TRANSFER_EVENTS: tm_scraper.TRANSFER_EVENT_COLUMNS,
-        COACH_PROFILES: tm_scraper.COACH_PROFILE_COLUMNS,
-        COACH_STINTS: tm_scraper.COACH_STINT_COLUMNS,
-    }
-    # observed_at is a deliberate exclusion: repeat fetches of one squad
-    # page inside a batch are repetition, not two truths.
-    deliberate_exclusions = {MEMBERSHIPS: {'observed_at'}}
-    for table, frame in native_frames.items():
-        keys = set(dq.NATIVE_BRONZE_KEYS[table])
-        assert keys <= set(frame), table
-        semantic = set(frame) - lineage - keys
-        expected = semantic - deliberate_exclusions.get(table, set())
-        assert set(dq.NATIVE_PAYLOAD_COLUMNS[table]) == expected, table
-
-    legacy_frames = {
-        'iceberg.bronze.transfermarkt_players': (
-            tm_scraper.LEGACY_PLAYER_COLUMNS
-        ),
-        'iceberg.bronze.transfermarkt_market_value_history': (
-            tm_scraper.LEGACY_MV_COLUMNS
-        ),
-        'iceberg.bronze.transfermarkt_transfers': (
-            tm_scraper.LEGACY_TRANSFER_COLUMNS
-        ),
-        'iceberg.bronze.transfermarkt_coaches': (
-            tm_scraper.LEGACY_COACH_COLUMNS
-        ),
-    }
-    for table, frame in legacy_frames.items():
-        keys = set(dq.LEGACY_BRONZE_KEYS[table])
-        assert keys <= set(frame), table
-        semantic = set(frame) - lineage - keys
-        assert set(dq.LEGACY_PAYLOAD_COLUMNS[table]) == semantic, table
 
 
 def test_verified_historical_presence_survives_current_career_deletion():

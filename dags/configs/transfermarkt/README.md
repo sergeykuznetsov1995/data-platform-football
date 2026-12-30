@@ -1,9 +1,11 @@
 # Переподпись стоячих политик Transfermarkt
 
 Политики актуалки (`standing_approval_policy.json`), реестра
-(`standing_registry_policy.json`) и истории (`standing_backfill_policy.json`)
-разрешают только записанные в них DAG, таблицы и бюджеты. Истечение запрещает
-запуск; предупреждение ежедневной сводки этого запрета не отменяет.
+(`standing_registry_policy.json`) и достижений
+(`achievements_standing_approval_policy.json`) разрешают только записанные в них
+DAG, таблицы и бюджеты. Истечение запрещает запуск; предупреждение ежедневной
+сводки этого запрета не отменяет. Исторический `dag_backfill_transfermarkt` и
+`standing_backfill_policy.json` выведены из эксплуатации в #2950.
 
 1. Согласовать с владельцем переподпись и отдельно merge/выкатку. В каждой
    политике увеличить `policy_version`, поставить дату решения в `approved_at`
@@ -43,3 +45,9 @@ v10 (убраны устаревшие `transfermarkt_referee_season_aggregates`
 `silver.transfermarkt_competition_editions_v2`),
 `achievements_standing_approval_policy.json` v2
 (`ops.transfermarkt_achievement_receipts_v1` → `ops.transfermarkt_core_receipts_v1`).
+
+Очистка монолита (#2950): `standing_approval_policy.json` v11 сокращена с 60 до
+37 живых Core-таблиц (35 таблиц `core.CORE_TABLES`, `ops.transfermarkt_core_pages_v1`
+и `ops.transfermarkt_core_receipts_v1`); политика проверяется в `daily_refresh`
+(флаг, `dag_id`, срок действия и наличие обязательных таблиц).
+`standing_backfill_policy.json` удалена вместе с `dag_backfill_transfermarkt`.

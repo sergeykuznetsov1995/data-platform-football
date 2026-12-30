@@ -828,3 +828,53 @@ def load_standing_policy(path: str | os.PathLike[str]) -> StandingPolicy:
         raise ApprovalValidationError(
             'standing policy fields do not match the schema',
         ) from exc
+
+
+DAILY_REFRESH_DAG_ID = 'dag_ingest_transfermarkt'
+DEFAULT_STANDING_POLICY_PATH = (
+    Path(__file__).resolve().parents[1]
+    / 'configs'
+    / 'transfermarkt'
+    / 'standing_approval_policy.json'
+)
+
+
+def required_daily_refresh_tables() -> frozenset[str]:
+    """Return the Bronze and ops tables written by daily_refresh."""
+    from scrapers.transfermarkt.careers_replay import CAREER_REPLAY_TABLES
+
+    return frozenset(
+        {f'iceberg.bronze.{table}' for table in CAREER_REPLAY_TABLES.values()}
+        | {'iceberg.ops.transfermarkt_core_receipts_v1'}
+    )
+
+
+def validate_daily_refresh_standing_policy(
+    *,
+    now: datetime | None = None,
+    policy_path: Path | None = None,
+) -> StandingPolicy:
+    """Validate flag, DAG binding, expiry, and allowed tables for daily_refresh."""
+    if os.getenv('TM_STANDING_POLICY_ENABLED', '').strip().lower() != 'true':
+        raise ValueError('Scheduled Transfermarkt Bronze writes are disabled')
+    raw_path = os.getenv('TM_STANDING_POLICY_PATH', '').strip()
+    resolved = (
+        policy_path
+        or (Path(raw_path) if raw_path else DEFAULT_STANDING_POLICY_PATH)
+    )
+    policy = load_standing_policy(resolved)
+    if policy.dag_id != DAILY_REFRESH_DAG_ID:
+        raise ValueError(
+            f'Standing policy dag_id mismatch: expected {DAILY_REFRESH_DAG_ID!r}, '
+            f'got {policy.dag_id!r}'
+        )
+    policy.assert_not_expired(now or datetime.now(timezone.utc))
+    missing = sorted(
+        required_daily_refresh_tables() - set(policy.allowed_write_tables)
+    )
+    if missing:
+        raise ValueError(
+            'Standing policy is missing required daily_refresh tables: '
+            + ', '.join(missing)
+        )
+    return policy

@@ -139,7 +139,7 @@ try:
     marker = assignments.get('MANUAL_DAG_ID')
     manual = assignments.get('manual_dag')
     dags = ['dag_ingest_transfermarkt', 'dag_discover_transfermarkt_registry',
-            'dag_backfill_transfermarkt', 'dag_transform_transfermarkt_silver']
+            'dag_transform_transfermarkt_silver']
     if marker is not None or manual is not None:
         assert isinstance(marker, ast.Constant) and marker.value == 'dag_discover_transfermarkt_registry_manual'
         assert isinstance(manual, ast.Call) and isinstance(manual.func, ast.Name) and manual.func.id == '_build_dag'

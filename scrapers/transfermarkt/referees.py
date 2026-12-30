@@ -641,7 +641,7 @@ def referee_profile_url(referee_id: Any) -> str:
 def referee_scopes(
     registry_rows: Iterable[Mapping[str, Any]], *, historical: bool = False,
 ) -> tuple[dict[str, Any], ...]:
-    from dags.utils.transfermarkt_scope_planner import eligible_registry_scopes
+    from scrapers.transfermarkt.registry import eligible_registry_scopes
 
     rows = list(registry_rows)
     targets = eligible_registry_scopes(rows)

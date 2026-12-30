@@ -16,9 +16,11 @@ import re
 from typing import Any, Iterable, Iterator, Mapping
 import zlib
 
-from dags.utils.transfermarkt_backfill_state import (CAMPAIGN_TABLE, SCOPE_TABLE,
-                                                     UNAVAILABLE_CONFIRMATIONS_REQUIRED)
 from dags.utils.transfermarkt_daily_measure import MeasurementError, utc
+
+CAMPAIGN_TABLE = "iceberg.ops.transfermarkt_backfill_campaign_v1"
+SCOPE_TABLE = "iceberg.ops.transfermarkt_backfill_scope_v1"
+UNAVAILABLE_CONFIRMATIONS_REQUIRED = 2
 
 VERSION = 'traffic-report-v1'
 TRAFFIC_RECONCILIATION_TOLERANCE_PCT = 2.0

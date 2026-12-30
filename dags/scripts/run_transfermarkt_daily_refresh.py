@@ -61,10 +61,22 @@ def _require_network_permission(dry_run: bool, permitted: bool, command: str) ->
 def _require_standing_policy(skip_check: bool) -> None:
     if skip_check:
         return
-    if os.getenv("TM_STANDING_POLICY_ENABLED", "").strip().lower() != "true":
-        raise SystemExit(
-            "run-cycle requires TM_STANDING_POLICY_ENABLED=true (or --skip-policy-check)"
+    try:
+        from utils.transfermarkt_approval import (
+            ApprovalError,
+            validate_daily_refresh_standing_policy,
         )
+    except ImportError:
+        from dags.utils.transfermarkt_approval import (
+            ApprovalError,
+            validate_daily_refresh_standing_policy,
+        )
+    try:
+        validate_daily_refresh_standing_policy()
+    except (ApprovalError, ValueError) as exc:
+        raise SystemExit(
+            f"run-cycle standing policy check failed: {exc} (or --skip-policy-check)"
+        ) from exc
 
 
 def _emit(payload: dict[str, Any], summary_out: Path | None) -> None:

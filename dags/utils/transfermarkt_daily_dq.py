@@ -283,10 +283,15 @@ def build_first_seen_invariance_sql(name: str, keys: tuple[str, ...], table: str
 def collect_first_seen_metrics(cur, implementation_at: datetime,
                                pins: Mapping[str, int], progress=None) -> tuple[dict, list]:
     """Use the writer's canonical natural keys; no schema migration in audits."""
-    from scrapers.transfermarkt.first_seen import KEYS
+    keys_by_table = {
+        'transfermarkt_squad_memberships': ('competition_id', 'edition_id', 'club_id', 'player_id'),
+        'transfermarkt_market_value_points': ('player_id', 'mv_date'),
+        'transfermarkt_transfer_events': ('transfer_id',),
+        'transfermarkt_coach_stints': ('club_id', 'coach_id', 'appointed_date', 'left_date'),
+    }
 
     metrics, checks = {}, []
-    for name, keys in KEYS.items():
+    for name, keys in keys_by_table.items():
         table = 'iceberg.bronze.' + name
         cur.execute("SELECT column_name FROM iceberg.information_schema.columns "
                     "WHERE table_schema = 'bronze' AND table_name = " + dq._sql_literal(name))
@@ -389,7 +394,7 @@ def _routes(cur) -> tuple[dict[str, str], str, str]:
 
     source = denominator_source()
     if source == 'registry':
-        from dags.utils.transfermarkt_scope_planner import build_promoted_registry_query
+        from dags.utils.transfermarkt_denominator_registry import build_promoted_registry_query
         snapshot_id = current_denominator_snapshot_id(source=source)
         cur.execute(build_promoted_registry_query(
             registry_snapshot_id=snapshot_id,

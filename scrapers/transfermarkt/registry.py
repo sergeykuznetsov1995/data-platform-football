@@ -1275,6 +1275,288 @@ def resolve_competition(
     return next(iter(candidates.values()))
 
 
+class ScopePlanningError(ValueError):
+    """The requested scope cannot be planned safely and unambiguously."""
+
+
+@dataclass(frozen=True)
+class RegistryScopeTarget:
+    """One exact eligible registry scope required in a complete model slot."""
+
+    scope_id: str
+    competition_id: str
+    edition_id: str
+    current: bool
+    canonical_competition_id: str = ""
+    canonical_season: str = ""
+    competition_type: str = ""
+    team_type: str = ""
+    gender: str = ""
+    age_category: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "scope_id": self.scope_id,
+            "competition_id": self.competition_id,
+            "edition_id": self.edition_id,
+            "current": self.current,
+            "canonical_competition_id": self.canonical_competition_id,
+            "canonical_season": self.canonical_season,
+            "competition_type": self.competition_type,
+            "team_type": self.team_type,
+            "gender": self.gender,
+            "age_category": self.age_category,
+        }
+
+
+def _joined_as_utc(value: Any) -> datetime | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(
+                str(value).strip().replace("Z", "+00:00")
+            )
+        except ValueError as exc:
+            raise ScopePlanningError(
+                f"invalid registry timestamp: {value!r}"
+            ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ScopePlanningError("registry timestamps must include a timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def _competition_from_joined_row(row: Mapping[str, Any]) -> CompetitionRecord:
+    value = {
+        "competition_id": row.get("competition_id"),
+        "slug": row.get("slug"),
+        "name": row.get("name"),
+        "country": row.get("country"),
+        "confederation": row.get("confederation"),
+        "competition_type": row.get("competition_type"),
+        "gender": row.get("gender"),
+        "team_type": row.get("team_type"),
+        "age_category": row.get("age_category"),
+        "season_format": row.get("competition_season_format"),
+        "active": row.get("competition_active"),
+        "source_url": row.get("competition_source_url"),
+        "discovered_at": row.get("competition_discovered_at"),
+        "canonical_competition_id": row.get("canonical_competition_id"),
+        "classification_evidence": row.get("classification_evidence", ()),
+        "registry_snapshot_id": row.get("registry_snapshot_id"),
+        "source_body_hash": row.get("competition_source_body_hash", ""),
+        "parser_revision": row.get("competition_parser_revision", "registry-v1"),
+        "schema_revision": row.get("competition_schema_revision", "1"),
+        "aliases": row.get("aliases", ()),
+    }
+    record = CompetitionRecord.from_mapping(value)
+    supplied_status = row.get("classification_status")
+    if (
+        supplied_status not in (None, "")
+        and str(supplied_status) != record.classification_status.value
+    ):
+        raise ScopePlanningError(
+            f"{record.competition_id}: promoted classification_status "
+            f"{supplied_status!r} disagrees with evidence-derived "
+            f"{record.classification_status.value!r}"
+        )
+    return record
+
+
+def _edition_from_joined_row(row: Mapping[str, Any]) -> EditionRecord:
+    return EditionRecord.from_mapping({
+        "competition_id": row.get("competition_id"),
+        "edition_id": row.get("edition_id"),
+        "edition_label": row.get("edition_label"),
+        "canonical_season": row.get("canonical_season"),
+        "season_format": row.get("edition_season_format"),
+        "start_date": row.get("start_date"),
+        "end_date": row.get("end_date"),
+        "active": row.get("edition_active"),
+        "current": row.get("is_current"),
+        "participant_count": row.get("participant_count"),
+        "participant_hash": row.get("participant_hash"),
+        "source_url": row.get("edition_source_url"),
+        "discovered_at": row.get("edition_discovered_at"),
+        "registry_snapshot_id": row.get("registry_snapshot_id"),
+        "source_body_hash": row.get("edition_source_body_hash", ""),
+        "parser_revision": row.get("edition_parser_revision", "registry-v1"),
+        "schema_revision": row.get("edition_schema_revision", "1"),
+    })
+
+
+def _quarantine(
+    quarantined: dict[str, str], competition_id: str, reason: str,
+) -> None:
+    if competition_id not in quarantined:
+        logger.warning(
+            "transfermarkt competition %s quarantined: %s", competition_id, reason,
+        )
+        quarantined[competition_id] = reason
+
+
+def _load_registry(
+    *,
+    competitions: Iterable[CompetitionRecord | Mapping[str, Any]] | None = None,
+    editions: Iterable[EditionRecord | Mapping[str, Any]] | None = None,
+    registry_rows: Iterable[Mapping[str, Any]] | None = None,
+) -> tuple[
+    dict[str, CompetitionRecord],
+    dict[tuple[str, str], EditionRecord],
+    dict[tuple[str, str], datetime | None],
+    dict[tuple[str, str], int],
+    dict[str, str],
+]:
+    competition_map: dict[str, CompetitionRecord] = {}
+    edition_map: dict[tuple[str, str], EditionRecord] = {}
+    last_success: dict[tuple[str, str], datetime | None] = {}
+    career_pending: dict[tuple[str, str], int] = {}
+    quarantined: dict[str, str] = {}
+
+    def add_competition(record: CompetitionRecord) -> None:
+        existing = competition_map.get(record.competition_id)
+        if existing is not None and existing != record:
+            _quarantine(
+                quarantined, record.competition_id, "conflicting competition rows",
+            )
+            return
+        competition_map[record.competition_id] = record
+
+    def add_edition(record: EditionRecord) -> None:
+        key = (record.competition_id, record.edition_id)
+        existing = edition_map.get(key)
+        if existing is not None and existing != record:
+            _quarantine(
+                quarantined,
+                record.competition_id,
+                f"conflicting edition rows for {record.edition_id}",
+            )
+            return
+        edition_map[key] = record
+
+    def owner(value: Any) -> str:
+        if isinstance(value, (CompetitionRecord, EditionRecord)):
+            return value.competition_id
+        competition_id = (
+            str((value or {}).get("competition_id") or "").strip()
+            if isinstance(value, Mapping)
+            else ""
+        )
+        if not competition_id:
+            raise ScopePlanningError("registry row has no competition_id")
+        return competition_id
+
+    for value in competitions or ():
+        try:
+            add_competition(
+                value
+                if isinstance(value, CompetitionRecord)
+                else CompetitionRecord.from_mapping(value)
+            )
+        except (RegistryError, RegistryConflictError) as exc:
+            _quarantine(quarantined, owner(value), str(exc))
+    for value in editions or ():
+        try:
+            add_edition(
+                value
+                if isinstance(value, EditionRecord)
+                else EditionRecord.from_mapping(value)
+            )
+        except (RegistryError, RegistryConflictError) as exc:
+            _quarantine(quarantined, owner(value), str(exc))
+    for row in registry_rows or ():
+        try:
+            competition = _competition_from_joined_row(row)
+            edition = _edition_from_joined_row(row)
+        except (RegistryError, RegistryConflictError) as exc:
+            _quarantine(quarantined, owner(row), str(exc))
+            continue
+        add_competition(competition)
+        add_edition(edition)
+        key = (competition.competition_id, edition.edition_id)
+        observed = _joined_as_utc(row.get("last_success_at"))
+        if key in last_success and last_success[key] != observed:
+            _quarantine(
+                quarantined,
+                key[0],
+                f"conflicting last_success_at rows for {key[1]}",
+            )
+        last_success[key] = observed
+        career_pending[key] = int(row.get("career_fetches_pending") or 0)
+
+    for competition_id in quarantined:
+        competition_map.pop(competition_id, None)
+    for key in [key for key in edition_map if key[0] in quarantined]:
+        edition_map.pop(key)
+        last_success.pop(key, None)
+        career_pending.pop(key, None)
+
+    if not competition_map or not edition_map:
+        raise ScopePlanningError("the promoted registry contains no scopes")
+    orphan_editions = sorted(
+        key for key in edition_map if key[0] not in competition_map
+    )
+    if orphan_editions:
+        raise ScopePlanningError(
+            f"edition has no competition row: {orphan_editions[0]}"
+        )
+    return competition_map, edition_map, last_success, career_pending, quarantined
+
+
+def _classification_quarantine(
+    competitions: Mapping[str, CompetitionRecord],
+    quarantined: dict[str, str],
+) -> None:
+    for item in sorted(competitions.values(), key=lambda value: value.competition_id):
+        if item.active and item.classification_status in {
+            ClassificationStatus.UNKNOWN,
+            ClassificationStatus.CONFLICT,
+        }:
+            _quarantine(
+                quarantined,
+                item.competition_id,
+                f"classification {item.classification_status.value}",
+            )
+
+
+def eligible_registry_scopes(
+    registry_rows: Iterable[Mapping[str, Any]],
+) -> tuple[RegistryScopeTarget, ...]:
+    """Return the full active senior-men target set from promoted registry rows."""
+
+    competitions, editions, _, _, quarantined = _load_registry(
+        competitions=None,
+        editions=None,
+        registry_rows=registry_rows,
+    )
+    _classification_quarantine(competitions, quarantined)
+    targets = tuple(
+        RegistryScopeTarget(
+            scope_id=deterministic_scope_id(*key),
+            competition_id=key[0],
+            edition_id=key[1],
+            current=bool(edition.current),
+            canonical_competition_id=(
+                competitions[key[0]].canonical_competition_id
+                or f"TM-{key[0]}"
+            ),
+            canonical_season=str(edition.canonical_season),
+            competition_type=competitions[key[0]].competition_type.value,
+            team_type=competitions[key[0]].team_type.value,
+            gender=competitions[key[0]].gender.value,
+            age_category=competitions[key[0]].age_category.value,
+        )
+        for key, edition in sorted(editions.items())
+        if key[0] not in quarantined
+        and competitions[key[0]].crawl_eligible and edition.active
+    )
+    if not targets:
+        raise ScopePlanningError("promoted registry has no eligible active scopes")
+    return targets
+
+
 __all__ = [
     "AgeCategory",
     "BOOTSTRAP_COMPETITIONS",
@@ -1290,13 +1572,18 @@ __all__ = [
     "RegistryConflictError",
     "RegistryError",
     "RegistryPage",
+    "RegistryScopeTarget",
     "RegistrySnapshot",
+    "ScopePlanningError",
     "SeasonFormat",
     "TeamType",
     "UnknownCompetitionError",
     "UnsafeCrawlError",
+    "_competition_from_joined_row",
+    "_edition_from_joined_row",
     "canonical_season",
     "deterministic_scope_id",
+    "eligible_registry_scopes",
     "reconcile_registry_pages",
     "resolve_competition",
 ]

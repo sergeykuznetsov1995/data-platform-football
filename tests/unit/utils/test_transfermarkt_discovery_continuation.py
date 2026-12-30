@@ -5,7 +5,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from dags.utils import transfermarkt_discovery_continuation as cohorts
-from dags.utils import transfermarkt_current_timetable as timetable
 
 NOW = datetime(2026, 11, 5, 3, tzinfo=timezone.utc)
 
@@ -84,17 +83,6 @@ def test_corrupt_marker_only_reserves_bootstrap_and_discovery_fails_closed(tmp_p
     assert [start.hour for start, _ in cohorts.reservations(NOW, path)] == [3, 3]
     with pytest.raises(ValueError, match='integrity'):
         cohorts.select_job(path, identity(), now=NOW, write=write)
-
-
-def test_current_stops_before_slot_and_backfill_unchanged(tmp_path, monkeypatch):
-    path, _ = prepared(tmp_path)
-    monkeypatch.setattr(cohorts, 'JOB_PATH', path)
-    # 10:45 sits in the 07:57→11:00 delivery gap of the 13-slot timetable (#2145).
-    before = NOW.replace(hour=10, minute=45)
-    assert timetable.available_work_seconds(before, reserve_discovery=True) == 900
-    assert timetable.available_work_seconds(before) == 2700
-    assert timetable.next_admitted_time(NOW.replace(hour=5), reserve_discovery=True) == NOW.replace(hour=5, minute=57)
-    assert timetable.next_admitted_time(NOW.replace(hour=2), reserve_discovery=True) == NOW.replace(hour=3, minute=57)
 
 
 def test_three_delivery_gaps_keep_drain_and_rollback_headroom(tmp_path):

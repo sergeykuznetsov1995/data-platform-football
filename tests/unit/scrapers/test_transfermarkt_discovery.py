@@ -1250,7 +1250,7 @@ def _k_league_previous() -> PreviousRegistry:
 def test_january_2027_mine_daily_run_moves_a_calendar_league_to_2027() -> None:
     """The regulation marks K League 2027 current; the planner takes 2027."""
 
-    from dags.utils.transfermarkt_scope_planner import eligible_registry_scopes
+    from scrapers.transfermarkt.registry import eligible_registry_scopes
 
     january = datetime(2027, 1, 2, 18, 0, tzinfo=timezone.utc)
     previous = _k_league_previous()

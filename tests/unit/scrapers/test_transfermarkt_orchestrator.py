@@ -789,7 +789,7 @@ def test_offline_write_options_uses_zero_trino_pyiceberg_writer(tmp_path, monkey
     import trino.dbapi
 
     from dags.scripts import run_transfermarkt_core as cli
-    from scrapers.transfermarkt.writer import TransfermarktIcebergWriter
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 
     monkeypatch.setattr(
         trino.dbapi,
@@ -801,8 +801,7 @@ def test_offline_write_options_uses_zero_trino_pyiceberg_writer(tmp_path, monkey
                                      '--trino-port', '8080', '--trino-user', 'replay'])
     opts = cli._write_options(args)
     assert 'connection_factory' not in opts
-    assert isinstance(opts['writer'], TransfermarktIcebergWriter)
-    assert opts['writer'].is_pyiceberg_writer is True
+    assert isinstance(opts['writer'], PyIcebergBronzeWriter)
 
 
 def test_offline_load_records_rejects_path_traversal_and_live_wires_lease_provider(tmp_path, monkeypatch):

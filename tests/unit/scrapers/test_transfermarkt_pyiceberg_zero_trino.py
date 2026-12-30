@@ -47,10 +47,7 @@ from scrapers.transfermarkt.writer import (
     OPS_DB,
     SILVER_DB,
     StaleTransfermarktWrite,
-    TransfermarktIcebergWriter,
     entity_arrow_schema,
-    guard_cached_frames,
-    guard_frames,
     write_core_bundle_pyiceberg,
 )
 
@@ -305,8 +302,7 @@ def test_run_transfermarkt_core_cli_offline_write_and_idempotent_rerun_zero_trin
     tmp_path, monkeypatch
 ):
     py_writer = _make_pyiceberg_writer(tmp_path, "core_cli")
-    tm_writer = TransfermarktIcebergWriter(pyiceberg_writer=py_writer)
-    monkeypatch.setattr(core_cli, "_write_options", lambda _args: {"writer": tm_writer})
+    monkeypatch.setattr(core_cli, "_write_options", lambda _args: {"writer": py_writer})
 
     # Package real stage_a_rewrite captures: squad + market_value_points + transfer_events + coach_profile
     squad_meta, squad_body = _load_stage_a_capture(
@@ -594,70 +590,6 @@ def test_discovery_write_snapshot_and_read_previous_registry_on_sql_catalog(tmp_
         mod.read_previous_registry(py_writer, "tm-discovery-" + "b" * 24)
 
 
-def test_guard_frames_and_guard_cached_frames_and_write_dataframe_on_sql_catalog(tmp_path):
-    from dags.scripts import run_transfermarkt_scraper as run
-    from scrapers.transfermarkt import scraper as tm
-
-    py_writer = _make_pyiceberg_writer(tmp_path, "guards")
-    tm_writer = TransfermarktIcebergWriter(pyiceberg_writer=py_writer)
-    fake_scraper = SimpleNamespace(_iceberg_writer=tm_writer)
-
-    t_new = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
-    t_old = t_new - timedelta(hours=2)
-
-    df_new = tm._with_metadata(
-        [
-            {
-                "player_id": "99",
-                "mv_date": date(2026, 6, 1),
-                "value_eur": 5_000_000,
-                "fetched_at": t_new.isoformat(),
-                "parser_revision": tm.PARSER_REVISION,
-                "schema_revision": tm.SCHEMA_REVISION,
-            }
-        ],
-        tm.MARKET_VALUE_POINT_COLUMNS,
-        entity_type="market_value_points",
-        batch_id="batch-new",
-    )
-    tm_writer.write_dataframe(
-        df_new,
-        database=BRONZE_DB,
-        table="transfermarkt_market_value_points",
-        delete_filter="player_id = '99'",
-    )
-
-    outputs = run.ENTITY_SPECS[run.ENTITY_MV_HISTORY].outputs
-    df_stale = df_new.copy()
-    df_stale["fetched_at"] = pd.to_datetime([t_old], utc=True)
-    with pytest.raises(StaleTransfermarktWrite, match="newer capture already committed"):
-        guard_frames(
-            fake_scraper,
-            outputs,
-            {"market_value_points": df_stale, "legacy_market_value_history": df_stale},
-        )
-
-    # Fresh clock passes guard_frames
-    df_fresher = df_new.copy()
-    df_fresher["fetched_at"] = pd.to_datetime([t_new + timedelta(minutes=5)], utc=True)
-    guard_frames(
-        fake_scraper,
-        outputs,
-        {"market_value_points": df_fresher, "legacy_market_value_history": df_fresher},
-    )
-
-    # guard_cached_frames verifies matching batch and rejects altered payload
-    cached = df_new.copy()
-    cached.attrs["tm_original_capture_refs"] = [{"player_id": "99", "batch_id": "batch-new"}]
-    guard_cached_frames(fake_scraper, outputs, {"market_value_points": cached})
-
-    drifted = cached.copy()
-    drifted["value_eur"] = 999
-    drifted.attrs["tm_original_capture_refs"] = [{"player_id": "99", "batch_id": "batch-new"}]
-    with pytest.raises(StaleTransfermarktWrite, match="cached career physical captures changed"):
-        guard_cached_frames(fake_scraper, outputs, {"market_value_points": drifted})
-
-
 def test_stale_merge_and_equal_clock_conflict_and_missing_table_classifier(tmp_path):
     from scrapers.transfermarkt.writer import (
         is_missing_iceberg_table_error,
@@ -740,108 +672,21 @@ def test_stale_merge_and_equal_clock_conflict_and_missing_table_classifier(tmp_p
         )
 
 
-def test_scraper_compat_deadline_schema_evolution_batch_id_and_timestamp_types(tmp_path):
-    from types import SimpleNamespace
+def test_discovery_bronze_schemas_use_naive_utc_timestamps(tmp_path):
     from pyiceberg.types import TimestampType
-    from dags.utils import transfermarkt_current_write as cw
-    from scrapers.base.base_scraper import BaseScraper, ReplaceGuardError
     from scrapers.transfermarkt.writer import (
-        TransfermarktIcebergWriter,
         discovery_competitions_arrow_schema,
         discovery_editions_arrow_schema,
         ensure_discovery_tables,
     )
 
-    py_writer = _make_pyiceberg_writer(tmp_path, "scraper_compat")
-    tm_writer = TransfermarktIcebergWriter(pyiceberg_writer=py_writer)
-
-    # 1. Discovery Bronze schemas must use naive UTC TimestampType (timestamp(6)), not TimestamptzType
+    py_writer = _make_pyiceberg_writer(tmp_path, "discovery_ts")
     assert discovery_competitions_arrow_schema().field("discovered_at").type.tz is None
     assert discovery_editions_arrow_schema().field("fetched_at").type.tz is None
     ensure_discovery_tables(py_writer)
     comp_ice_schema = py_writer.load_table(BRONZE_DB, "transfermarkt_competitions").schema()
     for ts_col in ("discovered_at", "fetched_at", "_ingested_at"):
         assert isinstance(comp_ice_schema.find_field(ts_col).field_type, TimestampType)
-
-    # 2. _current_writer_deadline works on TransfermarktIcebergWriter and enforces 30s budget
-    clock_now = [100.0]
-    dummy_scraper = SimpleNamespace(
-        _iceberg_writer=tm_writer,
-        _current_deadline_monotonic=120.0,  # 20s left <= 30s -> must refuse write
-        _current_clock=lambda: clock_now[0],
-        _http_client=SimpleNamespace(),
-    )
-    df_init = pd.DataFrame(
-        {
-            "competition_id": ["GB1", "GB1", "GB1", "GB1"],
-            "edition_id": ["2025", "2025", "2025", "2025"],
-            "player_id": ["1", "2", "3", "4"],
-            "fetched_at": pd.to_datetime(["2026-12-19T10:00:00Z"] * 4, utc=True),
-            "_batch_id": ["batch-1"] * 4,
-        }
-    )
-    with cw._current_writer_deadline(dummy_scraper):
-        with pytest.raises(cw.CurrentWriteError, match="prohibits another writer"):
-            tm_writer.write_dataframe(df_init, database=BRONZE_DB, table="custom_roster")
-
-    dummy_scraper._current_deadline_monotonic = 200.0  # 100s left -> succeeds
-    with cw._current_writer_deadline(dummy_scraper):
-        tm_writer.write_dataframe(df_init, database=BRONZE_DB, table="custom_roster")
-
-    # Verify timestamp column landed as naive TimestampType, not TimestamptzType
-    roster_schema = py_writer.load_table(BRONZE_DB, "custom_roster").schema()
-    assert isinstance(roster_schema.find_field("fetched_at").field_type, TimestampType)
-
-    # 3. _batch_id update on unchanged business payload + schema evolution adding a new nullable column
-    df_rebatch = df_init.copy()
-    df_rebatch["_batch_id"] = "batch-2"
-    df_rebatch["new_context_col"] = [None, "loan", None, None]
-    tm_writer.write_dataframe(
-        df_rebatch,
-        database=BRONZE_DB,
-        table="custom_roster",
-        delete_filter="competition_id = 'GB1' AND edition_id = '2025'",
-    )
-    persisted = py_writer.scan_table(BRONZE_DB, "custom_roster").to_pylist()
-    assert {r["_batch_id"] for r in persisted} == {"batch-2"}
-    assert {r["new_context_col"] for r in persisted} == {None, "loan"}
-
-    # 4. Unmatched delete_filter rows or unscoped mode='overwrite' must fail closed (never wipe scope)
-    with pytest.raises(ValueError, match="unscoped full-table overwrite"):
-        tm_writer.write_dataframe(
-            df_rebatch, database=BRONZE_DB, table="custom_roster", mode="overwrite"
-        )
-    with pytest.raises(ValueError, match="matched 0 rows"):
-        tm_writer.write_dataframe(
-            df_rebatch,
-            database=BRONZE_DB,
-            table="custom_roster",
-            delete_filter="competition_id = 'ES1' AND edition_id = '2025'",
-        )
-    assert py_writer.scan_table(BRONZE_DB, "custom_roster").num_rows == 4
-
-    # 5. BaseScraper._enforce_replace_guard works Zero-Trino via table_exists + _get_trino_manager()
-    class _DummyTMScraper(BaseScraper):
-        SOURCE_NAME = "transfermarkt"
-
-        def __init__(self):
-            self._iceberg_writer = tm_writer
-            self._stats = {"tables_written": []}
-
-        def scrape_all(self):
-            return {}
-
-    s = _DummyTMScraper()
-    df_shrunk = df_rebatch.iloc[:1].copy()  # 1 player vs 4 existing -> 0.25 < 0.8
-    with pytest.raises(ReplaceGuardError, match="distinct player_id"):
-        s.save_to_iceberg(
-            df_shrunk,
-            "custom_roster",
-            database=BRONZE_DB,
-            replace_partitions=["competition_id", "edition_id"],
-            min_replace_ratio=0.8,
-            replace_guard_key="player_id",
-        )
 
 
 def test_multiscope_single_capture_replay_and_historical_observation_clock_merge(tmp_path):

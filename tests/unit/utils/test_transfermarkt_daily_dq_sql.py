@@ -14,24 +14,94 @@ import sqlglot
 from sqlglot import exp
 
 from dags.scripts import run_transfermarkt_discovery as discovery
-from scrapers.transfermarkt import scraper
-from scrapers.transfermarkt.first_seen import KEYS, fact_key
+from scrapers.transfermarkt.parsing import SQUAD_CONTEXT_FIELDS
+from datetime import date, datetime, timezone
+import hashlib
+import json
+from types import SimpleNamespace
+
+import pandas as pd
+
+KEYS = {
+    'transfermarkt_squad_memberships': ('competition_id', 'edition_id', 'club_id', 'player_id'),
+    'transfermarkt_market_value_points': ('player_id', 'mv_date'),
+    'transfermarkt_transfer_events': ('transfer_id',),
+    'transfermarkt_coach_stints': ('club_id', 'coach_id', 'appointed_date', 'left_date'),
+}
+
+
+def fact_key(table, row):
+    def _cell(value):
+        if pd.isna(value):
+            return None
+        if isinstance(value, (date, datetime)):
+            return value.isoformat()
+        return str(value)
+
+    values = [
+        None
+        if pd.isna(row[key])
+        else pd.Timestamp(row[key]).date().isoformat()
+        if key in {'mv_date', 'appointed_date', 'left_date'}
+        else _cell(row[key])
+        for key in KEYS[table]
+    ]
+    encoded = json.dumps(values, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode()).hexdigest(), encoded
+
+
 from utils import transfermarkt_bronze_dq as bronze
-from utils import transfermarkt_current_state as current
+current = SimpleNamespace(CHECKS_TABLE='iceberg.ops.transfermarkt_current_checks_v1')
 from utils import transfermarkt_daily_dq as daily
 
 NOW = datetime(2026, 10, 12, 10, tzinfo=timezone.utc)
 CLOCK = NOW.replace(tzinfo=None)
+_METADATA_COLUMNS = ['_source', '_entity_type', '_ingested_at', '_batch_id']
+_SCOPE_LINEAGE_COLUMNS = [
+    'source_competition_id', 'source_edition_id', 'source_url', 'source_body_hash',
+    'fetched_at', 'parser_revision', 'schema_revision', 'cycle_id', 'scope_id',
+]
 SCHEMAS = {
     'competitions': discovery.COMPETITION_COLUMNS,
     'competition_editions': discovery.EDITION_COLUMNS,
-    'squad_memberships': scraper.SQUAD_MEMBERSHIP_COLUMNS + scraper._METADATA_COLUMNS,
-    'player_attribute_observations': scraper.PLAYER_ATTRIBUTE_OBSERVATION_COLUMNS + scraper._METADATA_COLUMNS,
-    'player_contract_observations': scraper.PLAYER_CONTRACT_OBSERVATION_COLUMNS + scraper._METADATA_COLUMNS,
-    'market_value_points': scraper.MARKET_VALUE_POINT_COLUMNS + scraper._METADATA_COLUMNS,
-    'transfer_events': scraper.TRANSFER_EVENT_COLUMNS + scraper._METADATA_COLUMNS,
-    'coach_profiles': scraper.COACH_PROFILE_COLUMNS + scraper._METADATA_COLUMNS,
-    'coach_stints': scraper.COACH_STINT_COLUMNS + scraper._METADATA_COLUMNS,
+    'squad_memberships': [
+        'competition_id', 'edition_id', 'league', 'season', 'club_id', 'club_slug',
+        'club_name', 'player_id', 'player_slug', 'player_name', 'observed_at',
+        *_SCOPE_LINEAGE_COLUMNS, *SQUAD_CONTEXT_FIELDS, *_METADATA_COLUMNS,
+    ],
+    'player_attribute_observations': [
+        'player_id', 'player_slug', 'name', 'position', 'dob', 'age', 'height_cm',
+        'foot', 'nationality', 'contract_until', 'market_value_eur', 'league',
+        'season', 'competition_id', 'edition_id', 'club_id', 'club_name',
+        'observed_at', *_SCOPE_LINEAGE_COLUMNS, *_METADATA_COLUMNS,
+    ],
+    'player_contract_observations': [
+        'competition_id', 'edition_id', 'team_id', 'team_name', 'player_id',
+        'contract_until', 'observed_at', 'applicability_status', 'source_url',
+        'source_body_hash', 'fetched_at', 'parser_revision', 'schema_revision',
+        'cycle_id', 'scope_id', *_METADATA_COLUMNS,
+    ],
+    'market_value_points': [
+        'player_id', 'mv_date', 'value_eur', 'club_name', 'age', 'mv_raw',
+        'is_value_removed', 'club_id', 'mv_last_change',
+        *_SCOPE_LINEAGE_COLUMNS, *_METADATA_COLUMNS,
+    ],
+    'transfer_events': [
+        'transfer_id', 'player_id', 'transfer_date', 'event_season',
+        'from_club_id', 'from_club_name', 'to_club_id', 'to_club_name',
+        'fee_text', 'fee_eur', 'market_value_eur', 'is_upcoming',
+        'from_is_special', 'to_is_special', 'from_country_flag', 'to_country_flag',
+        'from_country_id', 'to_country_id', 'is_loan_end',
+        *_SCOPE_LINEAGE_COLUMNS, *_METADATA_COLUMNS,
+    ],
+    'coach_profiles': [
+        'coach_id', 'coach_slug', 'name', 'dob', 'nationality',
+        *_SCOPE_LINEAGE_COLUMNS, *_METADATA_COLUMNS,
+    ],
+    'coach_stints': [
+        'club_id', 'club_name', 'coach_id', 'coach_slug', 'name', 'role',
+        'appointed_date', 'left_date', *_SCOPE_LINEAGE_COLUMNS, *_METADATA_COLUMNS,
+    ],
 }
 DATE_COLUMNS = {'dob', 'mv_date', 'transfer_date', 'start_date', 'end_date',
                 'contract_until', 'appointed_date', 'left_date'}

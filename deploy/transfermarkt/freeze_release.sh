@@ -28,7 +28,7 @@ git -C "$TMP_TREE" checkout -q --detach "$SHA"
 # Рецепт контура и четыре TM-DAG должны быть в самом дереве: compose монтирует их из
 # ${TRANSFERMARKT_RELEASE_ROOT}, пустышек и симлинков нет.
 for f in dags/dag_ingest_transfermarkt.py dags/dag_discover_transfermarkt_registry.py \
-         dags/dag_backfill_transfermarkt.py dags/dag_transform_transfermarkt_silver.py \
+         dags/dag_transform_transfermarkt_silver.py \
          scrapers/transfermarkt/__init__.py scrapers/transfermarkt/client.py \
          scripts/proxy_filter/filter_proxy.py \
          deploy/transfermarkt/.airflowignore deploy/transfermarkt/airflow.compose.yaml \

@@ -69,7 +69,7 @@ def test_production_representation_fetch_preserves_sibling_receipts(oversized, t
         player for player, _ in written]
 
 
-def test_package_init_lazy_loads_legacy_scraper():
+def test_package_init_does_not_load_legacy_scraper_or_pandas():
     import subprocess
     import sys
 
@@ -78,10 +78,10 @@ def test_package_init_lazy_loads_legacy_scraper():
             sys.executable,
             "-c",
             (
-                "import sys, scrapers.transfermarkt.tmapi; "
+                "import sys, scrapers.transfermarkt, scrapers.transfermarkt.tmapi; "
                 "assert 'scrapers.transfermarkt.scraper' not in sys.modules; "
-                "from scrapers.transfermarkt import TransfermarktScraper; "
-                "assert TransfermarktScraper is not None"
+                "assert 'pandas' not in sys.modules; "
+                "assert not hasattr(scrapers.transfermarkt, 'TransfermarktScraper')"
             ),
         ],
         check=True,

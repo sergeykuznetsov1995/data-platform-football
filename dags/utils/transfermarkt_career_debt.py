@@ -3,7 +3,8 @@
 import os
 from datetime import timedelta
 
-from scrapers.transfermarkt.revisions import PARSER_REVISION, SCHEMA_REVISION
+PARSER_REVISION = 'registry-v2'
+SCHEMA_REVISION = '4'
 
 CAREER_TTL = timedelta(days=7)
 CAREER_DEBT_POLICY = 'player-endpoint-v1'

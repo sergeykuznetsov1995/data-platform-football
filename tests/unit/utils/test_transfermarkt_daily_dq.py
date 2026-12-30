@@ -5,9 +5,11 @@ from threading import Thread
 
 import pytest
 
+from types import SimpleNamespace
 from utils import transfermarkt_daily_dq as daily
 from utils import transfermarkt_bronze_dq as dq
-from utils import transfermarkt_current_state as current
+
+current = SimpleNamespace(CHECKS_TABLE='iceberg.ops.transfermarkt_current_checks_v1')
 
 NOW = datetime(2026, 10, 12, 22, tzinfo=timezone.utc)  # 13 October Moscow
 
