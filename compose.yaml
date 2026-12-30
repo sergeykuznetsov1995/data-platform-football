@@ -317,8 +317,7 @@ services:
           # 1G caused a memcg-OOM crashloop (weed RSS ~1G under Iceberg
           # read/write + metadata load; 5 restarts in ~1h during a bronze
           # backfill). S3 store dying mid-write corrupts the edition write.
-          # 4G leaves headroom over the observed ~1G working set; 6G covers
-          # filerldb2 + online volume.vacuum bursts safely.
+          # 4G covers ~1G working set; 8G matches live headroom for filerldb2 + vacuum bursts.
           memory: 8G
         reservations:
           memory: 256M
@@ -527,10 +526,10 @@ services:
           # given (512M died in 20 min, 1G in 2.4 h — FotMob #930 canary). The
           # headroom buys hours, not immunity: long backfills must use bounded
           # work units and monitor/restart the service between those units.
-          memory: 1536M
+          memory: 3G
         reservations:
           memory: 128M
-    memswap_limit: 1536M
+    memswap_limit: 3G
 
   # ===========================================================================
   # PostgreSQL - Metadata Storage
@@ -575,7 +574,7 @@ services:
       resources:
         limits:
           # One instance serves Airflow + Lakekeeper + Superset + OpenMetadata;
-          # 1G suffered cgroup OOM under concurrent Airflow (24G) + Lakekeeper load.
+          # 8G matches live headroom (observed peak ~8.0 GiB incl. page cache).
           memory: 8G
         reservations:
           memory: 128M
@@ -958,11 +957,8 @@ services:
     deploy:
       resources:
         limits:
-          # 4G OOM-killed a long sofifa backfill run (python rss ~3G after 5h
-          # of FS-crashloop retries + scheduler ~0.8G, dmesg 2026-07-02).
-          # 8G gave console-run scrapers headroom next to the scheduler (#847).
-          # 16G: one sofifa edition peaks ~5-6G at write; 2 parallel backfill
-          # pools (2026-07-03 speedup) need ~12G + scheduler base.
+          # 8G covers shared scheduler + active DAGs (peak ~5.9 GiB); SoFIFA
+          # moved to its isolated sofifa-airflow contour.
           memory: 8G
         reservations:
           memory: 1G
@@ -1076,9 +1072,9 @@ services:
           memory: 20G
         reservations:
           memory: 1G
-    # Docker MemorySwap is memory + swap; allow at most 2G bounded swap above
-    # the 20G ceiling (replacing unlimited swap while keeping #2122 headroom).
-    memswap_limit: 22G
+    # Docker MemorySwap is memory + swap; equal to memory = no swap for the JVM
+    # (a swapped heap turns every GC into a multi-second stall; pinned by test_trino_source_accounts.py).
+    memswap_limit: 20G
 
   # ===========================================================================
   # Superset - BI / Dashboards
@@ -1545,16 +1541,12 @@ services:
     deploy:
       resources:
         limits:
-          # 512M held Chromium in a permanent memcg-OOM crashloop during long
-          # sofifa/whoscored crawls (dmesg 2026-07-02: chromium killed every
-          # ~60s → «tab crashed» storm, ~60s/page). 2G keeps one browser +
-          # session churn comfortably below the ceiling (#847).
-          # 4G: 2 parallel sofifa pools (2026-07-03 speedup) run 2 concurrent
-          # browser sessions (~0.9G each) with churn headroom.
-          memory: 1G
+          # 2G keeps one Chromium session (~0.9G) + shm_size (1g) safely below
+          # the ceiling (SoFIFA moved to its isolated contour).
+          memory: 2G
         reservations:
           memory: 512M
-    memswap_limit: 1G
+    memswap_limit: 2G
     networks:
       - backend
 

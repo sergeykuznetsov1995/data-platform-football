@@ -129,9 +129,9 @@ def test_total_active_swap_allowance_fits_host_swap() -> None:
             total_extra_swap += msw_b - mem_b
             seen += 1
     assert seen == 35
-    assert total_extra_swap <= 12 * GIB, (
-        f"total extra swap {total_extra_swap / GIB:.2f} GiB exceeds 12 GiB budget"
+    assert total_extra_swap <= 10 * GIB, (
+        f"total extra swap {total_extra_swap / GIB:.2f} GiB exceeds 10 GiB budget"
     )
-    assert total_ram <= 116 * GIB, (
-        f"total RAM limits {total_ram / GIB:.2f} GiB exceeded expected <= 116 GiB"
+    assert total_ram <= 120 * GIB, (
+        f"total RAM limits {total_ram / GIB:.2f} GiB exceeded expected <= 120 GiB"
     )

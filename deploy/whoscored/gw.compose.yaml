@@ -53,9 +53,9 @@ services:
       retries: 3
     deploy:
       resources:
-        limits: {memory: 2560M}
+        limits: {memory: 3584M}
         reservations: {memory: 512M}
-    memswap_limit: 3072M
+    memswap_limit: 4096M
     networks: [whoscored-net]
 
 networks:
