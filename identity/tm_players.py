@@ -216,8 +216,10 @@ def _compare_tm_dob_to_cluster(
         )
 
     saw_exact = False
+    saw_sofascore_shift = False
     saw_transposition = False
     saw_placeholder = False
+    has_sofascore_member = any(r.source_system.lower() == "sofascore" for r in cl.member_refs)
     for c_dob in cl.confirmed_dobs:
         rel, delta = compare_dobs(
             tm_dob,
@@ -228,6 +230,12 @@ def _compare_tm_dob_to_cluster(
             right_birth_year=int(c_dob[:4]),
         )
         if rel == "confirmed_conflict":
+            # Tolerate +-1d shift when a SofaScore member is present in the cluster.
+            ld = parse_iso_date(tm_dob)
+            rd = parse_iso_date(c_dob)
+            if has_sofascore_member and ld is not None and rd is not None and abs((ld - rd).days) == 1:
+                saw_sofascore_shift = True
+                continue
             return "confirmed_conflict", delta
         if rel == "day_month_transposition":
             saw_transposition = True
@@ -236,10 +244,14 @@ def _compare_tm_dob_to_cluster(
         elif rel == "placeholder_jan1":
             saw_placeholder = True
 
-    if saw_transposition:
-        return "day_month_transposition", 0.0
+    # If TM matches one confirmed non-Jan1 DOB exactly and all other cluster DOBs
+    # are within +-1d (SofaScore UTC shift) or day/month transposition, treat as exact_match.
     if saw_exact:
         return "exact_match", 0.15
+    if saw_transposition:
+        return "day_month_transposition", 0.0
+    if saw_sofascore_shift:
+        return "sofascore_1day_shift", 0.08
     if saw_placeholder:
         return "placeholder_jan1", 0.01
     return "missing", 0.0
@@ -453,6 +465,10 @@ def _evaluate_pair_policy(
         return "rejected", "D", "gender_age_group_isolation", None
     if feat["first_name_conflict"]:
         return "queued", "D", "brother_first_name_conflict", "brother_first_name_conflict"
+    if feat["dob_relation"] == "sofascore_1day_shift":
+        if feat["name_sim"] >= 0.75:
+            return "queued", "D", None, "dob_sofascore_1day_shift"
+        return "rejected", "D", None, None
     if feat["dob_relation"] == "day_month_transposition":
         if feat["name_sim"] >= 0.75:
             return "queued", "D", None, "dob_day_month_transposition"
@@ -729,6 +745,8 @@ def verify_tm_player_invariants(
     *,
     tm_players_by_ref: Mapping[SourceRefKey, TMPlayerInput],
     canon_clusters_by_eid: Mapping[str, CanonicalPlayerClusterInput],
+    preexisting_tm_eid_by_ref: Mapping[SourceRefKey, str] | None = None,
+    drift_pairs_out: list[tuple[SourceRefKey, CanonicalPlayerClusterInput, TMPlayerInput]] | None = None,
 ) -> dict[str, Any]:
     """Verify P3 Transfermarkt player hard invariants over persisted store."""
     rows = store.con.execute(
@@ -741,6 +759,7 @@ def verify_tm_player_invariants(
     ).fetchall()
 
     confirmed_dob_violations = 0
+    preexisting_dob_drift = 0
     gender_violations = 0
     by_eid: dict[str, list[str]] = defaultdict(list)
     for eid, ss, sit, scp, sid, _dec_id in rows:
@@ -753,7 +772,12 @@ def verify_tm_player_invariants(
             continue
         dob_rel, _ = _compare_tm_dob_to_cluster(tm, cl)
         if dob_rel == "confirmed_conflict":
-            confirmed_dob_violations += 1
+            if preexisting_tm_eid_by_ref is not None and preexisting_tm_eid_by_ref.get(rk) == eid_s:
+                preexisting_dob_drift += 1
+                if drift_pairs_out is not None:
+                    drift_pairs_out.append((rk, cl, tm))
+            else:
+                confirmed_dob_violations += 1
         if tm.gender in ("male", "female") and cl.gender in ("male", "female") and tm.gender != cl.gender:
             gender_violations += 1
 
@@ -815,6 +839,7 @@ def verify_tm_player_invariants(
         "active_tm_player_assertions": len(rows),
         "linked_to_canon_clusters": sum(1 for eid in by_eid if eid in canon_clusters_by_eid),
         "confirmed_dob_violations": confirmed_dob_violations,
+        "preexisting_dob_drift": preexisting_dob_drift,
         "gender_violations": gender_violations,
         "same_source_duplicate_violations": same_source_dups,
         "missing_decision_ids": missing_decisions,
@@ -915,6 +940,12 @@ def run_tm_player_resolution(
             seen.add(cur)
             cur = existing_redirects[cur]
         return cur
+
+    preexisting_tm_eid_by_ref = {
+        rk: _follow_redir(prev["entity_id"])
+        for rk, prev in existing_assertions.items()
+        if rk.source_system == "transfermarkt" and prev["status"] == "active"
+    }
 
     # 3. Stage 1 — Scoped `(canonical_team_entity_id, season_key)` bipartite matching with dummy nodes
     tm_by_block: dict[tuple[str, str], dict[int, int | None]] = defaultdict(dict)
@@ -1597,10 +1628,36 @@ def run_tm_player_resolution(
 
     result.store_stats = agg_stats
     if verify_invariants:
+        tm_dob_drift_pairs: list[tuple[SourceRefKey, CanonicalPlayerClusterInput, TMPlayerInput]] = []
         result.invariants = verify_tm_player_invariants(
             store,
             tm_players_by_ref=tm_by_ref,
             canon_clusters_by_eid=canon_by_eid,
+            preexisting_tm_eid_by_ref=preexisting_tm_eid_by_ref,
+            drift_pairs_out=tm_dob_drift_pairs,
         )
+        for rk, cl, tm in tm_dob_drift_pairs:
+            l_tok = rk.as_token()
+            r_tok = cl.anchor_ref.as_token()
+            _, created = add_review_item_deduped(
+                store,
+                queue="player",
+                entity_type="player",
+                reason_code="persisted_dob_drift",
+                run_id=run_id,
+                stratum=cl.stratum,
+                priority=25,
+                left_ref=min(l_tok, r_tok),
+                right_ref=max(l_tok, r_tok),
+                details={
+                    "tm_name": tm.player_name,
+                    "tm_dob": str(tm.dob) if tm.dob else None,
+                    "cluster_name": cl.canonical_name,
+                    "cluster_dobs": list(cl.confirmed_dobs),
+                    "entity_id": cl.entity_id,
+                },
+            )
+            if created:
+                result.review_items_created += 1
     result.wall_seconds = round(time.monotonic() - t0, 3)
     return result

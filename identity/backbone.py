@@ -20,7 +20,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from rapidfuzz import fuzz
@@ -186,6 +186,10 @@ def score_team_match_signatures(
         for p in items:
             opp_eq = team_equiv_fn(p.opponent_ref)
             indexed_right[(b_date, gender, age_group, team_kind, opp_eq, int(p.goals_for), int(p.goals_against))].append(p)
+            if p.alt_goals_for is not None and p.alt_goals_against is not None:
+                alt_pair = (int(p.alt_goals_for), int(p.alt_goals_against))
+                if alt_pair != (int(p.goals_for), int(p.goals_against)):
+                    indexed_right[(b_date, gender, age_group, team_kind, opp_eq, alt_pair[0], alt_pair[1])].append(p)
 
     sig_sets: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
     # Track unique real match dates per pair so multi-copy same-day rows don't double-count
@@ -202,13 +206,21 @@ def score_team_match_signatures(
         left_list = by_date_bucket[(b_date, gender, age_group, team_kind)]
         for lp in left_list:
             l_opp = team_equiv_fn(lp.opponent_ref)
-            gf, ga = int(lp.goals_for), int(lp.goals_against)
+            score_options = [(int(lp.goals_for), int(lp.goals_against))]
+            if lp.alt_goals_for is not None and lp.alt_goals_against is not None:
+                alt_p = (int(lp.alt_goals_for), int(lp.alt_goals_against))
+                if alt_p not in score_options:
+                    score_options.append(alt_p)
             for delta in deltas:
                 r_date = b_date + timedelta(days=delta)
-                right_list = indexed_right.get((r_date, gender, age_group, team_kind, l_opp, gf, ga))
-                if not right_list:
+                matched_rps: list[tuple[int, int, MatchParticipation]] = []
+                for gf, ga in score_options:
+                    right_list = indexed_right.get((r_date, gender, age_group, team_kind, l_opp, gf, ga))
+                    if right_list:
+                        matched_rps.extend((gf, ga, rp) for rp in right_list)
+                if not matched_rps:
                     continue
-                for rp in right_list:
+                for gf, ga, rp in matched_rps:
                     if lp.source_system >= rp.source_system:
                         continue
                     if lp.side == rp.side:
@@ -378,6 +390,27 @@ def _load_existing_state_maps(
 
 def _make_evidence_key(a: SourceRefKey, b: SourceRefKey) -> tuple[SourceRefKey, SourceRefKey]:
     return (a, b) if a <= b else (b, a)
+
+
+def _index_cluster_pairs_and_evidence(
+    clusters: Sequence[Sequence[SourceRefKey]],
+    accepted_pairs: Mapping[tuple[SourceRefKey, SourceRefKey], dict[str, Any]],
+    accepted_ev: Mapping[tuple[SourceRefKey, SourceRefKey], Sequence[dict[str, Any]]],
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, list[dict[str, Any]]]]:
+    key_to_cidx: dict[SourceRefKey, int] = {
+        rk: idx for idx, cl in enumerate(clusters) for rk in cl
+    }
+    cps_by_cidx: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for (lk, rk), v in accepted_pairs.items():
+        ci = key_to_cidx.get(lk)
+        if ci is not None and ci == key_to_cidx.get(rk):
+            cps_by_cidx[ci].append(v)
+    evs_by_cidx: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for (lk, rk), evs in accepted_ev.items():
+        ci = key_to_cidx.get(lk)
+        if ci is not None and ci == key_to_cidx.get(rk):
+            evs_by_cidx[ci].extend(evs)
+    return cps_by_cidx, evs_by_cidx
 
 
 # ---------------------------------------------------------------------------
@@ -676,13 +709,14 @@ def _resolve_competitions(
     comp_eid_by_ref: dict[SourceRefKey, str] = {}
     comp_eid_by_src_id: dict[tuple[str, str], str] = {}
     store_stats: dict[str, int] = defaultdict(int)
-    for cl in dsu.clusters():
+    comp_clusters = dsu.clusters()
+    comp_cps_by_cidx, comp_evs_by_cidx = _index_cluster_pairs_and_evidence(comp_clusters, accepted_pairs, accepted_ev)
+    for cidx, cl in enumerate(comp_clusters):
         anchor_pair = id_by_key[cl[0]]
         anchor_ctx = ctx_by_id[anchor_pair]
         anchor_input = by_id[anchor_pair]
-        cl_set = set(cl)
-        cl_cps = [v for (lk, rk), v in accepted_pairs.items() if lk in cl_set and rk in cl_set]
-        cl_evs = [ev for (lk, rk), evs in accepted_ev.items() if lk in cl_set and rk in cl_set for ev in evs]
+        cl_cps = comp_cps_by_cidx.get(cidx, [])
+        cl_evs = comp_evs_by_cidx.get(cidx, [])
         recs = [
             SourceRefRecord(
                 key=rk,
@@ -920,8 +954,10 @@ def _build_participations(
         md = parse_iso_date(m.match_date_utc)
         if md is None:
             continue
-        m_status, _score_type = normalize_match_status(m)
-        h_reg, a_reg, _, _, _, _ = resolve_match_scores(m)
+        m_status, score_type = normalize_match_status(m)
+        h_reg, a_reg, h_et, a_et, _, _ = resolve_match_scores(m)
+        alt_h = h_et if score_type in ("extra_time", "penalties") and h_et is not None and a_et is not None else None
+        alt_a = a_et if score_type in ("extra_time", "penalties") and h_et is not None and a_et is not None else None
         h_key = team_ref_key(src, m.home_team_id).as_token()
         a_key = team_ref_key(src, m.away_team_id).as_token()
         m_key = match_ref_key(
@@ -961,6 +997,8 @@ def _build_participations(
                 gender=gender,
                 age_group=age_group,
                 team_kind=team_kind,
+                alt_goals_for=alt_h,
+                alt_goals_against=alt_a,
             )
         )
         parts.append(
@@ -979,6 +1017,8 @@ def _build_participations(
                 gender=(ap.gender if ap else gender),
                 age_group=(ap.age_group if ap else age_group),
                 team_kind=(ap.team_kind if ap else team_kind),
+                alt_goals_for=alt_a,
+                alt_goals_against=alt_h,
             )
         )
     return parts
@@ -1048,6 +1088,7 @@ def _resolve_clubs_and_teams(
     tok_to_key: dict[str, SourceRefKey] = {}
     country_by_id: dict[tuple[str, str], str | None] = {}
     norm_name_by_id: dict[tuple[str, str], str] = {}
+    parent_name_by_id: dict[tuple[str, str], str] = {}
 
     for tid in sorted(team_by_id):
         t = team_by_id[tid]
@@ -1077,6 +1118,7 @@ def _resolve_clubs_and_teams(
                 cc = domestic[0]
         country_by_id[tid] = cc
         norm_name_by_id[tid] = normalize_team_name(t.team_name)
+        parent_name_by_id[tid] = extract_parent_club_name(t.team_name)
 
         for cid in enriched.competition_ids:
             ceid = comp_eid_by_src_id.get((src, cid))
@@ -1518,12 +1560,12 @@ def _resolve_clubs_and_teams(
             sim_mat = np.zeros((n, m), dtype=float)
             for i, tm_rk in enumerate(tm_list):
                 t_name = norm_name_by_id[id_by_key[tm_rk]]
-                t_parent = extract_parent_club_name(team_by_id[id_by_key[tm_rk]].team_name)
+                t_parent = parent_name_by_id[id_by_key[tm_rk]]
                 for j, root_rk in enumerate(root_list):
                     best_s = 0.0
                     for member_rk in roots_map[root_rk]:
                         m_name = norm_name_by_id[id_by_key[member_rk]]
-                        m_parent = extract_parent_club_name(team_by_id[id_by_key[member_rk]].team_name)
+                        m_parent = parent_name_by_id[id_by_key[member_rk]]
                         if t_name and m_name:
                             if t_name == m_name or (t_parent and m_parent and t_parent == m_parent):
                                 best_s = 1.0
@@ -1744,14 +1786,14 @@ def _resolve_clubs_and_teams(
     club_eid_by_team_eid: dict[str, str | None] = {}
     team_clusters_list = confirmed_dsu.clusters()
     confirmed_pair_count = len(accepted_pairs)
+    team_cps_by_cidx, team_evs_by_cidx = _index_cluster_pairs_and_evidence(team_clusters_list, accepted_pairs, accepted_ev)
 
-    for cl in team_clusters_list:
+    for cidx, cl in enumerate(team_clusters_list):
         anchor_id = id_by_key[cl[0]]
         anchor_prof = profiles[anchor_id]
         anchor_team = team_by_id[anchor_id]
-        cl_set = set(cl)
-        cl_cps = [v for (lk, rk), v in accepted_pairs.items() if lk in cl_set and rk in cl_set]
-        cl_evs = [ev for (lk, rk), evs in accepted_ev.items() if lk in cl_set and rk in cl_set for ev in evs]
+        cl_cps = team_cps_by_cidx.get(cidx, [])
+        cl_evs = team_evs_by_cidx.get(cidx, [])
 
         # Derive club_entity_id: national -> None; else deterministic majority/anchor club group
         club_eid: str | None = None
@@ -1906,14 +1948,18 @@ def _score_match_candidate(
         if lh is not None and la is not None and rh is not None and ra is not None:
             expected_r = (ra, rh) if orient == "neutral_swapped" else (rh, ra)
             if (lh, la) != expected_r:
-                # Allow ET total fallback only when one side has ET score and lacks split 90'
+                # Allow 120' AET / pre-shootout PEN score overlap when at least one side
+                # is extra_time/penalties, while keeping strict equality on regular_90 matches.
                 et_ok = False
-                if l_stype == "extra_time" and rh_et is not None and ra_et is not None:
-                    et_exp = (ra_et, rh_et) if orient == "neutral_swapped" else (rh_et, ra_et)
-                    et_ok = (lh, la) == et_exp
-                elif r_stype == "extra_time" and lh_et is not None and la_et is not None:
-                    et_exp = (la_et, lh_et) if orient == "neutral_swapped" else (lh_et, la_et)
-                    et_ok = (rh, ra) == et_exp
+                if l_stype in ("extra_time", "penalties") or r_stype in ("extra_time", "penalties"):
+                    left_opts = {(lh, la)}
+                    if lh_et is not None and la_et is not None:
+                        left_opts.add((lh_et, la_et))
+                    right_opts = {expected_r}
+                    if rh_et is not None and ra_et is not None:
+                        et_exp = (ra_et, rh_et) if orient == "neutral_swapped" else (rh_et, ra_et)
+                        right_opts.add(et_exp)
+                    et_ok = bool(left_opts & right_opts)
                 if not et_ok:
                     return False, 0.0, "score_mismatch_in_window", orient
 
@@ -2257,10 +2303,10 @@ def _resolve_canonical_matches(
     match_eid_by_ref: dict[SourceRefKey, str] = {}
     store_stats: dict[str, int] = defaultdict(int)
     clusters = dsu.clusters()
-    for cl in clusters:
-        cl_set = set(cl)
-        cl_cps = [v for (lk, rk), v in accepted_pairs.items() if lk in cl_set and rk in cl_set]
-        cl_evs = [ev for (lk, rk), evs in accepted_ev.items() if lk in cl_set and rk in cl_set for ev in evs]
+    match_cps_by_cidx, match_evs_by_cidx = _index_cluster_pairs_and_evidence(clusters, accepted_pairs, accepted_ev)
+    for cidx, cl in enumerate(clusters):
+        cl_cps = match_cps_by_cidx.get(cidx, [])
+        cl_evs = match_evs_by_cidx.get(cidx, [])
 
         # Canonical representative: prefer is_duplicate_edition=False, completed, lowest source priority
         ordered_rep = sorted(

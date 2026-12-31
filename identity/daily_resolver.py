@@ -36,7 +36,11 @@ from identity.daily_extract import (
     extract_p3_asymmetric_live,
     extract_p4a_staff_venues_live,
 )
-from identity.lifecycle import has_active_female_scope, retire_female_scope
+from identity.lifecycle import (
+    dismiss_superseded_open_reviews,
+    has_active_female_scope,
+    retire_female_scope,
+)
 from identity.managers import run_manager_resolution
 from identity.p4a_extract import load_p4a_slice, load_player_candidates_for_role_link
 from identity.pipeline import (
@@ -494,40 +498,16 @@ def build_incremental_resolve_fn(
         else:
             p2_dir = _resolve_stage_dir(slice_dir, "p2", ("lineups.parquet", "player_profiles.parquet"))
 
-        lineups_path = p2_dir / "lineups.parquet"
-        p2_profiles = load_player_profiles(p2_dir) if (p2_dir / "player_profiles.parquet").is_file() else {}
-        if _parquet_row_count(lineups_path) > 0:
-            reep_p2 = (
-                load_reep_player_bridge_index(
-                    store.con,
-                    release_id=cfg.reep_release_id,
-                    allowed_refs={(k.source_system, k.source_id) for k in p2_profiles} if p2_profiles else None,
-                )
-                if cfg.use_reep_evidence
-                else None
-            )
-            p2_res = run_player_resolution(
-                store,
-                season_batches=iter_player_slice_by_season(p2_dir),
-                profiles=p2_profiles,
-                reep=reep_p2,
-                use_reep_evidence=cfg.use_reep_evidence,
-                run_id=f"{run_id}:p2",
-                verify_invariants=True,
-            )
-            summary.stages["p2"] = {
-                "accepted_edges": p2_res.accepted_edges,
-                "review_edges": p2_res.review_edges,
-                "rejected_edges": p2_res.rejected_edges,
-                "wall_seconds": p2_res.wall_seconds,
-            }
-            gc.collect()
-        else:
-            summary.stages["p2"] = {"skipped": True, "reason": "no_lineup_rows"}
-
         # Build a non-mutating merged P2 enrichment dir so incremental TM matching & P4a role links
         # still see full DOB / team-season / shirt history for players older than lookback_days.
+        # On algorithm_version upgrade runs, pass the merged history back into run_player_resolution
+        # so existing players outside lookback_days are re-evaluated under the updated DOB shift rules.
+        p2_profiles = load_player_profiles(p2_dir) if (p2_dir / "player_profiles.parquet").is_file() else {}
         p2_enrich_dir = p2_dir
+        prev_algo_for_p2 = _latest_store_algorithm_version(store)
+        algo_upgraded = (
+            prev_algo_for_p2 is not None and prev_algo_for_p2 != input_manifest.algorithm_version
+        )
         if client is not None and p2_cache_dir is not None:
             merged_candidate = slice_dir / "p2_merged"
             p2_enrich_dir = _merge_p2_cache_parquet(
@@ -540,6 +520,38 @@ def build_incremental_resolve_fn(
                 summary_holder["p2_merged_dir"] = str(merged_candidate)
             if (p2_enrich_dir / "player_profiles.parquet").is_file():
                 p2_profiles = load_player_profiles(p2_enrich_dir)
+
+        p2_resolve_dir = p2_enrich_dir if (algo_upgraded and (p2_enrich_dir / "lineups.parquet").is_file()) else p2_dir
+        lineups_path = p2_resolve_dir / "lineups.parquet"
+        if _parquet_row_count(lineups_path) > 0:
+            reep_p2 = (
+                load_reep_player_bridge_index(
+                    store.con,
+                    release_id=cfg.reep_release_id,
+                    allowed_refs={(k.source_system, k.source_id) for k in p2_profiles} if p2_profiles else None,
+                )
+                if cfg.use_reep_evidence
+                else None
+            )
+            p2_res = run_player_resolution(
+                store,
+                season_batches=iter_player_slice_by_season(p2_resolve_dir),
+                profiles=p2_profiles,
+                reep=reep_p2,
+                use_reep_evidence=cfg.use_reep_evidence,
+                run_id=f"{run_id}:p2",
+                verify_invariants=True,
+            )
+            summary.stages["p2"] = {
+                "accepted_edges": p2_res.accepted_edges,
+                "review_edges": p2_res.review_edges,
+                "rejected_edges": p2_res.rejected_edges,
+                "wall_seconds": p2_res.wall_seconds,
+                "used_merged_cache": bool(p2_resolve_dir == p2_enrich_dir and algo_upgraded),
+            }
+            gc.collect()
+        else:
+            summary.stages["p2"] = {"skipped": True, "reason": "no_lineup_rows"}
 
         # ------------------------------------------------------------------
         # Stage 3: P3 Asymmetric (ClubElo + Transfermarkt players)
@@ -744,6 +756,13 @@ def build_incremental_resolve_fn(
             )
         else:
             summary.stages["retire_female"] = {"skipped": True}
+
+        summary.stages["dismiss_superseded"] = dismiss_superseded_open_reviews(
+            store,
+            f"{run_id}:dismiss_superseded",
+            policy_version=input_manifest.policy_version,
+            algorithm_version=input_manifest.algorithm_version,
+        )
 
         summary.wall_seconds = time.monotonic() - t0
         if summary_holder is not None:

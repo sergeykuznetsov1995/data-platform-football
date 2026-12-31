@@ -113,3 +113,84 @@ competition_tier_overrides:
   "RUS-First League": {tier: 2, gender: male, age_group: senior, competition_type: league}
   "RUS-Russian Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
   "RUS-Russian Super Cup": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "AUT-2. Liga": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "AUT-Bundesliga": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "AUT-OFB Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "BEL-Belgian Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "BEL-Belgian Super Cup": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "BEL-Challenger Pro League": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "BEL-Pro League": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "BEL-Pro League Playoff": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "CRO-Croatian Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "CRO-HNL": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "CZE-Czech Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "CZE-FNL": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "CZE-First League": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "DEN-1. Division": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "DEN-2. Division": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "DEN-DBU Pokalen": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "DEN-Superliga": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "ENG-Community Shield": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "ENG-EFL Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "ENG-National League": {tier: 5, gender: male, age_group: senior, competition_type: league}
+  "ESP-Copa del Rey": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "ESP-Supercopa de Espana": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "FIFA-WCQ UEFA": {tier: 1, gender: male, age_group: senior, competition_type: national_team}
+  "FRA-Coupe de France": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "FRA-Ligue 1 Playoff": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "FRA-Ligue 3": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "FRA-Trophee des Champions": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "GER-2. Bundesliga Playoff": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "GER-3. Liga": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "GER-Bundesliga Playoff": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "GER-DFB Pokal": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "GER-Supercup": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "GRE-Greek Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "GRE-Super League": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "GRE-Super League 2": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "ITA-Coppa Italia": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "ITA-Supercoppa Italiana": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "NED-Eredivisie Playoff": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "NED-Johan Cruijff Schaal": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "NED-KNVB Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "NED-Tweede Divisie": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "NOR-1. Division": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "NOR-Eliteserien": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "NOR-Eliteserien Playoff": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "NOR-Norwegian Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "POL-1. Liga": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "POL-2. Liga": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "POL-Ekstraklasa": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "POL-Polish Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "POL-Polish Super Cup": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "POR-Liga Portugal 2": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "POR-Primeira Liga Playoff": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "POR-Super Cup": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "POR-Taca da Liga": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "POR-Taca de Portugal": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "SCO-Challenge Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "SCO-Championship": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "SCO-League One": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "SCO-League Two": {tier: 4, gender: male, age_group: senior, competition_type: league}
+  "SCO-Premiership": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "SCO-Premiership Playoff": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "SCO-Scottish Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "SCO-Scottish League Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "SRB-Kup Srbije": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "SRB-SuperLiga": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "SUI-Challenge League": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "SUI-Super League": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "SUI-Swiss Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "SWE-Allsvenskan": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "SWE-Allsvenskan Playoff": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "SWE-Superettan": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "SWE-Svenska Cupen": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "TUR-1. Lig": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "TUR-Super Lig": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "TUR-Turkish Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "TUR-Turkish Super Cup": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "UEFA-Champions League Qualification": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "UEFA-Conference League Qualification": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "UEFA-Europa League Qualification": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "UEFA-Nations League": {tier: 1, gender: male, age_group: senior, competition_type: national_team}
+  "UEFA-Super Cup": {tier: 1, gender: male, age_group: senior, competition_type: international_club}

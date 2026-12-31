@@ -370,7 +370,9 @@ def score_slot_pair(
 
     # Review reason tags
     review_reason: str | None = None
-    if dob_rel == "day_month_transposition":
+    if dob_rel == "sofascore_1day_shift":
+        review_reason = "dob_sofascore_1day_shift"
+    elif dob_rel == "day_month_transposition":
         review_reason = "dob_day_month_transposition"
     elif nat_rel == "mismatch" and dob_rel != "exact_match" and reep_match is not True:
         review_reason = "nationality_conflict"
@@ -712,6 +714,8 @@ def _aggregate_edges(
             dob_rel = "confirmed_conflict"
         elif "day_month_transposition" in dob_rels:
             dob_rel = "day_month_transposition"
+        elif "sofascore_1day_shift" in dob_rels:
+            dob_rel = "sofascore_1day_shift"
         elif "exact_match" in dob_rels:
             dob_rel = "exact_match"
         elif "soft_birth_year_mismatch" in dob_rels:
@@ -748,6 +752,24 @@ def _aggregate_edges(
         sample = sorted(unique_obs, key=lambda o: (-o.score, o.canonical_match_id))[0]
 
         # Decide status & tier conservatively
+        corroborated_dob_variant = (
+            (
+                dob_rel == "sofascore_1day_shift"
+                and n_matches >= 5
+                and avg_name >= 0.88
+                and not any_fn_conflict
+                and nat_rel != "mismatch"
+                and shirt_hits >= 2
+            )
+            or (
+                dob_rel == "day_month_transposition"
+                and n_matches >= 5
+                and avg_name >= 0.90
+                and not any_fn_conflict
+                and nat_rel != "mismatch"
+                and shirt_hits >= 2
+            )
+        )
         veto_code: str | None = None
         review_reason: str | None = None
         if dob_rel == "confirmed_conflict":
@@ -755,7 +777,9 @@ def _aggregate_edges(
             review_reason = "confirmed_dob_conflict"
         elif any_fn_conflict:
             review_reason = "first_name_conflict"
-        elif dob_rel == "day_month_transposition":
+        elif dob_rel == "sofascore_1day_shift" and not corroborated_dob_variant:
+            review_reason = "dob_sofascore_1day_shift"
+        elif dob_rel == "day_month_transposition" and not corroborated_dob_variant:
             review_reason = "dob_day_month_transposition"
         elif not pos_compat and n_matches == 1 and dob_rel != "exact_match":
             review_reason = "gk_position_mismatch"
@@ -846,6 +870,7 @@ def _check_cluster_merge_contradiction(
     cannot_link_pairs: set[tuple[SourceRefKey, SourceRefKey]],
     manual_force_links: set[tuple[SourceRefKey, SourceRefKey]],
     manual_force_splits: set[tuple[SourceRefKey, SourceRefKey]],
+    corroborated_dob_pairs: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
     persisted_eid_by_ref: Mapping[SourceRefKey, str] | None = None,
     persisted_refs_by_eid: Mapping[str, set[SourceRefKey]] | None = None,
     persisted_entity_attrs: Mapping[str, tuple[str | None, str | None]] | None = None,
@@ -944,7 +969,38 @@ def _check_cluster_merge_contradiction(
     if ages_a and ages_b and ages_a != ages_b:
         return "gender_age_group_isolation"
 
-    # 4. Confirmed DOB conflict & day/month transposition across whole clusters
+    # 4. Confirmed DOB conflict, SofaScore +-1d shift & day/month transposition across whole clusters
+    corroborated = corroborated_dob_pairs or set()
+    union_refs = exp_a | exp_b
+
+    def _is_dob_variant_authorized(
+        ka: SourceRefKey,
+        kb: SourceRefKey,
+        pa: PlayerProfileSummary,
+        pb: PlayerProfileSummary,
+    ) -> bool:
+        pair_canon = _canonical_pair(ka, kb)
+        if pair_canon in corroborated or pair_canon in manual_force_links:
+            return True
+        for anchor, target_dob in ((ka, pb.dob), (kb, pa.dob)):
+            if not target_dob:
+                continue
+            for k_sib in union_refs:
+                if k_sib == ka or k_sib == kb:
+                    continue
+                p_sib = profiles.get(k_sib)
+                if not p_sib or p_sib.dob != target_dob:
+                    continue
+                sib_pair = _canonical_pair(anchor, k_sib)
+                if sib_pair in manual_force_splits:
+                    continue
+                if sib_pair in corroborated or sib_pair in manual_force_links:
+                    return True
+                a_eid = eid_map.get(anchor)
+                if a_eid is not None and a_eid == eid_map.get(k_sib):
+                    return True
+        return False
+
     for ka in exp_a:
         pa = profiles.get(ka)
         if not pa:
@@ -963,8 +1019,12 @@ def _check_cluster_merge_contradiction(
             )
             if dob_rel == "confirmed_conflict":
                 return "confirmed_dob_conflict"
+            if dob_rel == "sofascore_1day_shift":
+                if not _is_dob_variant_authorized(ka, kb, pa, pb):
+                    return "dob_sofascore_1day_shift"
             if dob_rel == "day_month_transposition":
-                return "dob_day_month_transposition"
+                if not _is_dob_variant_authorized(ka, kb, pa, pb):
+                    return "dob_day_month_transposition"
 
     return None
 
@@ -994,6 +1054,11 @@ def cluster_players_commit_late(
     cl_pairs = cannot_link_pairs or set()
     force_links = manual_force_links or set()
     force_splits = manual_force_splits or set()
+    corroborated_dob_pairs: set[tuple[SourceRefKey, SourceRefKey]] = {
+        _canonical_pair(e.left_key, e.right_key)
+        for e in accepted_edges
+        if e.dob_relation in ("sofascore_1day_shift", "day_month_transposition")
+    }
 
     nodes = sorted({k for k in all_nodes if is_global_player_ref(k)})
     owner: dict[SourceRefKey, SourceRefKey] = {k: k for k in nodes}
@@ -1039,6 +1104,7 @@ def cluster_players_commit_late(
             cannot_link_pairs=cl_pairs,
             manual_force_links=force_links,
             manual_force_splits=force_splits,
+            corroborated_dob_pairs=corroborated_dob_pairs,
             persisted_eid_by_ref=persisted_eid_by_ref,
             persisted_refs_by_eid=persisted_refs_by_eid,
             persisted_entity_attrs=persisted_entity_attrs,
@@ -1166,6 +1232,7 @@ def verify_player_invariants(
     manual_force_links: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
     preexisting_eid_by_ref: Mapping[SourceRefKey, str] | None = None,
     drift_pairs_out: list[tuple[SourceRefKey, SourceRefKey]] | None = None,
+    cannot_link_drift_pairs_out: list[tuple[SourceRefKey, SourceRefKey, str]] | None = None,
 ) -> dict[str, Any]:
     """Verify P2 hard invariants over persisted player clusters in IdentityStore."""
     force_links = manual_force_links or set()
@@ -1194,6 +1261,7 @@ def verify_player_invariants(
     missing_decisions = sum(1 for r in rows if str(r[5]) not in existing_decisions)
 
     cannot_link_violations = 0
+    preexisting_cannot_link_drift = 0
     gender_age_violations = 0
     confirmed_dob_violations = 0
     preexisting_dob_drift = 0
@@ -1214,9 +1282,21 @@ def verify_player_invariants(
                     if _canonical_pair(ki, kj) not in force_links:
                         same_source_dup_violations += 1
                 if ai and aj:
-                    for mid in set(ai) & set(aj):
-                        if same_namespace(ki, kj) or _is_opposing_team_buckets(ai[mid], aj[mid]):
-                            cannot_link_violations += 1
+                    for mid in sorted(set(ai) & set(aj)):
+                        is_same_ns = same_namespace(ki, kj)
+                        if is_same_ns or _is_opposing_team_buckets(ai[mid], aj[mid]):
+                            if (
+                                not is_same_ns
+                                and preexisting_eid_by_ref is not None
+                                and preexisting_eid_by_ref.get(ki) == _eid
+                                and preexisting_eid_by_ref.get(kj) == _eid
+                            ):
+                                preexisting_cannot_link_drift += 1
+                                if cannot_link_drift_pairs_out is not None:
+                                    cannot_link_drift_pairs_out.append((ki, kj, mid))
+                                break
+                            else:
+                                cannot_link_violations += 1
                 if pi and pj:
                     gi = (pi.gender or "").strip().lower()
                     gj = (pj.gender or "").strip().lower()
@@ -1303,6 +1383,7 @@ def verify_player_invariants(
         "missing_decision_ids": missing_decisions,
         "missing_evidence_rows": int(ev_rows),
         "cannot_link_violations": cannot_link_violations,
+        "preexisting_cannot_link_drift": preexisting_cannot_link_drift,
         "gender_age_violations": gender_age_violations,
         "confirmed_dob_violations": confirmed_dob_violations,
         "preexisting_dob_drift": preexisting_dob_drift,
@@ -1611,6 +1692,11 @@ def run_player_resolution(
 
         # Route borderline, vetoed, and broken commit-late edges into review_item (deduped for 0-diff replay)
         for edge in review_edges:
+            if (
+                player_eid_by_ref.get(edge.left_key) is not None
+                and player_eid_by_ref.get(edge.left_key) == player_eid_by_ref.get(edge.right_key)
+            ):
+                continue
             if _record_conflict_and_review(
                 store,
                 run_id=run_id,
@@ -1695,6 +1781,7 @@ def run_player_resolution(
         store._buffer = None
 
     preexisting_dob_drift_pairs: list[tuple[SourceRefKey, SourceRefKey]] = []
+    preexisting_cannot_link_drift_pairs: list[tuple[SourceRefKey, SourceRefKey, str]] = []
     invariants = (
         verify_player_invariants(
             store,
@@ -1703,6 +1790,7 @@ def run_player_resolution(
             manual_force_links=manual_force_links,
             preexisting_eid_by_ref=persisted_eid_by_ref,
             drift_pairs_out=preexisting_dob_drift_pairs,
+            cannot_link_drift_pairs_out=preexisting_cannot_link_drift_pairs,
         )
         if verify_invariants
         else {}
@@ -1735,6 +1823,31 @@ def run_player_resolution(
                 "right_dob_field": pj.dob_source_field if pj else None,
             },
             priority=25,
+        ):
+            reviews_created += 1
+
+    for ki, kj, sample_mid in preexisting_cannot_link_drift_pairs:
+        pi = merged_profiles.get(ki)
+        pj = merged_profiles.get(kj)
+        if _record_conflict_and_review(
+            store,
+            run_id=run_id,
+            queue="player",
+            entity_type=EntityType.PLAYER,
+            reason_code="persisted_cannot_link_drift",
+            left_key=ki,
+            right_key=kj,
+            stratum="top_leagues",
+            raw_score=0.0,
+            veto_code="cannot_link_same_match",
+            evidence_source="persisted_profile_audit",
+            evidence_type="persisted_cannot_link_drift",
+            details={
+                "left_name": pi.canonical_name if pi else ki.source_id,
+                "right_name": pj.canonical_name if pj else kj.source_id,
+                "sample_match_id": sample_mid,
+            },
+            priority=20,
         ):
             reviews_created += 1
 

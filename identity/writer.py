@@ -728,7 +728,7 @@ class IdentityIcebergWriter:
         identity_version: str,
         input_manifest: InputSliceManifest | None = None,
         policy_version: str = "2026-12-26.1",
-        algorithm_version: str = "identity-p4b-0.2.0",
+        algorithm_version: str = "identity-p4b-0.3.0",
     ) -> PublishSummary:
         """Publish all 13 data tables and commit a unified identity_manifest snapshot last.
 

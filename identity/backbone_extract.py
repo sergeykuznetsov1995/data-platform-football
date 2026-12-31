@@ -26,6 +26,8 @@ from identity.backbone_models import (
     MatchInput,
     SeasonInput,
     TeamInput,
+    normalize_espn_scores,
+    normalize_sofascore_scores,
 )
 from identity.snapshot import (
     InputSliceManifest,
@@ -273,7 +275,7 @@ def extract_live_slice(
             rec["season_refs"].add((str(kw["comp_id"]), str(kw["season_id"])))
 
     # 1. SofaScore (men's top/lower/cups/UCL/UEL/youth + Russia in 2025-26 & 2026-27)
-    ss_tids = "('17','8','35','23','34','37','238','18','24','25','44','491','53','54','182','131','7','679','17015','19','21','16','20058','20367','203','204','91','397')"
+    ss_tids = "('17','8','35','23','34','37','238','18','24','25','44','491','53','54','182','131','7','679','17015','19','21','16','20058','20367','203','204','91','397','10783','11402','135','170','172','173','183','185','186','20','202','205','206','207','209','210','213','215','216','217','22','229','239','281','282','29','307','314','326','327','328','329','330','331','335','336','338','339','340','341','345','346','347','36','375','38','39','399','40','445','45','46','465','47','505','511','515','52','65','76','799','80','9','96','98')"
     ss_rows = _query_tuples(
         f"""
         SELECT match_id, source_tournament_id, source_season_id, season_slug, season_name,
@@ -286,8 +288,9 @@ def extract_live_slice(
                home_score_penalties, away_score_penalties,
                status_type, status_description, venue_name
         FROM iceberg.silver.sofascore_matches
-        WHERE bronze_season IN ('2526', '2627')
+        WHERE bronze_season IN ('2025', '2026', '2526', '2627')
           AND source_tournament_id IN {ss_tids}
+          AND CAST(match_date AS DATE) >= DATE '2025-03-01'
           {date_cond_ss}
         """,
         [
@@ -323,8 +326,9 @@ def extract_live_slice(
                 "start_date": None, "end_date": None,
                 "is_duplicate_edition": False, "duplicate_of": None,
             })
-        hs_reg = r["hs_nt"] if r["hs_nt"] is not None else (r["hs_cur"] if (r["sdesc"] or "") == "Ended" else None)
-        as_reg = r["as_nt"] if r["as_nt"] is not None else (r["as_cur"] if (r["sdesc"] or "") == "Ended" else None)
+        hs_reg, as_reg, hs_et_cum, as_et_cum = normalize_sofascore_scores(
+            r["hs_nt"], r["as_nt"], r["hs_cur"], r["as_cur"], r["hs_et"], r["as_et"], r["sdesc"]
+        )
         _add_team("sofascore", r["hid"], r["hname"], comp_id=tid, season_id=sid, gender_raw=r["hgender"])
         _add_team("sofascore", r["aid"], r["aname"], comp_id=tid, season_id=sid, gender_raw=r["hgender"])
         matches.append({
@@ -333,8 +337,8 @@ def extract_live_slice(
             "home_team_id": r["hid"], "home_team_name": r["hname"],
             "away_team_id": r["aid"], "away_team_name": r["aname"],
             "match_date_utc": str(r["match_date"])[:10], "kickoff_utc": r["kickoff"],
-            "home_score_regular": _to_int(hs_reg), "away_score_regular": _to_int(as_reg),
-            "home_score_extra_time": _to_int(r["hs_et"]), "away_score_extra_time": _to_int(r["as_et"]),
+            "home_score_regular": hs_reg, "away_score_regular": as_reg,
+            "home_score_extra_time": hs_et_cum, "away_score_extra_time": as_et_cum,
             "home_score_penalties": _to_int(r["hs_pen"]), "away_score_penalties": _to_int(r["as_pen"]),
             "raw_status": r["stype"], "raw_status_detail": r["sdesc"], "score_raw": None,
             "is_postponed_flag": False, "is_completed_flag": None, "is_neutral_venue": False,
@@ -365,7 +369,7 @@ def extract_live_slice(
                 teams_map[key]["country_raw"] = r["cc3"]
 
     # 2. FotMob (competitions + split seasons + matches across men's top/lower/youth/cups/friendlies + Russia)
-    fm_cids = "('47','87','54','55','53','57','61','48','108','109','146','208','86','140','110','111','42','73','10216','132','133','489','114','288','112','10282','63','9333','338','193','195')"
+    fm_cids = "('47','87','54','55','53','57','61','48','108','109','146','208','86','140','110','111','42','73','10216','132','133','489','114','288','112','10282','63','9333','338','193','195','10195','10215','10611','10613','10615','117','119','122','123','124','125','134','135','137','138','139','141','145','149','151','163','164','165','166','168','171','179','180','181','182','183','185','186','187','188','196','197','198','200','203','206','207','209','222','235','237','239','242','252','253','254','264','266','275','278','38','40','41','46','58','59','60','64','67','68','69','71','74','85','8815','8924','8935','8970','9081','9195','9666','9734')"
     fm_comp_rows = _query_tuples(
         f"""
         SELECT competition_id, competition_name, country_code, gender, competition_type, age_group
@@ -464,21 +468,22 @@ def extract_live_slice(
         })
 
     # 3. WhoScored (all pilot Silver rows + schedule dates)
+    ws_cids = "('ENG-Premier League','FRA-Ligue 1','WS-252-7')"
     ws_comp_rows = _query_tuples(
-        """
+        f"""
         SELECT competition_id, region_code, tournament_name
         FROM iceberg.silver.whoscored_competitions
-        WHERE competition_id = 'ENG-Premier League'
+        WHERE competition_id IN {ws_cids}
         """,
         ["cid", "rc", "tname"],
     )
     for r in ws_comp_rows:
         comps.append({
             "source_system": "whoscored", "source_competition_id": r["cid"],
-            "competition_name": r["tname"] or r["cid"], "country_raw": r["rc"] or "ENG",
+            "competition_name": r["tname"] or r["cid"], "country_raw": r["rc"],
             "gender_raw": "male", "age_group_raw": "senior",
-            "competition_type_raw": "league", "tier_raw": 1,
-            "canonical_competition_id_hint": "ENG-Premier League", "is_youth_by_name": False,
+            "competition_type_raw": "league", "tier_raw": None,
+            "canonical_competition_id_hint": r["cid"], "is_youth_by_name": False,
         })
     ws_sched_rows = _query_tuples(
         """
@@ -503,6 +508,8 @@ def extract_live_slice(
         if not mdate:
             continue
         md = str(mdate)[:10]
+        if md < "2025-03-01":
+            continue
         if date_cutoff and md > date_cutoff:
             continue
         cid = r["league"] or "ENG-Premier League"
@@ -533,11 +540,11 @@ def extract_live_slice(
             "is_duplicate_edition": False, "duplicate_of": None,
             "season_year": None, "season_slug": r["season"], "parent_season_key": None,
             "gender_raw": "male", "age_group_raw": "senior", "competition_type_raw": "league",
-            "competition_name": cid, "tier_raw": 1, "venue_name": r["venue"],
+            "competition_name": cid, "tier_raw": None, "venue_name": r["venue"],
         })
 
     # 4. ESPN (top/lower/cups/UCL/UEL/WC/Nations/Russia in 2025-2026)
-    espn_slugs = "('eng.1','esp.1','ger.1','ita.1','fra.1','ned.1','por.1','eng.2','eng.3','eng.4','ger.2','ita.2','esp.2','fra.2','uefa.champions','uefa.europa','uefa.europa.conf','eng.fa','eng.league_cup','esp.copa_del_rey','ger.dfb_pokal','ita.coppa_italia','fra.coupe_de_france','fifa.worldq.uefa','uefa.nations','rus.1','rus.1.promotion.relegation')"
+    espn_slugs = "('eng.1','esp.1','ger.1','ita.1','fra.1','ned.1','por.1','eng.2','eng.3','eng.4','ger.2','ita.2','esp.2','fra.2','uefa.champions','uefa.europa','uefa.europa.conf','eng.fa','eng.league_cup','esp.copa_del_rey','ger.dfb_pokal','ita.coppa_italia','fra.coupe_de_france','fifa.worldq.uefa','uefa.nations','rus.1','rus.1.promotion.relegation','aut.1','bel.1','bel.promotion.relegation','den.1','eng.5','eng.charity','esp.super_cup','fra.1.promotion.relegation','fra.super_cup','ger.2.promotion.relegation','ger.playoff.relegation','ger.super_cup','gre.1','ita.super_cup','ned.cup','ned.playoff.relegation','ned.supercup','nor.1','nor.1.promotion.relegation','por.1.promotion.relegation','por.taca.portugal','sco.1','sco.1.promotion.relegation','sco.2','sco.challenge','sco.cis','sco.tennents','swe.1','swe.1.promotion.relegation','tur.1','uefa.champions_qual','uefa.europa.conf_qual','uefa.europa_qual','uefa.super_cup')"
     espn_rows = _query_tuples(
         f"""
         SELECT event_id, competition_slug, season_year, season_slug,
@@ -584,14 +591,17 @@ def extract_live_slice(
             })
         _add_team("espn", r["hid"], r["hname"], comp_id=slug, season_id=sid)
         _add_team("espn", r["aid"], r["aname"], comp_id=slug, season_id=sid)
+        es_hs_reg, es_as_reg, es_hs_et, es_as_et = normalize_espn_scores(
+            r["hs"], r["as"], r["hset"], r["aset"], r["status"]
+        )
         matches.append({
             "source_system": "espn", "source_match_id": r["eid"],
             "source_competition_id": slug, "source_season_id": sid,
             "home_team_id": r["hid"], "home_team_name": r["hname"],
             "away_team_id": r["aid"], "away_team_name": r["aname"],
             "match_date_utc": str(r["mdate"])[:10], "kickoff_utc": r["kickoff"],
-            "home_score_regular": _to_int(r["hs"]), "away_score_regular": _to_int(r["as"]),
-            "home_score_extra_time": _to_int(r["hset"]), "away_score_extra_time": _to_int(r["aset"]),
+            "home_score_regular": es_hs_reg, "away_score_regular": es_as_reg,
+            "home_score_extra_time": es_hs_et, "away_score_extra_time": es_as_et,
             "home_score_penalties": None, "away_score_penalties": None,
             "raw_status": r["status"], "raw_status_detail": None, "score_raw": None,
             "is_postponed_flag": False, "is_completed_flag": None, "is_neutral_venue": False,
@@ -602,7 +612,7 @@ def extract_live_slice(
         })
 
     # 5. FBref (top/lower/youth/UCL/UEL/WCQ/Russia in 2526 & 2627 + Big5 aggregate metadata)
-    fb_cids = "('9','12','20','11','13','23','32','10','15','16','33','18','17','60','51','8','19','882','514','852','850','851','1','6','Big5','30')"
+    fb_cids = "('9','12','20','11','13','23','32','10','15','16','33','18','17','60','51','8','19','882','514','852','850','851','1','6','Big5','30','122','26','27','28','29','34','36','37','40','48','50','518','521','529','54','56','569','57','59','602','604','606','612','63','646','66','677','69','690','72')"
     fb_comp_rows = _query_tuples(
         f"""
         SELECT DISTINCT source_competition_id, league, competition_name, is_youth_by_name
@@ -629,8 +639,9 @@ def extract_live_slice(
                match_date, home_team_id, home_team, away_team_id, away_team,
                home_goals, away_goals, score_raw, is_completed, is_youth_by_name, venue
         FROM iceberg.silver.fbref_matches
-        WHERE season IN ('2526', '2627')
+        WHERE season IN ('2025', '2026', '2526', '2627')
           AND source_competition_id IN {fb_cids}
+          AND CAST(match_date AS DATE) >= DATE '2025-03-01'
           {date_cond_fb}
         """,
         [
@@ -678,7 +689,7 @@ def extract_live_slice(
         })
 
     # 6. Transfermarkt competitions, editions & clubs (context via squad_memberships; NO TM players)
-    tm_cids = "('GB1','ES1','L1','IT1','FR1','NL1','PO1','GB2','GB3','GB4','L2','L3','IT2','ES2','FR2','NL2','CL','EL','UCOL','FAC','CGB','GB21','WM26','RU1','RUSR','RU2','RUP','RUSS')"
+    tm_cids = "('GB1','ES1','L1','IT1','FR1','NL1','PO1','GB2','GB3','GB4','L2','L3','IT2','ES2','FR2','NL2','CL','EL','UCOL','FAC','CGB','GB21','WM26','RU1','RUSR','RU2','RUP','RUSS','A1','A2','BE1','BE2','BESC','BPO4','C1','C2','CCB','CDR','CIT','CLQ','CNAT','DFB','DFL','DK1','DK2','DK3O','DKP','ECLQ','ELQ','FR3','FRC','FRCH','FRR1','GBCS','GR1','GRP','GRS2','KR1','KRC','L1PO','L2PO','NLP','NLSC','NO1','NO2','NOPO','NTD','OFB','PL1','PL2','PL2L','PLSC','PO2','POCP','PON2','POPO','POPU','POSU','PTRL','RESE','RTIP','SC1','SC2','SC3','SC4','SCC','SCI','SCP','SCPA','SE1','SE2','SEC','SER1','SERP','SFA','SSC','TR1','TR2','TRP','TRS','TS1','TS2','TSP','UNLA','USC')"
     tm_comp_rows = _query_tuples(
         f"""
         SELECT competition_id, name, country, competition_type, gender, team_type, age_category, canonical_competition_id
