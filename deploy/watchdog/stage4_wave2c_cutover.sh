@@ -367,15 +367,167 @@ query_fotmob_busy() {
   echo "$out"
 }
 
+sync_tree_live() {
+  local src="$1" dst="$2" mode="$3"
+  python3 - "$src" "$dst" "$mode" <<'PY'
+import os
+import shutil
+import stat
+import sys
+
+src_root, dst_root, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+if mode not in {"skip_existing", "update_changed", "update_and_prune"}:
+    raise SystemExit(f"ERROR: invalid sync_tree_live mode: {mode}")
+
+pid = os.getpid()
+seq = 0
+
+
+def is_transient(name: str) -> bool:
+    return ".tmp" in name or name.endswith("~") or name.startswith(".w2csync-")
+
+
+def safe_chown(path: str, uid: int, gid: int, *, follow_symlinks: bool = True) -> None:
+    try:
+        os.chown(path, uid, gid, follow_symlinks=follow_symlinks)
+    except OSError:
+        pass
+
+
+def copy_file_atomic(src_path: str, dst_path: str, src_st: os.stat_result) -> None:
+    global seq
+    seq += 1
+    parent = os.path.dirname(dst_path)
+    tmp_path = os.path.join(parent, f".w2csync-{pid}-{seq}")
+    try:
+        with open(src_path, "rb") as rf, open(tmp_path, "wb") as wf:
+            shutil.copyfileobj(rf, wf, length=1024 * 1024)
+        os.chmod(tmp_path, stat.S_IMODE(src_st.st_mode))
+        os.utime(tmp_path, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
+        safe_chown(tmp_path, src_st.st_uid, src_st.st_gid)
+        os.replace(tmp_path, dst_path)
+    except FileNotFoundError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def sync_dir(src_dir: str, dst_dir: str) -> None:
+    os.makedirs(dst_dir, exist_ok=True)
+    try:
+        src_dir_st = os.lstat(src_dir)
+    except FileNotFoundError:
+        return
+    try:
+        entries = list(os.scandir(src_dir))
+    except FileNotFoundError:
+        return
+
+    seen: set[str] = set()
+    for entry in entries:
+        name = entry.name
+        if is_transient(name):
+            continue
+        src_path = os.path.join(src_dir, name)
+        dst_path = os.path.join(dst_dir, name)
+        try:
+            st = os.lstat(src_path)
+        except FileNotFoundError:
+            continue
+
+        if stat.S_ISDIR(st.st_mode):
+            seen.add(name)
+            sync_dir(src_path, dst_path)
+        elif stat.S_ISLNK(st.st_mode):
+            seen.add(name)
+            try:
+                target = os.readlink(src_path)
+            except FileNotFoundError:
+                continue
+            try:
+                dst_st = os.lstat(dst_path)
+                if stat.S_ISLNK(dst_st.st_mode) and os.readlink(dst_path) == target:
+                    continue
+                if stat.S_ISDIR(dst_st.st_mode):
+                    shutil.rmtree(dst_path)
+                else:
+                    os.unlink(dst_path)
+            except FileNotFoundError:
+                pass
+            global seq
+            seq += 1
+            tmp_link = os.path.join(dst_dir, f".w2csync-{pid}-{seq}")
+            try:
+                os.symlink(target, tmp_link)
+                safe_chown(tmp_link, st.st_uid, st.st_gid, follow_symlinks=False)
+                os.replace(tmp_link, dst_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_link)
+                except OSError:
+                    pass
+                raise
+        elif stat.S_ISREG(st.st_mode):
+            seen.add(name)
+            need_copy = True
+            try:
+                dst_st = os.lstat(dst_path)
+                if stat.S_ISREG(dst_st.st_mode) and (
+                    dst_st.st_size == st.st_size and dst_st.st_mtime_ns == st.st_mtime_ns
+                ):
+                    need_copy = False
+                elif stat.S_ISDIR(dst_st.st_mode):
+                    shutil.rmtree(dst_path)
+            except FileNotFoundError:
+                pass
+            if need_copy:
+                copy_file_atomic(src_path, dst_path, st)
+
+    if mode == "update_and_prune":
+        for dst_entry in list(os.scandir(dst_dir)):
+            dname = dst_entry.name
+            if is_transient(dname) or (dname not in seen and not dname.endswith(".lock")):
+                dpath = os.path.join(dst_dir, dname)
+                try:
+                    dst_st = os.lstat(dpath)
+                    if stat.S_ISDIR(dst_st.st_mode) and not stat.S_ISLNK(dst_st.st_mode):
+                        shutil.rmtree(dpath)
+                    else:
+                        os.unlink(dpath)
+                except FileNotFoundError:
+                    pass
+
+    try:
+        os.chmod(dst_dir, stat.S_IMODE(src_dir_st.st_mode))
+    except OSError:
+        pass
+    safe_chown(dst_dir, src_dir_st.st_uid, src_dir_st.st_gid)
+
+
+sync_dir(src_root, dst_root)
+PY
+}
+
 check_sofascore_window_open() {
-  local hhmm="${NOW_UTC_HHMM:-$(date -u +%H%M)}"
+  local hhmm="${NOW_UTC_HHMM:-$(date -u +%H%M)}" daily_paused
   if [[ ! "$hhmm" =~ ^[0-9]{4}$ ]]; then
     echo "ERROR: invalid NOW_UTC_HHMM=$hhmm" >&2
     exit 2
   fi
   if [ "$((10#$hhmm))" -ge 1355 ] && [ "$((10#$hhmm))" -le 1535 ]; then
-    echo "ERROR: refusing SofaScore cutover inside daily window 13:55-15:35 UTC (now=$hhmm UTC)" >&2
-    exit 1
+    daily_paused=$(ss_psql "SELECT is_paused FROM dag WHERE dag_id='dag_ingest_sofascore';" 2>/dev/null || true)
+    if [ "$daily_paused" != "t" ]; then
+      echo "ERROR: refusing SofaScore cutover inside daily window 13:55-15:35 UTC (now=$hhmm UTC, dag_ingest_sofascore is_paused=${daily_paused:-unknown})" >&2
+      exit 1
+    fi
+    echo "[$(date -u +%FT%TZ)] daily window check: dag_ingest_sofascore is paused (t), proceeding"
   fi
 }
 
@@ -665,13 +817,15 @@ apply_sofascore_mode() {
 
   # Stage online pre-copy while legacy tasks continue finishing.
   : > "$bk/precopy.stamp"
+  echo "[$(date -u +%FT%TZ)] starting SofaScore online pre-copy to $NEW_SS_RUNTIME"
   if [ -d "$LEGACY_SS_RUNTIME" ] && [ "$LEGACY_SS_RUNTIME" != "$NEW_SS_RUNTIME" ]; then
     for sub in artifacts auto-deliver legacy-scraper-venv gateway-state gateway-state-history gateway-state-players all-men; do
       if [ -d "$LEGACY_SS_RUNTIME/$sub" ]; then
-        cp -a --update=none "$LEGACY_SS_RUNTIME/$sub"/. "$NEW_SS_RUNTIME/$sub"/
+        sync_tree_live "$LEGACY_SS_RUNTIME/$sub" "$NEW_SS_RUNTIME/$sub" skip_existing
       fi
     done
   fi
+  echo "[$(date -u +%FT%TZ)] SofaScore online pre-copy done"
 
   src_pool=$(read_env_key "$SS_ENV_FILE" SOFASCORE_PROXY_POOL_FILE)
   src_pool="${src_pool:-$LEGACY_SS_RUNTIME/proxys.txt}"
@@ -724,6 +878,7 @@ apply_sofascore_mode() {
 
   # Always snapshot pre-drain DAG pauses; drain only if busy.
   if [ "$busy" != "0" ]; then
+    echo "[$(date -u +%FT%TZ)] draining SofaScore active runs/tasks (busy=$busy)"
     drain_sofascore_for_cutover "$bk" "$old_release" "$refresh_slots" "$hist_slots" "$players_slots"
   else
     : > "$bk/sofascore_pre_pauses.tsv"
@@ -740,28 +895,21 @@ apply_sofascore_mode() {
   fi
 
   # Idle delta-sync before repinning env.
+  echo "[$(date -u +%FT%TZ)] starting SofaScore post-drain delta-sync"
   if [ -d "$LEGACY_SS_RUNTIME" ] && [ "$LEGACY_SS_RUNTIME" != "$NEW_SS_RUNTIME" ]; then
     for sub in gateway-state gateway-state-history gateway-state-players auto-deliver; do
       if [ -d "$LEGACY_SS_RUNTIME/$sub" ]; then
-        cp -af "$LEGACY_SS_RUNTIME/$sub"/. "$NEW_SS_RUNTIME/$sub"/
+        sync_tree_live "$LEGACY_SS_RUNTIME/$sub" "$NEW_SS_RUNTIME/$sub" update_and_prune
       fi
     done
     if [ -d "$LEGACY_SS_RUNTIME/artifacts" ]; then
-      cp -a --update=none "$LEGACY_SS_RUNTIME/artifacts"/. "$NEW_SS_RUNTIME/artifacts"/
+      sync_tree_live "$LEGACY_SS_RUNTIME/artifacts" "$NEW_SS_RUNTIME/artifacts" skip_existing
     fi
     if [ -d "$LEGACY_SS_RUNTIME/all-men" ]; then
-      for topf in "$LEGACY_SS_RUNTIME"/all-men/*.json "$LEGACY_SS_RUNTIME"/all-men/*.lock "$LEGACY_SS_RUNTIME"/all-men/*.log; do
-        [ -f "$topf" ] && cp -af "$topf" "$NEW_SS_RUNTIME/all-men/$(basename "$topf")"
-      done
-      if [ -n "$(find "$LEGACY_SS_RUNTIME/all-men" -newer "$bk/precopy.stamp" \( -type d -o -type f -o -type l \) -print -quit 2>/dev/null)" ]; then
-        (
-          cd "$LEGACY_SS_RUNTIME/all-men"
-          find . -newer "$bk/precopy.stamp" \( -type d -o -type f -o -type l \) -print0 \
-            | tar --null --no-recursion --files-from=- -cf -
-        ) | tar -xf - -C "$NEW_SS_RUNTIME/all-men"
-      fi
+      sync_tree_live "$LEGACY_SS_RUNTIME/all-men" "$NEW_SS_RUNTIME/all-men" update_changed
     fi
   fi
+  echo "[$(date -u +%FT%TZ)] SofaScore post-drain delta-sync done"
 
   # Enforce sofascore_runtime_preflight.py invariants on migrated tree.
   chmod 0755 "$NEW_SS_RUNTIME" "$NEW_SS_RUNTIME/artifacts" "$NEW_SS_RUNTIME/legacy-scraper-venv"
@@ -824,6 +972,7 @@ apply_sofascore_mode() {
   # Close legacy deploy.lock fd before deploy.sh acquires new $NEW_SS_RUNTIME/deploy.lock.
   exec 9>&- || true
   SS_DEPLOY_STARTED=1
+  echo "[$(date -u +%FT%TZ)] running $new_release/deploy/sofascore/deploy.sh"
   SOFASCORE_ENV_FILE="$SS_ENV_FILE" bash "$new_release/deploy/sofascore/deploy.sh" "$new_release" "$old_release"
   SS_POOL_DRAINED=0
 
@@ -1021,7 +1170,7 @@ apply_fotmob_mode() {
   fi
   mkdir -p "$NEW_FM_WORKTREE/logs"
   if [ -d "$LEGACY_FM_WORKTREE/logs" ] && [ "$LEGACY_FM_WORKTREE" != "$NEW_FM_WORKTREE" ]; then
-    cp -a --update=none "$LEGACY_FM_WORKTREE/logs"/. "$NEW_FM_WORKTREE/logs"/
+    sync_tree_live "$LEGACY_FM_WORKTREE/logs" "$NEW_FM_WORKTREE/logs" skip_existing
   fi
   chmod 0750 "$NEW_FM_WORKTREE/logs"
   chown 50000:0 "$NEW_FM_WORKTREE/logs" 2>/dev/null || true
@@ -1036,7 +1185,7 @@ apply_fotmob_mode() {
 
   if [ -d "$LEGACY_FM_CAMPAIGN" ] && [ "$LEGACY_FM_CAMPAIGN" != "$NEW_FM_CAMPAIGN" ]; then
     mkdir -p "$NEW_FM_CAMPAIGN"
-    cp -a --update=none "$LEGACY_FM_CAMPAIGN"/. "$NEW_FM_CAMPAIGN"/
+    sync_tree_live "$LEGACY_FM_CAMPAIGN" "$NEW_FM_CAMPAIGN" skip_existing
     if [ -f "$NEW_FM_CAMPAIGN/driver.sh" ]; then
       python3 - "$NEW_FM_CAMPAIGN/driver.sh" "$LEGACY_FM_CAMPAIGN" "$NEW_FM_CAMPAIGN" "$LEGACY_FM_WORKTREE" "$NEW_FM_WORKTREE" <<'PY'
 import sys
