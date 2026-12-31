@@ -1675,7 +1675,6 @@ class TestDeletePartitionCompaction:
 
         assert len(HIGH_CHURN_BRONZE) == len(set(HIGH_CHURN_BRONZE))
         for table in (
-            "fotmob_c1_inputs",
             "fbref_schedule",
             "fbref_table_cells",
             "sofascore_schedule",
@@ -1759,7 +1758,7 @@ class TestDeletePartitionCompaction:
         cand = maintenance._probe_delete_partition_candidates(
             c1,
             schema="bronze",
-            table="fotmob_c1_inputs",
+            table="espn_match",
             max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
         )
         assert cand is not None
@@ -1913,7 +1912,7 @@ class TestDeletePartitionCompaction:
         skipped = maintenance._compact_partition_with_deletes(
             _BoundsConn([(5, 1025)]),
             schema="bronze",
-            table="fotmob_c1_inputs",
+            table="espn_match",
             candidate=candidate,
             max_input_bytes=8 * 1024**3,
             max_files=50,
@@ -1925,7 +1924,7 @@ class TestDeletePartitionCompaction:
         skipped_files = maintenance._compact_partition_with_deletes(
             _BoundsConn([(6, 1024)]),
             schema="bronze",
-            table="fotmob_c1_inputs",
+            table="espn_match",
             candidate=candidate,
             max_input_bytes=8 * 1024**3,
             max_files=50,
@@ -1937,7 +1936,7 @@ class TestDeletePartitionCompaction:
         res = maintenance._compact_partition_with_deletes(
             _BoundsConn([(5, 1024)]),
             schema="bronze",
-            table="fotmob_c1_inputs",
+            table="espn_match",
             candidate=candidate,
             max_input_bytes=8 * 1024**3,
             max_files=50,

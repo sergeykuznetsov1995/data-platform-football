@@ -6,17 +6,13 @@ canary и шаг `activate` не используются): ни `FOTMOB_DEPLOYM
 `FOTMOB_SHARED_DEPLOYMENT_REPORT_PATH` в контейнере не заданы, поэтому
 `fotmob_ceremony_configured()` возвращает `False`.
 
-В DagBag изолята присутствуют ровно **7 DAG** (`[ "$parsed" = 7 ]` в `b6_deliver.sh`):
+В DagBag изолята присутствуют ровно **2 DAG** (`[ "$parsed" = 2 ]` в `b6_deliver.sh`;
+4 legacy DAG и `dag_refresh_fotmob_c1` выведены на Этапе 3):
 
 | DAG | Расписание | Штатное состояние | Роль |
 |---|---|---|---|
-| `dag_orchestrate_fotmob` | `*/5 * * * *` | `unpaused` | Единственный автоматический владелец полос `daily`, `refresh`, `backfill` |
+| `dag_orchestrate_fotmob` | `*/5 * * * *` | `unpaused` | Единственный автоматический владелец полос `daily`, `players`, `heatmaps`, `refresh`, `backfill`, `transfers` |
 | `dag_ingest_fotmob` | `None` | `unpaused` | Исполнитель волн сбора (триггерится оркестратором) |
-| `dag_refresh_fotmob_c1` | `15 * * * *` | `unpaused` | Часовое инкрементальное обновление `fotmob_c1_inputs` (#1896) |
-| `dag_trigger_fotmob_daily` | `None` | `paused` | Legacy-триггер (не включать) |
-| `dag_refresh_fotmob` | `None` | `paused` | Legacy-refresh (не включать) |
-| `dag_backfill_fotmob` | `None` | `paused` | Legacy-backfill (не включать) |
-| `dag_collect_fotmob_players` | `@daily` | `paused` | Legacy-коллектор карточек игроков (не включать) |
 
 ## Где что лежит
 
@@ -254,9 +250,8 @@ docker exec fotmob-airflow-metadb psql -U airflow -d airflow -c \
 docker exec fotmob-airflow-metadb psql -U airflow -d airflow -At -c "SELECT count(*) FROM import_error"
 ```
 
-Приёмка: 8 строк (7 fotmob-дагов, включая `dag_collect_fotmob_players` с 25.08, + неактивный
-легаси `dag_accept_fbref_bronze`), у всех семи `has_import_errors=f` и `reparsed=t`,
-`import_error=0`, иноды маунтов не изменились.
+Приёмка: 2 активных fotmob-дага (`dag_orchestrate_fotmob`, `dag_ingest_fotmob`), у обоих
+`has_import_errors=f` и `reparsed=t`, `import_error=0`, иноды маунтов не изменились.
 
 После `unpause` проверять **данными**, а не кодом выхода:
 

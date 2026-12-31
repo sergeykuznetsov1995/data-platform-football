@@ -205,7 +205,6 @@ HIGH_CHURN_BRONZE: Tuple[str, ...] = (
     "understat_team_match_stats",
     "matchhistory_results",  # #307: was matchhistory_games (legacy table dropped)
     *FOTMOB_NATIVE_HIGH_CHURN,
-    "fotmob_c1_inputs",
     "sofascore_schedule",
     "sofascore_events",
     "sofascore_incidents",

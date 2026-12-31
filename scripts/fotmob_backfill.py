@@ -105,10 +105,6 @@ PLAYER_COLLECTOR_DAG_ID = "dag_collect_fotmob_players"
 DAGS = (
     AUTOMATIC_OWNER_DAG_ID,
     INGEST_DAG_ID,
-    DAILY_DAG_ID,
-    REFRESH_DAG_ID,
-    BACKFILL_DAG_ID,
-    PLAYER_COLLECTOR_DAG_ID,
 )
 AUTOMATIC_CANARY_MODE = "automatic-canary"
 MODES = frozenset({"backfill", "replay", AUTOMATIC_CANARY_MODE})

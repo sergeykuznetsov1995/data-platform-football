@@ -208,9 +208,9 @@ done
 
 parse_left=${PARSE_WAIT:-300}
 while :; do
-  parsed=$(docker exec "$METADB" psql -X -U airflow -d airflow -tA -c "SELECT count(*) FROM dag WHERE dag_id IN ('dag_ingest_fotmob','dag_orchestrate_fotmob','dag_collect_fotmob_players','dag_refresh_fotmob','dag_backfill_fotmob','dag_trigger_fotmob_daily','dag_refresh_fotmob_c1') AND is_active AND last_parsed_time > '$DELIVERY_STARTED_AT'::timestamptz;")
-  [ "$parsed" = 7 ] && break
-  [ "$parse_left" -gt 0 ] || die "seven DAGs not parsed after checkout: $parsed"
+  parsed=$(docker exec "$METADB" psql -X -U airflow -d airflow -tA -c "SELECT count(*) FROM dag WHERE dag_id IN ('dag_ingest_fotmob','dag_orchestrate_fotmob') AND is_active AND last_parsed_time > '$DELIVERY_STARTED_AT'::timestamptz;")
+  [ "$parsed" = 2 ] && break
+  [ "$parse_left" -gt 0 ] || die "two DAGs not parsed after checkout: $parsed"
   sleep 20
   parse_left=$((parse_left - 20))
 done
@@ -230,6 +230,8 @@ validate_test_tree
     tests/unit/scripts/test_fotmob_acceptance.py tests/unit/scrapers/test_fotmob_service.py tests/unit/scrapers/test_fotmob_transfer_page_identity.py \
     tests/unit/scrapers/test_fotmob_planner.py tests/unit/scrapers/test_fotmob_repository.py \
     tests/unit/scrapers/test_fotmob_infrastructure_retry.py \
+    tests/unit/scrapers/test_fotmob_heatmap_collector.py \
+    tests/unit/dags/test_fotmob_heatmap_collector_dag.py \
     tests/unit/scripts/test_fotmob_backfill.py tests/unit/scrapers/test_run_fotmob_scraper.py -q
 ) || die "сьют isolated exact-target красный. ОТКАТ: git -C $TREE checkout $ROLLBACK_REF"
 

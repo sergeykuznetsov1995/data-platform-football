@@ -44,13 +44,8 @@ PURGE_RAW_ENV_KEYS = (
     "S3_SECRET_KEY",
 )
 PROJECTION_SOURCES = {
-    "dag_refresh_fotmob_c1.py": "dags/dag_refresh_fotmob_c1.py",
     "dag_orchestrate_fotmob.py": "dags/dag_orchestrate_fotmob.py",
     "dag_ingest_fotmob.py": "dags/dag_ingest_fotmob.py",
-    "dag_trigger_fotmob_daily.py": "dags/dag_trigger_fotmob_daily.py",
-    "dag_refresh_fotmob.py": "dags/dag_refresh_fotmob.py",
-    "dag_backfill_fotmob.py": "dags/dag_backfill_fotmob.py",
-    "dag_collect_fotmob_players.py": "dags/dag_collect_fotmob_players.py",
     ".airflowignore": "deploy/fotmob/.airflowignore",
 }
 PROJECTION_DIRECTORIES = {"utils", "sql", "scripts"}
@@ -59,11 +54,6 @@ SHARED_CONTAINER_EVIDENCE_ROOT = Path("/opt/airflow/fotmob-admission")
 EXPECTED_DAGS = {
     "dag_orchestrate_fotmob",
     "dag_ingest_fotmob",
-    "dag_trigger_fotmob_daily",
-    "dag_refresh_fotmob",
-    "dag_backfill_fotmob",
-    "dag_collect_fotmob_players",
-    "dag_refresh_fotmob_c1",
 }
 SCHEDULE_BOUNDARY_FIELDS = (
     "logical_date",
@@ -98,11 +88,6 @@ SHARED_RUNTIME_SUFFIXES = (
 ISOLATED_DAG_ROOT_PATHS = {
     "dags/dag_orchestrate_fotmob.py",
     "dags/dag_ingest_fotmob.py",
-    "dags/dag_trigger_fotmob_daily.py",
-    "dags/dag_refresh_fotmob.py",
-    "dags/dag_backfill_fotmob.py",
-    "dags/dag_collect_fotmob_players.py",
-    "dags/dag_refresh_fotmob_c1.py",
 }
 ISOLATED_DAG_PREFIXES = (
     "dags/scripts/",
@@ -117,13 +102,8 @@ SHARED_REQUIRED_RUNTIME_PATHS = {
     "dags/.airflowignore",
     "dags/dag_ingest_fotmob.py",
     "dags/dag_orchestrate_fotmob.py",
-    "dags/dag_refresh_fotmob.py",
-    "dags/dag_backfill_fotmob.py",
-    "dags/dag_collect_fotmob_players.py",
-    "dags/dag_refresh_fotmob_c1.py",
     "dags/dag_master_pipeline.py",
     "dags/dag_sofascore_pipeline.py",
-    "dags/dag_trigger_fotmob_daily.py",
     "dags/dag_transform_e3.py",
     "dags/dag_transform_e4.py",
     "dags/scripts/run_fotmob_scraper.py",
@@ -165,11 +145,6 @@ SHARED_STATE_DAGS = {
     "dag_ingest_fotmob",
     "dag_transform_e3",
     "dag_transform_e4",
-    "dag_trigger_fotmob_daily",
-    "dag_refresh_fotmob",
-    "dag_backfill_fotmob",
-    "dag_collect_fotmob_players",
-    "dag_refresh_fotmob_c1",
     "dag_orchestrate_fotmob",
 }
 EXPECTED_SHARED_PAUSE_STATES = {
@@ -196,32 +171,19 @@ SCOPE_OBSERVATIONS_TABLE = "fotmob_competition_scope_observations"
 SCOPE_OBSERVATIONS_CURRENT_VIEW = (
     "fotmob_competition_scope_observations_current"
 )
-LEGACY_OWNER_DAGS = frozenset(
-    {
-        "dag_trigger_fotmob_daily",
-        "dag_refresh_fotmob",
-        "dag_backfill_fotmob",
-        "dag_collect_fotmob_players",
-    }
-)
+LEGACY_OWNER_DAGS: frozenset[str] = frozenset()
 PAUSED_SERVICE_DAGS = frozenset()
 AUTOMATIC_PAUSED_DAGS = LEGACY_OWNER_DAGS | PAUSED_SERVICE_DAGS
 AUTOMATIC_ACTIVE_DAGS = frozenset(
     {
         "dag_orchestrate_fotmob",
         "dag_ingest_fotmob",
-        "dag_refresh_fotmob_c1",
     }
 )
 AUTOMATIC_DAGBAG_DAGS = AUTOMATIC_ACTIVE_DAGS | AUTOMATIC_PAUSED_DAGS
 AUTOMATIC_EXPECTED_SCHEDULES = {
     "dag_orchestrate_fotmob": "*/5 * * * *",
     "dag_ingest_fotmob": "None",
-    "dag_trigger_fotmob_daily": "None",
-    "dag_refresh_fotmob": "None",
-    "dag_backfill_fotmob": "None",
-    "dag_collect_fotmob_players": "@daily",
-    "dag_refresh_fotmob_c1": "15 * * * *",
 }
 AUTOMATIC_LANES = frozenset({"daily", "refresh", "backfill"})
 AUTOMATIC_ADMISSION_MAX_AGE = timedelta(minutes=15)
@@ -346,7 +308,7 @@ def validate_automatic_catalog_admission(
         or writer_snapshot.get("active_runs") != {}
     ):
         raise RuntimeBindingError(
-            "automatic writer snapshot is not one atomic paused seven-DAG view"
+            "automatic writer snapshot is not one atomic paused two-DAG view"
         )
 
     legacy = value.get("legacy_owners")

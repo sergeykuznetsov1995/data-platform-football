@@ -139,27 +139,12 @@ def test_owner_wait_covers_serialized_ingest_and_scheduling_reserve(monkeypatch)
 
 def test_only_automatic_owner_keeps_an_isolated_schedule(monkeypatch):
     monkeypatch.setenv("FOTMOB_ISOLATED_STACK", "1")
-    modules = {}
-    for name in (
-        "dag_orchestrate_fotmob",
-        "dag_refresh_fotmob",
-        "dag_backfill_fotmob",
-        "dag_collect_fotmob_players",
-        "dag_trigger_fotmob_daily",
-    ):
-        sys.modules.pop(name, None)
-        sys.modules.pop(f"dags.{name}", None)
-        modules[name] = importlib.import_module(name)
+    sys.modules.pop("dag_orchestrate_fotmob", None)
+    sys.modules.pop("dags.dag_orchestrate_fotmob", None)
+    module = importlib.import_module("dag_orchestrate_fotmob")
 
-    assert {
-        name: module.dag.schedule for name, module in modules.items()
-    } == {
-        "dag_orchestrate_fotmob": "*/5 * * * *",
-        "dag_refresh_fotmob": None,
-        "dag_backfill_fotmob": None,
-        "dag_collect_fotmob_players": "@daily",
-        "dag_trigger_fotmob_daily": None,
-    }
+    assert module.dag.schedule == "*/5 * * * *"
+    assert module.LEGACY_PAUSED_DAGS == frozenset()
 
 
 def test_state_advances_only_after_successful_publication(monkeypatch):

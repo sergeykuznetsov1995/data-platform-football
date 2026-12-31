@@ -18,7 +18,6 @@
 
 # Остальные DAG, живущие только в изолированных контурах (stage1 infra review 30.12.2026).
 ^dag_orchestrate_fotmob\.py$
-^dag_collect_fotmob_players\.py$
 ^dag_ingest_sofifa_v2\.py$
 
 # Служебные пакеты и подкаталоги под dags/ (не DAG; RE2-совместимо, без negative lookahead).
