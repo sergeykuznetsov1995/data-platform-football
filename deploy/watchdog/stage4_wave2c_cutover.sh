@@ -216,7 +216,7 @@ env_active_references() {
     args+=(-e "$pat")
   done
   rc=0
-  printf '%s\n' "$active" | grep -qF "${args[@]}" || rc=$?
+  grep -F "${args[@]}" <<< "$active" >/dev/null || rc=$?
   return "$rc"
 }
 
@@ -459,12 +459,15 @@ drain_sofascore_for_cutover() {
     paused=$(ss_psql "SELECT is_paused FROM dag WHERE dag_id='$dag';" 2>/dev/null || true)
     if [ "$paused" = "t" ] || [ "$paused" = "f" ]; then
       printf '%s\t%s\n' "$dag" "$paused" >> "$bk/sofascore_pre_pauses.tsv"
+    else
+      echo "ERROR: refusing SofaScore drain — cannot read is_paused for $dag (got=${paused:-empty})" >&2
+      exit 1
     fi
   done
 
+  SS_POOL_DRAINED=1
   docker exec "$SS_SCHEDULER" airflow pools set sofascore_history_pool 0 'SofaScore history lane (drained for Wave 2c)' >/dev/null
   docker exec "$SS_SCHEDULER" airflow pools set sofascore_players_pool 0 'SofaScore players lane (drained for Wave 2c)' >/dev/null
-  SS_POOL_DRAINED=1
   for dag in "$refresh_dag" "$maint_dag" "$compact_dag" "$heatmaps_dag"; do
     paused=$(awk -F'\t' -v d="$dag" '$1==d{print $2}' "$bk/sofascore_pre_pauses.tsv")
     if [ "$paused" = "f" ]; then
@@ -729,6 +732,9 @@ apply_sofascore_mode() {
       p=$(ss_psql "SELECT is_paused FROM dag WHERE dag_id='$dag';" 2>/dev/null || true)
       if [ "$p" = "t" ] || [ "$p" = "f" ]; then
         printf '%s\t%s\n' "$dag" "$p" >> "$bk/sofascore_pre_pauses.tsv"
+      else
+        echo "ERROR: refusing SofaScore cutover — cannot read is_paused for $dag (got=${p:-empty})" >&2
+        exit 1
       fi
     done
   fi
@@ -789,13 +795,19 @@ apply_sofascore_mode() {
       ;;
   esac
   case "$src_pool" in
-    "$LEGACY_SS_RUNTIME"/*) set_env_key "$SS_ENV_FILE" SOFASCORE_PROXY_POOL_FILE "$NEW_SS_PROXY_POOL_FILE" ;;
+    "$LEGACY_SS_RUNTIME"/*)
+      [ -f "$NEW_SS_PROXY_POOL_FILE" ] && set_env_key "$SS_ENV_FILE" SOFASCORE_PROXY_POOL_FILE "$NEW_SS_PROXY_POOL_FILE" 1
+      ;;
   esac
   case "$src_fallback" in
-    "$LEGACY_SS_RUNTIME"/*) set_env_key "$SS_ENV_FILE" SOFASCORE_GATEWAY_FALLBACK_PROXY_FILE "$NEW_SS_FALLBACK_PROXY_FILE" ;;
+    "$LEGACY_SS_RUNTIME"/*)
+      [ -f "$NEW_SS_FALLBACK_PROXY_FILE" ] && set_env_key "$SS_ENV_FILE" SOFASCORE_GATEWAY_FALLBACK_PROXY_FILE "$NEW_SS_FALLBACK_PROXY_FILE" 1
+      ;;
   esac
   case "$src_tg" in
-    "$LEGACY_SS_RUNTIME"/*) set_env_key "$SS_ENV_FILE" SOFASCORE_TG_ENV "$NEW_SS_TG_ENV" ;;
+    "$LEGACY_SS_RUNTIME"/*)
+      [ -f "$NEW_SS_TG_ENV" ] && set_env_key "$SS_ENV_FILE" SOFASCORE_TG_ENV "$NEW_SS_TG_ENV" 1
+      ;;
   esac
   set_env_key "$SS_ENV_FILE" SOFASCORE_AUTO_STATE_DIR "$NEW_SS_RUNTIME/auto-deliver" 1
   set_env_key "$SS_ENV_FILE" SOFASCORE_AUTO_LOG "$NEW_SS_RUNTIME/auto-deliver/auto_deliver.log" 1
@@ -814,7 +826,6 @@ apply_sofascore_mode() {
   SS_DEPLOY_STARTED=1
   SOFASCORE_ENV_FILE="$SS_ENV_FILE" bash "$new_release/deploy/sofascore/deploy.sh" "$new_release" "$old_release"
   SS_POOL_DRAINED=0
-  atomic_symlink "release-$sha8" "$SS_RELEASES_DIR/current"
 
   restore_ss_pauses_from_tsv "$bk/sofascore_pre_pauses.tsv"
 
@@ -845,6 +856,7 @@ apply_sofascore_mode() {
   atomic_install "$REPO/deploy/sofascore/run_from_release.sh" "$LIBEXEC_DIR/sofascore/run_from_release.sh" 0755
 
   sync_watchdog_and_logrotate "$bk"
+  atomic_symlink "release-$sha8" "$SS_RELEASES_DIR/current"
   SS_ROLLBACK_ARMED=0
   trap - EXIT
   echo "SOFASCORE_RELEASE_ROOT=$new_release"
@@ -907,12 +919,14 @@ cleanup_sofascore_legacy_mode() {
   ts=$(date -u +%Y%m%dT%H%M%SZ)
   bk="$BACKUP_ROOT/stage4-wave2c-sofascore-legacy-$ts"
   mkdir -p "$bk"
+  chmod 0700 "$bk"
   if [ -d "$LEGACY_SS_RUNTIME" ]; then
     (
       cd "$LEGACY_SS_RUNTIME"
-      tar --exclude='*.env*' --exclude='*proxys*' --exclude='*proxy-pool*' --exclude='*fallback*' \
-        --exclude='*.key' --exclude='*.pem' --exclude='*.token' --exclude='all-men' \
-        --exclude='gateway-state*' --exclude='canary-*' -cf - .
+      tar --exclude='*.env*' --exclude='*proxy*' --exclude='*proxys*' --exclude='*proxies*' \
+        --exclude='*fallback*' --exclude='*.key' --exclude='*.pem' --exclude='*.token' \
+        --exclude='all-men' --exclude='gateway-state*' --exclude='canary-*' \
+        --exclude='legacy-scraper-venv' -cf - .
     ) | tar -xf - -C "$bk"
     rm -rf "$LEGACY_SS_RUNTIME"
     echo "REMOVED_LEGACY_PATH=$LEGACY_SS_RUNTIME"
@@ -991,11 +1005,17 @@ apply_fotmob_mode() {
 
   # Create /opt/fotmob/b6-runtime worktree on exact same SHA.
   if [ ! -d "$NEW_FM_WORKTREE" ]; then
+    local legacy_branch
+    legacy_branch=$(git -C "$LEGACY_FM_WORKTREE" --no-optional-locks symbolic-ref --short -q HEAD || true)
     git -C "$LEGACY_FM_WORKTREE" checkout -q --detach "$old_sha"
-    (
+    if ! (
       umask 0022
       git -C "$REPO" worktree add -q -B deploy/fotmob-b6-master "$NEW_FM_WORKTREE" "$old_sha"
-    )
+    ); then
+      [ -n "$legacy_branch" ] && git -C "$LEGACY_FM_WORKTREE" checkout -q "$legacy_branch" 2>/dev/null || true
+      echo "ERROR: failed creating FotMob worktree at $NEW_FM_WORKTREE" >&2
+      exit 1
+    fi
     chmod 0755 "$NEW_FM_WORKTREE"
     git -C "$REPO" worktree lock --reason "production FotMob b6 runtime (#2882)" "$NEW_FM_WORKTREE" 2>/dev/null || true
   fi
@@ -1150,11 +1170,13 @@ cleanup_fotmob_legacy_mode() {
   ts=$(date -u +%Y%m%dT%H%M%SZ)
   bk="$BACKUP_ROOT/stage4-wave2c-fotmob-legacy-$ts"
   mkdir -p "$bk"
+  chmod 0700 "$bk"
   if [ -d "$LEGACY_FM_RUNTIME" ]; then
     mkdir -p "$bk/fotmob-runtime"
     (
       cd "$LEGACY_FM_RUNTIME"
-      tar --exclude='*.env*' --exclude='*proxy*' --exclude='*.key' --exclude='*.pem' --exclude='*.token' -cf - .
+      tar --exclude='*.env*' --exclude='*proxy*' --exclude='*proxys*' --exclude='*proxies*' \
+        --exclude='*fallback*' --exclude='*.key' --exclude='*.pem' --exclude='*.token' -cf - .
     ) | tar -xf - -C "$bk/fotmob-runtime"
     rm -rf "$LEGACY_FM_RUNTIME"
     echo "REMOVED_LEGACY_PATH=$LEGACY_FM_RUNTIME"
@@ -1163,7 +1185,8 @@ cleanup_fotmob_legacy_mode() {
     mkdir -p "$bk/fotmob-history-backfill"
     (
       cd "$LEGACY_FM_CAMPAIGN"
-      tar --exclude='*.env*' --exclude='*proxy*' --exclude='*.key' --exclude='*.pem' --exclude='*.token' -cf - .
+      tar --exclude='*.env*' --exclude='*proxy*' --exclude='*proxys*' --exclude='*proxies*' \
+        --exclude='*fallback*' --exclude='*.key' --exclude='*.pem' --exclude='*.token' -cf - .
     ) | tar -xf - -C "$bk/fotmob-history-backfill"
     rm -rf "$LEGACY_FM_CAMPAIGN"
     echo "REMOVED_LEGACY_PATH=$LEGACY_FM_CAMPAIGN"
