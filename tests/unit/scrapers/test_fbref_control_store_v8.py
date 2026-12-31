@@ -2464,6 +2464,115 @@ def test_historical_competition_predicate_has_one_definition():
     assert inspect.getsource(store_module).count("'current_scope_lifecycle'") == 1
 
 
+def test_history_campaign_reconcile_ignores_nonhistorical_subpages_terminal_and_version_lag():
+    """Serie A 2025-2026 deadlock regression: close only truly finished seasons."""
+    from scrapers.fbref.discovery import DISCOVERY_PARSER_VERSION
+    from scrapers.fbref.history import CAMPAIGN_ID, HistoryCampaign
+    from scrapers.fbref.page_document import PAGE_DOCUMENT_VERSION
+    from scrapers.fbref.typed_bronze import TYPED_BRONZE_PARSER_VERSION
+
+    database = sqlite3.connect(":memory:")
+    database.row_factory = sqlite3.Row
+    database.execute("ATTACH DATABASE ':memory:' AS fbref_control")
+    database.create_function("clock_timestamp", 0, lambda: "2026-12-31 15:00:00")
+    for statement in _E2E_SCHEMA:
+        database.execute(statement)
+
+    for cid in ("11", "12", "13"):
+        database.execute(
+            "INSERT INTO fbref_control.competition_registry (source, competition_id, gender, "
+            "lifecycle_state, crawl_state, present, consecutive_misses, last_snapshot_id, metadata) "
+            "VALUES ('fbref', ?, 'male', 'present', 'active', 1, 0, 'snap', '{}')",
+            (cid,),
+        )
+        database.execute(
+            "INSERT INTO fbref_control.season_registry VALUES "
+            "('fbref', ?, '2025-2026', 'present', 1, 0)",
+            (cid,),
+        )
+        database.execute(
+            "INSERT INTO fbref_control.history_campaign_season VALUES "
+            "(?, ?, '2025-2026', 2025, ?, 'in_progress', NULL, 0, 0, 0, NULL)",
+            (CAMPAIGN_ID, cid, f"https://fbref.com/en/comps/{cid}/2025-2026"),
+        )
+
+    rows = [
+        # 11 / 2025-2026: Serie A finished all real historical_once pages
+        ("fbref:season:11:2025-2026", "season", "https://fbref.com/en/comps/11/2025-2026", "11", "historical_once", "fetched", None, "h1", (PAGE_DOCUMENT_VERSION, TYPED_BRONZE_PARSER_VERSION, DISCOVERY_PARSER_VERSION)),
+        ("fbref:schedule:11:2025-2026", "schedule", "https://fbref.com/en/comps/11/2025-2026/schedule", "11", "historical_once", "fetched", None, "h2", (PAGE_DOCUMENT_VERSION, TYPED_BRONZE_PARSER_VERSION, DISCOVERY_PARSER_VERSION)),
+        ("fbref:squad:11:roster-v6", "squad", "https://fbref.com/en/squads/abc/2025-2026/Team-Stats", "11", "historical_once", "fetched", None, "h3", (PAGE_DOCUMENT_VERSION, TYPED_BRONZE_PARSER_VERSION, DISCOVERY_PARSER_VERSION)),
+        ("fbref:squad:11:roster-v4", "squad", "https://fbref.com/en/squads/abd/2025-2026/Team-Stats", "11", "historical_once", "fetched", None, "h4", ("fbref-page-document-v4", "fbref-typed-bronze-v5", DISCOVERY_PARSER_VERSION)),
+        ("fbref:squad:11:sub-matchlogs", "squad", "https://fbref.com/en/squads/abc/2025-2026/matchlogs/all_comps/schedule/Team", "11", "historical_once", "queued", None, None, None),
+        ("fbref:squad:11:sub-wages", "squad", "https://fbref.com/en/squads/abc/wages", "11", "historical_once", "queued", None, None, None),
+        ("fbref:squad:11:monthly", "squad", "https://fbref.com/en/squads/def/2021-2022/Team-Stats", "11", "monthly", "queued", None, None, None),
+        ("fbref:match:11:rolled-over", "match", "https://fbref.com/en/matches/11111111/Match", "11", "current_completed_once", "quarantined", "ScopeQuarantined", "h5", (PAGE_DOCUMENT_VERSION, TYPED_BRONZE_PARSER_VERSION, DISCOVERY_PARSER_VERSION)),
+        ("fbref:squad:11:contract-q", "squad", "https://fbref.com/en/squads/ghi/2025-2026/Team-Stats", "11", "historical_once", "quarantined", "ParseContractQuarantined", "h6", None),
+        ("fbref:squad:11:dead-oversize", "squad", "https://fbref.com/en/squads/jkl/2025-2026/Team-Stats", "11", "historical_once", "dead", "response_too_large", None, None),
+        # 12 / 2025-2026: one real queued roster squad remains
+        ("fbref:season:12:2025-2026", "season", "https://fbref.com/en/comps/12/2025-2026", "12", "historical_once", "fetched", None, "h7", (PAGE_DOCUMENT_VERSION, TYPED_BRONZE_PARSER_VERSION, DISCOVERY_PARSER_VERSION)),
+        ("fbref:squad:12:queued-roster", "squad", "https://fbref.com/en/squads/999/2025-2026/Real-Team-Stats", "12", "historical_once", "queued", None, None, None),
+        # 13 / 2025-2026: rolled-over daily root not yet seeded as historical_once
+        ("fbref:season:13:2025-2026", "season", "https://fbref.com/en/comps/13/2025-2026", "13", "daily", "quarantined", "ScopeQuarantined", None, None),
+    ]
+    for tid, kind, url, cid, policy, state, error_class, content_hash, obs in rows:
+        database.execute(
+            "INSERT INTO fbref_control.page_frontier (target_id, source, page_kind, "
+            "canonical_url, source_ids, refresh_policy, state, last_error_class, "
+            "last_content_hash, last_fetched_at, last_http_status) "
+            "VALUES (?, 'fbref', ?, ?, ?, ?, ?, ?, ?, '2026-12-30', 200)",
+            (tid, kind, url, json.dumps({"competition_id": cid, "season_id": "2025-2026"}),
+             policy, state, error_class, content_hash),
+        )
+        if obs is not None:
+            refresh_id = f"refresh:{tid}"
+            database.execute(
+                "INSERT INTO fbref_control.fetch_attempt VALUES (?, ?, 'succeeded', ?)",
+                (tid, content_hash, refresh_id),
+            )
+            database.execute(
+                "INSERT INTO fbref_control.observation_processing VALUES "
+                "(?, ?, ?, ?, 'succeeded', 'succeeded', 'succeeded', 'succeeded', 'succeeded')",
+                (refresh_id, obs[0], obs[1], obs[2]),
+            )
+
+    def handler(sql, params):
+        if sql.startswith(
+            "SELECT year,state,count(*) AS count FROM fbref_control.history_campaign_season"
+        ) or ", health AS (" in sql:
+            return _e2e_execute(database, sql, params)
+        return [], 0
+
+    class LineCommentFreeCursor(FakeCursor):
+        def execute(self, sql, params=None):
+            super().execute(re.sub(r"--[^\n]*", "", sql), params)
+
+    def factory(_dsn):
+        connection = FakeConnection(handler)
+        connection.fake_cursor = LineCommentFreeCursor(handler)
+        return connection
+
+    store = ControlStore("postgresql://test/db", connection_factory=factory)
+    try:
+        for only_in_progress in (True, False):
+            HistoryCampaign(store).reconcile(only_in_progress=only_in_progress)
+            result = {
+                (row["competition_id"], row["season_id"]): (
+                    row["state"], row["discovered"], row["remaining"]
+                )
+                for row in database.execute(
+                    "SELECT competition_id, season_id, state, discovered, remaining "
+                    "FROM fbref_control.history_campaign_season"
+                )
+            }
+            assert result[("11", "2025-2026")][0] == "closed"
+            assert result[("11", "2025-2026")][2] == 0
+            assert result[("12", "2025-2026")][0] == "in_progress"
+            assert result[("12", "2025-2026")][2] == 1
+            assert result[("13", "2025-2026")] == ("pending", 0, 0)
+    finally:
+        database.close()
+
+
 def test_season_snapshot_rejects_multiple_current_rows():
     entries = [
         SeasonRegistryEntry(

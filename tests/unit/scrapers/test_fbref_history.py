@@ -233,3 +233,52 @@ def test_history_campaign_reconcile_only_in_progress_commits_before_summary():
 
     assert campaign.reconcile(only_in_progress=True) == {"ok": True}
     assert events == ["begin", "update", "commit", "summary"]
+
+
+def test_seed_historical_seasons_skips_parse_contract_quarantined_root():
+    from types import SimpleNamespace
+    from scrapers.fbref.pipeline import FBrefPipeline, PipelineSettings
+
+    upserted = []
+    cohorts = []
+    reconciled = []
+
+    control = SimpleNamespace(
+        get_run=lambda _run_id: {
+            "request_limit": 4096,
+            "byte_limit": 2048 * 1024 * 1024,
+            "requests_used": 0,
+            "requests_reserved": 0,
+            "bytes_used": 0,
+            "bytes_reserved": 0,
+        },
+        get_frontier_target=lambda target_id: {
+            "target_id": target_id,
+            "state": "quarantined",
+            "last_error_class": "ParseContractQuarantined",
+        },
+        upsert_frontier_target=lambda target: upserted.append(target),
+        reconcile_frontier_scope=lambda **kwargs: reconciled.append(kwargs),
+        create_run_cohort=lambda run_id, cohort: cohorts.append((run_id, list(cohort))),
+    )
+    pipeline = FBrefPipeline(
+        control,
+        raw_store=SimpleNamespace(),
+        generic_writer=SimpleNamespace(),
+        typed_adapter=SimpleNamespace(),
+    )
+    result = pipeline.seed_historical_seasons(
+        run_id="00000000-0000-0000-0000-000000000001",
+        settings=PipelineSettings(run_type="backfill", shard_size=1),
+        seasons=[
+            {
+                "competition_id": "20",
+                "season_id": "2025-2026",
+                "canonical_url": "https://fbref.com/en/comps/20/2025-2026/2025-2026-Bundesliga-Stats",
+            }
+        ],
+    )
+    assert result == {"seeded": 1, "auto_resume": True}
+    assert upserted == []
+    assert reconciled == []
+    assert cohorts == [("00000000-0000-0000-0000-000000000001", [])]

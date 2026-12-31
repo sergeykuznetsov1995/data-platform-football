@@ -159,6 +159,60 @@ def progress_by_year(rows):
     return {year: dict(counts) for year, counts in sorted(result.items(), reverse=True)}
 
 
+def _history_campaign_health_update_sql(state_where_sql: str) -> str:
+    return f"""
+                , health AS (
+                  SELECT campaign.competition_id,campaign.season_id,
+                    count(DISTINCT frontier.target_id) AS discovered,
+                    count(DISTINCT frontier.target_id) FILTER (WHERE
+                      NOT (frontier.state = 'quarantined'
+                           AND frontier.last_error_class = 'RedirectUnresolved')
+                      AND NOT (frontier.state = 'quarantined'
+                           AND frontier.last_error_class = 'ParseContractQuarantined')
+                      AND frontier.state <> 'dead'
+                      AND (
+                        frontier.page_kind <> 'squad'
+                        OR (
+                          strpos(frontier.canonical_url || '/', '/matchlogs/') = 0
+                          AND strpos(frontier.canonical_url || '/', '/goallogs/') = 0
+                          AND strpos(frontier.canonical_url || '/', '/history/') = 0
+                          AND strpos(frontier.canonical_url || '/', '/wages/') = 0
+                        )
+                      )
+                      AND (frontier.state <> 'fetched' OR frontier.last_content_hash IS NULL
+                      OR NOT EXISTS (
+                        SELECT 1 FROM fbref_control.fetch_attempt attempt
+                        JOIN fbref_control.observation_processing observed
+                          ON observed.logical_refresh_id=attempt.logical_refresh_id
+                        WHERE attempt.target_id=frontier.target_id
+                          AND attempt.content_hash=frontier.last_content_hash
+                          AND attempt.status='succeeded'
+                          AND observed.status='succeeded' AND observed.generic_status='succeeded'
+                          AND observed.typed_status IN ('succeeded','skipped')
+                          AND observed.stateful_status IN ('succeeded','skipped')
+                          AND observed.validation_status='succeeded'
+                      ))) AS remaining,
+                    bool_or(frontier.page_kind='season' OR (campaign.direct_match_only AND frontier.page_kind='match')) AS root_seen
+                  FROM fbref_control.history_campaign_season campaign
+                  LEFT JOIN canonical_scope scope ON scope.competition_id=campaign.competition_id
+                    AND scope.season_id=campaign.season_id AND scope.source='fbref'
+                  LEFT JOIN fbref_control.page_frontier frontier ON frontier.target_id=scope.target_id
+                    AND frontier.page_kind=ANY(%s)
+                    AND frontier.refresh_policy='historical_once'
+                    AND strpos(frontier.canonical_url,'#superseded:')=0
+                  WHERE campaign.campaign_id=%s AND {state_where_sql}
+                  GROUP BY campaign.competition_id,campaign.season_id
+                )
+                UPDATE fbref_control.history_campaign_season campaign
+                SET state=CASE WHEN health.discovered>0 AND health.root_seen AND health.remaining=0
+                               THEN 'closed' WHEN health.discovered>0 THEN 'in_progress' ELSE 'pending' END,
+                    discovered=health.discovered,remaining=health.remaining,
+                    updated_at=clock_timestamp()
+                FROM health WHERE campaign.campaign_id=%s
+                  AND campaign.competition_id=health.competition_id AND campaign.season_id=health.season_id
+            """
+
+
 class HistoryCampaign:
     def __init__(self, control):
         self.control = control
@@ -176,50 +230,10 @@ class HistoryCampaign:
                 )
                 cursor.execute(
                     full_scope_cte
-                    + """
-                    , health AS (
-                      SELECT campaign.competition_id,campaign.season_id,
-                        count(DISTINCT frontier.target_id) AS discovered,
-                        count(DISTINCT frontier.target_id) FILTER (WHERE
-                          NOT (frontier.state = 'quarantined'
-                               AND frontier.last_error_class = 'RedirectUnresolved')
-                          AND (frontier.state <> 'fetched' OR frontier.last_content_hash IS NULL
-                          OR NOT EXISTS (
-                            SELECT 1 FROM fbref_control.fetch_attempt attempt
-                            JOIN fbref_control.observation_processing observed
-                              ON observed.logical_refresh_id=attempt.logical_refresh_id
-                            WHERE attempt.target_id=frontier.target_id
-                              AND attempt.content_hash=frontier.last_content_hash
-                              AND attempt.status='succeeded'
-                              AND observed.parser_version=%s AND observed.typed_parser_version=%s
-                              AND observed.stateful_parser_version=%s
-                              AND observed.status='succeeded' AND observed.generic_status='succeeded'
-                              AND observed.typed_status IN ('succeeded','skipped')
-                              AND observed.stateful_status IN ('succeeded','skipped')
-                              AND observed.validation_status='succeeded'
-                          ))) AS remaining,
-                        bool_or(frontier.page_kind='season' OR (campaign.direct_match_only AND frontier.page_kind='match')) AS root_seen
-                      FROM fbref_control.history_campaign_season campaign
-                      LEFT JOIN canonical_scope scope ON scope.competition_id=campaign.competition_id
-                        AND scope.season_id=campaign.season_id AND scope.source='fbref'
-                      LEFT JOIN fbref_control.page_frontier frontier ON frontier.target_id=scope.target_id
-                        AND frontier.page_kind=ANY(%s)
-                        AND strpos(frontier.canonical_url,'#superseded:')=0
-                      WHERE campaign.campaign_id=%s AND campaign.state IN ('in_progress','pending')
-                      GROUP BY campaign.competition_id,campaign.season_id
-                    )
-                    UPDATE fbref_control.history_campaign_season campaign
-                    SET state=CASE WHEN health.discovered>0 AND health.root_seen AND health.remaining=0
-                                   THEN 'closed' WHEN health.discovered>0 THEN 'in_progress' ELSE 'pending' END,
-                        discovered=health.discovered,remaining=health.remaining,
-                        updated_at=clock_timestamp()
-                    FROM health WHERE campaign.campaign_id=%s
-                      AND campaign.competition_id=health.competition_id AND campaign.season_id=health.season_id
-                """,
+                    + _history_campaign_health_update_sql(
+                        "campaign.state IN ('in_progress','pending')"
+                    ),
                     (
-                        PAGE_DOCUMENT_VERSION,
-                        TYPED_BRONZE_PARSER_VERSION,
-                        DISCOVERY_PARSER_VERSION,
                         list(HISTORY_PAGE_KINDS),
                         CAMPAIGN_ID,
                         CAMPAIGN_ID,
@@ -356,52 +370,10 @@ class HistoryCampaign:
             )
             cursor.execute(
                 full_scope_cte
-                + """
-                , health AS (
-                  SELECT campaign.competition_id,campaign.season_id,
-                    count(DISTINCT frontier.target_id) AS discovered,
-                    count(DISTINCT frontier.target_id) FILTER (WHERE
-                      -- A target parked on 301/308 is done with a reason until
-                      -- the redirect registry (#1933); its siblings still count.
-                      NOT (frontier.state = 'quarantined'
-                           AND frontier.last_error_class = 'RedirectUnresolved')
-                      AND (frontier.state <> 'fetched' OR frontier.last_content_hash IS NULL
-                      OR NOT EXISTS (
-                        SELECT 1 FROM fbref_control.fetch_attempt attempt
-                        JOIN fbref_control.observation_processing observed
-                          ON observed.logical_refresh_id=attempt.logical_refresh_id
-                        WHERE attempt.target_id=frontier.target_id
-                          AND attempt.content_hash=frontier.last_content_hash
-                          AND attempt.status='succeeded'
-                          AND observed.parser_version=%s AND observed.typed_parser_version=%s
-                          AND observed.stateful_parser_version=%s
-                          AND observed.status='succeeded' AND observed.generic_status='succeeded'
-                          AND observed.typed_status IN ('succeeded','skipped')
-                          AND observed.stateful_status IN ('succeeded','skipped')
-                          AND observed.validation_status='succeeded'
-                      ))) AS remaining,
-                    bool_or(frontier.page_kind='season' OR (campaign.direct_match_only AND frontier.page_kind='match')) AS root_seen
-                  FROM fbref_control.history_campaign_season campaign
-                  LEFT JOIN canonical_scope scope ON scope.competition_id=campaign.competition_id
-                    AND scope.season_id=campaign.season_id AND scope.source='fbref'
-                  LEFT JOIN fbref_control.page_frontier frontier ON frontier.target_id=scope.target_id
-                    AND frontier.page_kind=ANY(%s)
-                    AND strpos(frontier.canonical_url,'#superseded:')=0
-                  WHERE campaign.campaign_id=%s AND campaign.state NOT IN ('current_owned','unavailable','missing')
-                  GROUP BY campaign.competition_id,campaign.season_id
-                )
-                UPDATE fbref_control.history_campaign_season campaign
-                SET state=CASE WHEN health.discovered>0 AND health.root_seen AND health.remaining=0
-                               THEN 'closed' WHEN health.discovered>0 THEN 'in_progress' ELSE 'pending' END,
-                    discovered=health.discovered,remaining=health.remaining,
-                    updated_at=clock_timestamp()
-                FROM health WHERE campaign.campaign_id=%s
-                  AND campaign.competition_id=health.competition_id AND campaign.season_id=health.season_id
-            """,
+                + _history_campaign_health_update_sql(
+                    "campaign.state NOT IN ('current_owned','unavailable','missing')"
+                ),
                 (
-                    PAGE_DOCUMENT_VERSION,
-                    TYPED_BRONZE_PARSER_VERSION,
-                    DISCOVERY_PARSER_VERSION,
                     list(HISTORY_PAGE_KINDS),
                     CAMPAIGN_ID,
                     CAMPAIGN_ID,
