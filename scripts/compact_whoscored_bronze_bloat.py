@@ -254,7 +254,7 @@ def _winning_catalog_batches(trino: Any) -> list[str]:
     rows = _q(
         trino,
         "SELECT batch_id, parent_catalog_batch_id "
-        "FROM iceberg.bronze.whoscored_catalog_ingest_manifest "
+        "FROM iceberg.bronze.whoscored_catalog_manifest "
         "WHERE state = 'success' "
         "ORDER BY completed_at DESC, _ingested_at DESC, batch_id DESC LIMIT 1",
     )

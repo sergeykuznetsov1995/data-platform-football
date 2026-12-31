@@ -65,7 +65,7 @@ class _FakeTrino:
             return [("L", "2526", "wss2-win-a"), ("L", "2526", "wss2-win-b")]
         if "whoscored_scope_ingest_manifest" in sql:
             return [("L", "2526", "wss2-stage-win")]
-        if "whoscored_catalog_ingest_manifest" in sql:
+        if "whoscored_catalog_manifest" in sql:
             return [("wscat-cur", "wscat-prev")]
         if "SELECT count(*) FROM iceberg.bronze." in sql and " WHERE " in sql:
             return [(40,)]
@@ -163,6 +163,8 @@ def test_execute_catalog_keeps_current_and_parent_batches():
     )
     assert receipt["status"] == "success"
     assert repo.locked == [("catalog",)]
+    assert any("iceberg.bronze.whoscored_catalog_manifest" in q for q in trino.queries)
+    assert not any("whoscored_catalog_ingest_manifest" in q for q in trino.queries)
     assert "'wscat-cur'" in trino.executed[0] and "'wscat-prev'" in trino.executed[0]
 
 
