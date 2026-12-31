@@ -5165,6 +5165,26 @@ def test_freshness_summary_cache_reused_by_validate_fbref_run(monkeypatch, tmp_p
     )
     assert control.get_run_summary.call_count == 1
     assert fake_pipeline.validate_and_finish.call_args.kwargs["_preloaded_summary"] == summary
+    assert control.get_run_summary.call_args.kwargs["parser_version"]
+    assert control.get_run_summary.call_args.kwargs["typed_parser_version"]
+    assert control.get_run_summary.call_args.kwargs["stateful_parser_version"]
+
+    # Cache with mismatched parser versions must be rejected (fail-closed).
+    cache_path = fbref_pipeline_tasks._freshness_summary_cache_path(
+        fbref_pipeline_tasks._control_run_id(
+            airflow_run_id="manual__cache_reuse",
+            dag_id="dag_ingest_fbref",
+        )
+    )
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    payload["typed_parser_version"] = "stale-version"
+    cache_path.write_text(json.dumps(payload), encoding="utf-8")
+    fake_pipeline.validate_and_finish.reset_mock()
+    fbref_pipeline_tasks.validate_fbref_run(
+        airflow_run_id="manual__cache_reuse",
+        dag_id="dag_ingest_fbref",
+    )
+    assert "_preloaded_summary" not in fake_pipeline.validate_and_finish.call_args.kwargs
 
 
 @pytest.mark.unit

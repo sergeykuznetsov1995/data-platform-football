@@ -165,10 +165,9 @@ class HistoryCampaign:
 
     def reconcile(self, *, only_in_progress: bool = False):
         """DB checkpoint derives completion from all canonical/provenance scope."""
-        with self.control._transaction() as cursor:
-            # Same writer fence as source lock acquisition. No external I/O.
-            self.control._lock_publication_writer_fence(cursor, "fbref")
-            if only_in_progress:
+        if only_in_progress:
+            with self.control._transaction() as cursor:
+                self.control._lock_publication_writer_fence(cursor, "fbref")
                 scope_cte_fn = getattr(self.control, "_full_frontier_scope_cte", None)
                 full_scope_cte = (
                     scope_cte_fn(cursor)
@@ -226,7 +225,10 @@ class HistoryCampaign:
                         CAMPAIGN_ID,
                     ),
                 )
-                return self.summary()
+            return self.summary()
+        with self.control._transaction() as cursor:
+            # Same writer fence as source lock acquisition. No external I/O.
+            self.control._lock_publication_writer_fence(cursor, "fbref")
             cursor.execute(
                 "SELECT * FROM fbref_control.competition_registry WHERE source='fbref'"
             )

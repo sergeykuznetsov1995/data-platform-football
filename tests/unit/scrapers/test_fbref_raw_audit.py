@@ -1769,3 +1769,13 @@ def test_incremental_baseline_and_audit_skip_bucket_listing_and_detect_regressio
     )
     assert bad["status"] == "failed"
     assert "pointer regressed" in bad["failures"][0]["error"]
+
+    zero_delta = audit_raw_fetches_incremental(
+        store,
+        [attempt2],
+        control_run_id=RUN_ID,
+        baseline_inventory=baseline,
+        require_zero_delta=True,
+    )
+    assert zero_delta["status"] == "failed"
+    assert zero_delta["failures"][0]["error_class"] == "ZeroDeltaRequiresFullInventory"

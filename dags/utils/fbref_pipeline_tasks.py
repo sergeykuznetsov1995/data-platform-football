@@ -1317,7 +1317,41 @@ def validate_fbref_current_scope_freshness(
             "warnings": ["advisory:history_controller_fast_fence"],
         }
 
-    summary = control.get_run_summary(control_run_id)
+    from scrapers.fbref.policy import (
+        DISCOVERY_PARSER_VERSION,
+        PAGE_DOCUMENT_VERSION,
+        TYPED_BRONZE_PARSER_VERSION,
+    )
+
+    debt_mode = enforcing and normalized_run_type == "current"
+    summary_is_versioned = False
+    if debt_mode:
+        import inspect
+
+        sig = inspect.signature(control.get_run_summary)
+        accepts_versions = all(
+            name in sig.parameters
+            for name in (
+                "parser_version",
+                "typed_parser_version",
+                "stateful_parser_version",
+            )
+        ) or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+        if accepts_versions:
+            summary = control.get_run_summary(
+                control_run_id,
+                parser_version=PAGE_DOCUMENT_VERSION,
+                typed_parser_version=TYPED_BRONZE_PARSER_VERSION,
+                stateful_parser_version=DISCOVERY_PARSER_VERSION,
+            )
+            summary_is_versioned = True
+        else:
+            summary = control.get_run_summary(control_run_id)
+    else:
+        summary = control.get_run_summary(control_run_id)
     if summary is None:
         raise RuntimeError("FBref freshness gate cannot find its control run")
     if enforcing:
@@ -1510,7 +1544,7 @@ def validate_fbref_current_scope_freshness(
         "freshness_by_page_kind": normalized_kinds,
         "warnings": warnings,
     }
-    if debt_mode and (
+    if debt_mode and summary_is_versioned and (
         os.environ.get(FBREF_ACCEPTANCE_OUTPUT_ROOT_ENV)
         or not os.environ.get("PYTEST_CURRENT_TEST")
     ):
@@ -1521,6 +1555,9 @@ def validate_fbref_current_scope_freshness(
             cache_payload = {
                 "control_run_id": control_run_id,
                 "updated_at": str(summary.get("updated_at") or ""),
+                "parser_version": PAGE_DOCUMENT_VERSION,
+                "typed_parser_version": TYPED_BRONZE_PARSER_VERSION,
+                "stateful_parser_version": DISCOVERY_PARSER_VERSION,
                 "summary": summary,
             }
             cache_path.write_text(
@@ -1595,7 +1632,7 @@ def capture_fbref_raw_baseline(
     )
     path = _fbref_raw_baseline_path(control_run_id)
     control = _control_store()
-    if _fbref_full_bucket_raw_audit():
+    if _fbref_full_bucket_raw_audit() or dag_id == "dag_replay_fbref":
         reuse_inventory = None
         if not (path.exists() or path.is_symlink()):
             reuse_inventory = open_authenticated_raw_inventory_cache(
@@ -1827,7 +1864,7 @@ def audit_fbref_raw_integrity(
         metadata["git_sha"] = git_sha
     audit_fn = (
         audit_raw_fetches
-        if _fbref_full_bucket_raw_audit()
+        if (_fbref_full_bucket_raw_audit() or normalized_run_type == "replay")
         else audit_raw_fetches_incremental
     )
     result = audit_fn(
@@ -3360,12 +3397,21 @@ def validate_fbref_run(
         )
     ):
         try:
+            from scrapers.fbref.policy import (
+                DISCOVERY_PARSER_VERSION,
+                PAGE_DOCUMENT_VERSION,
+                TYPED_BRONZE_PARSER_VERSION,
+            )
+
             cache_path = _freshness_summary_cache_path(control_run_id)
             if cache_path.is_file():
                 cached = json.loads(cache_path.read_text(encoding="utf-8"))
                 if (
                     isinstance(cached, Mapping)
                     and cached.get("control_run_id") == control_run_id
+                    and cached.get("parser_version") == PAGE_DOCUMENT_VERSION
+                    and cached.get("typed_parser_version") == TYPED_BRONZE_PARSER_VERSION
+                    and cached.get("stateful_parser_version") == DISCOVERY_PARSER_VERSION
                     and isinstance(cached.get("summary"), Mapping)
                     and cached.get("updated_at")
                 ):

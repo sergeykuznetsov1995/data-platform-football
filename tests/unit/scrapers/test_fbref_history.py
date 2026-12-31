@@ -201,3 +201,35 @@ def test_history_campaign_select_prioritizes_tier1_then_tier2_within_window_barr
         list(HISTORY_PRIORITY_TIER_2_COMPETITIONS),
         CAMPAIGN_ID,
     )
+
+
+def test_history_campaign_reconcile_only_in_progress_commits_before_summary():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from scrapers.fbref.history import HistoryCampaign
+
+    events = []
+
+    class Cursor:
+        def execute(self, sql, params=None):
+            if "UPDATE fbref_control.history_campaign_season" in sql:
+                events.append("update")
+
+        def fetchall(self):
+            return []
+
+    @contextmanager
+    def transaction():
+        events.append("begin")
+        yield Cursor()
+        events.append("commit")
+
+    control = SimpleNamespace(
+        _transaction=transaction,
+        _lock_publication_writer_fence=lambda _cur, _src: None,
+    )
+    campaign = HistoryCampaign(control)
+    campaign.summary = lambda: events.append("summary") or {"ok": True}
+
+    assert campaign.reconcile(only_in_progress=True) == {"ok": True}
+    assert events == ["begin", "update", "commit", "summary"]
