@@ -359,12 +359,17 @@ def _commit_write(
     *,
     rejected: Callable[[BaseException], bool],
 ) -> float:
+    from scrapers.base.trino_manager import TrinoTableManager
+
     t0 = time.monotonic()
     with trino.budget.statement(
         [f"commit:iceberg.bronze.{table}"],
         rejected=rejected,
     ):
-        trino._execute(sql)
+        if isinstance(trino, TrinoTableManager):
+            TrinoTableManager._execute(trino, sql, replay_safe=False)
+        else:
+            trino._execute(sql)
     return round(time.monotonic() - t0, 2)
 
 
