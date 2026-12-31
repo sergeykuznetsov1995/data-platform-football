@@ -11,8 +11,6 @@ import pytest
 
 from scrapers.base.trino_manager import TrinoAmbiguousWriteError
 from scrapers.transfermarkt import native_writer, writer
-from scrapers.transfermarkt.write_intents import save_intent, pending_intents, unpack_frames, finish_intent
-from dags.scripts import run_transfermarkt_scraper as run
 from dags.utils import transfermarkt_bronze_dq as dq
 
 pytestmark = pytest.mark.unit
@@ -100,101 +98,6 @@ def _offline_sql_py_writer(tmp_path):
     return PyIcebergBronzeWriter(catalog_factory=lambda: catalog)
 
 
-@pytest.mark.parametrize('table', sorted(writer.CAREER_TABLES))
-def test_all_four_career_replacements_use_pyiceberg_replace_scope(table, tmp_path, monkeypatch):
-    import trino.dbapi
-
-    monkeypatch.setattr(
-        trino.dbapi,
-        'connect',
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError('Trino connect forbidden')),
-    )
-    py_writer = _offline_sql_py_writer(tmp_path)
-    tm_writer = writer.TransfermarktIcebergWriter(pyiceberg_writer=py_writer)
-
-    seed = pd.DataFrame({
-        'player_id': ['1', '2'],
-        'mv_date': [date(2025, 1, 1), date(2025, 1, 1)],
-        'transfer_id': ['t1', 't2'],
-        'value': [5, 7],
-    })
-    tm_writer.write_dataframe(seed, database='bronze', table=table)
-
-    replacement = pd.DataFrame({
-        'player_id': ['1'],
-        'mv_date': [date(2025, 1, 1)],
-        'transfer_id': ['t1'],
-        'value': [9],
-    })
-    assert (
-        tm_writer.write_dataframe(
-            replacement,
-            database='bronze',
-            table=table,
-            delete_filter="player_id = '1'",
-        )
-        == f'iceberg.bronze.{table}'
-    )
-    rows = sorted(
-        py_writer.scan_table('bronze', table).to_pylist(),
-        key=lambda row: row['player_id'],
-    )
-    assert [(row['player_id'], row['value']) for row in rows] == [
-        ('1', 9),
-        ('2', 7),
-    ]
-
-
-def test_parsed_intent_preserves_types_lineage_original_time_after_49_hours():
-    old = datetime(2026, 10, 1, tzinfo=timezone.utc)
-    frame = pd.DataFrame({'player_id': ['1'], 'mv_date': [date(2025, 1, 1)], 'fetched_at': [old], '_batch_id': ['original']})
-    path = save_intent({'scope': 'GB1/2025'}, {'market_value_points': frame}, original_cycle='first')
-    matches = pending_intents({'scope': 'GB1/2025'})
-    restored = unpack_frames(matches[0][1]['frames'])['market_value_points']
-    pd.testing.assert_frame_equal(frame, restored)
-    assert matches[0][1]['evidence']['original_cycle'] == 'first'
-    finish_intent(path)
-    assert pending_intents({'scope': 'GB1/2025'}) == []
-
-
-def test_corrupt_intent_fails_closed_without_recovery():
-    path = save_intent({'scope': 'x'}, {'frame': pd.DataFrame({'x': [1]})})
-    path.write_text(path.read_text().replace('"x":[', '"bad":[', 1) + ' ')
-    with pytest.raises(RuntimeError, match='checksum'):
-        pending_intents({'scope': 'x'})
-
-
-def test_stale_capture_refuses_bundle_before_first_save(tmp_path):
-    spec = run.ENTITY_SPECS[run.ENTITY_MV_HISTORY]
-    py_writer = _offline_sql_py_writer(tmp_path)
-    tm_writer = writer.TransfermarktIcebergWriter(pyiceberg_writer=py_writer)
-    newer = pd.DataFrame({
-        'player_id': ['1'],
-        'mv_date': [date(2026, 10, 2)],
-        'fetched_at': [datetime(2026, 10, 2, tzinfo=timezone.utc)],
-        '_ingested_at': [datetime(2026, 10, 2)],
-    })
-    tm_writer.write_dataframe(
-        newer,
-        database='bronze',
-        table='transfermarkt_market_value_points',
-    )
-
-    frame = pd.DataFrame({
-        'player_id': ['1'],
-        'mv_date': [date(2026, 10, 1)],
-        'fetched_at': [datetime(2026, 10, 1, tzinfo=timezone.utc)],
-        '_ingested_at': [datetime(2026, 10, 1)],
-    })
-    scraper = MagicMock()
-    scraper._tm_career_intent_path = None
-    scraper._iceberg_writer = tm_writer
-    scraper._build_partition_delete_filter.return_value = "player_id = '1'"
-    with pytest.raises(writer.StaleTransfermarktWrite):
-        run._save_frames(scraper, spec, {'market_value_points': frame, 'legacy_market_value_history': frame}, False, {'outputs': {}, 'tables': []})
-    scraper.save_to_iceberg.assert_not_called()
-
-
 def test_dq_detects_physical_keys_across_batches_and_latest_reference_loss():
     assert set(dq.CAREER_WRITE_TABLE_KEYS) == {'iceberg.bronze.transfermarkt_market_value_points',
                                                'iceberg.bronze.transfermarkt_transfer_events'}
@@ -276,61 +179,6 @@ def test_shared_lock_contract_checks_file_identity_and_rejects_other_volume(monk
         writer.shared_writer_lock_ready()
 
 
-def test_committing_cursor_preserves_affected_rows_for_native_cas():
-    from utils.transfermarkt_native_v2 import _drain
-    raw = MagicMock()
-    raw.fetchall.return_value = [(1,)]
-    sql = 'MERGE INTO iceberg.ops.transfermarkt_reader_state t USING x ON true WHEN MATCHED THEN UPDATE SET revision=2'
-    assert _drain(raw, sql) == [(1,)]
-    assert raw.fetchall.call_count == 1
-    raw.reset_mock()
-    adapted = writer.CommittingCursor(raw)
-    assert _drain(adapted, sql) == [(1,)]
-    assert raw.fetchall.call_count == 1
-
-
-def test_parent_immutable_events_append_only_new_cumulative_delta(monkeypatch):
-    from dags.scripts import run_transfermarkt_scope_cycle as cycle
-    from tests.unit.utils.test_transfermarkt_current_write import MemoryDB
-    from copy import deepcopy
-    db = MemoryDB()
-    fields = cycle.PROXY_EVENT_FIELDS
-    initial = {'parent_cycle_id': 'parent', 'scopes': {'scope': {'child_cycle_id': 'child',
-        'manifest_digest': 'first', 'by_entity': {'market_value_points': dict.fromkeys(fields, 10)}}}}
-    # Exercise the event journal's real SQL without unrelated seven-entity shadow.
-    monkeypatch.setattr(cycle, 'proxy_ledger_merge_sql', lambda _: 'SELECT 1')
-    cycle.persist_parent_proxy_ledger(initial, connection_factory=lambda: db)
-    next_receipt = deepcopy(initial)
-    next_receipt['scopes']['scope']['manifest_digest'] = 'second'
-    next_receipt['scopes']['scope']['by_entity']['market_value_points'] = dict.fromkeys(fields, 16)
-    cycle.persist_parent_proxy_ledger(next_receipt, connection_factory=lambda: db)
-    cycle.persist_parent_proxy_ledger(next_receipt, connection_factory=lambda: db)
-    rows = db.sql.execute('SELECT requests FROM transfermarkt_proxy_ledger_events_v1 ORDER BY requests').fetchall()
-    assert rows == [(6,), (10,)]
-    assert db.sql.execute('SELECT SUM(requests) FROM transfermarkt_proxy_ledger_events_v1').fetchone()[0] == 16
-    old = deepcopy(next_receipt)
-    old['scopes']['scope']['by_entity']['market_value_points']['requests'] = 15
-    with pytest.raises(cycle.ScopeCycleError, match='regressed'):
-        cycle.persist_parent_proxy_ledger(old, connection_factory=lambda: db)
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_proxy_ledger_events_v1').fetchone()[0] == 2
-
-
-@pytest.mark.parametrize('policy_name', ['standing_approval_policy.json', 'standing_backfill_policy.json'])
-def test_additive_safety_ops_permission_migration_preserves_only_exact_old_body(policy_name):
-    from dags.scripts import run_transfermarkt_scope_cycle as cycle
-    from dags.utils.transfermarkt_approval import load_standing_policy
-    from dataclasses import replace
-    from pathlib import Path
-    policy = load_standing_policy(Path(cycle.__file__).parents[1] / ('configs/transfermarkt/' + policy_name))
-    original = replace(policy, allowed_write_tables=tuple(table for table in policy.allowed_write_tables if table not in cycle.CAREER_SAFETY_OPS_TABLES))
-    assert cycle.standing_policy_hash_compatible(policy, original.policy_hash)
-    assert cycle.CAREER_SAFETY_OPS_TABLES <= cycle.required_write_tables('dual')
-    assert cycle.CAREER_SAFETY_OPS_TABLES <= cycle.required_write_tables('native-only')
-    changed = replace(policy, paid_proxy=replace(policy.paid_proxy, request_limit=policy.paid_proxy.request_limit + 1))
-    assert not cycle.standing_policy_hash_compatible(changed, original.policy_hash)
-    assert not cycle.standing_policy_hash_compatible(policy, '0' * 64)
-
-
 def test_pending_prewrite_anchor_protects_compaction_retention_gap(monkeypatch):
     from utils import maintenance_tasks as maintenance
     monkeypatch.setattr(writer, 'shared_writer_lock_ready', lambda: True)
@@ -340,24 +188,6 @@ def test_pending_prewrite_anchor_protects_compaction_retention_gap(monkeypatch):
     result = maintenance._maintain_one(MagicMock(), 'iceberg.bronze.transfermarkt_transfer_events', '30d')
     assert result['retention_skipped'] and result['protected_receipt_count'] == 1
     execute.assert_not_called()
-
-
-def test_squad_context_columns_keep_types_when_a_batch_is_all_null():
-    # #1406 adds the columns to live tables: whichever batch writes first may
-    # carry no loan, no injury and no known number at all.
-    import pyarrow as pa
-    from scrapers.transfermarkt import scraper as tm
-    from scrapers.transfermarkt.writer import TransfermarktIcebergWriter
-
-    row = {column: None for column in tm.SQUAD_MEMBERSHIP_COLUMNS}
-    row.update({'competition_id': 'GB1', 'edition_id': '2026', 'club_id': '11', 'player_id': '1'})
-    frame = tm._with_metadata([row], tm.SQUAD_MEMBERSHIP_COLUMNS, entity_type='squad_memberships', batch_id='b')
-    schema = TransfermarktIcebergWriter()._pandas_to_arrow(frame).schema
-    types = {field.name: field.type for field in schema}
-    assert {column: types[column] for column in ('shirt_number', 'signed_from_fee_eur')} == {
-        'shirt_number': pa.int64(), 'signed_from_fee_eur': pa.int64()}
-    assert types['is_on_loan'] == types['is_captain'] == pa.bool_()
-    assert {types[column] for column in tm.SQUAD_DATE_COLUMNS} == {pa.date32()}
 
 
 def _trino_response(query_id, **fields):

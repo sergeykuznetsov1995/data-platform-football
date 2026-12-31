@@ -15,6 +15,19 @@ from airflow.operators.python import PythonOperator
 from utils.config import SCHEDULES
 from utils.default_args import SCRAPER_ARGS
 
+try:
+    from utils.transfermarkt_approval import (
+        DEFAULT_STANDING_POLICY_PATH,
+        required_daily_refresh_tables,
+        validate_daily_refresh_standing_policy,
+    )
+except ImportError:
+    from dags.utils.transfermarkt_approval import (
+        DEFAULT_STANDING_POLICY_PATH,
+        required_daily_refresh_tables,
+        validate_daily_refresh_standing_policy,
+    )
+
 DAG_ID = "dag_ingest_transfermarkt"
 STATE_DIR = Path("/opt/airflow/logs/transfermarkt-core/daily-refresh")
 
@@ -30,8 +43,7 @@ def _float_env(name: str, default: float) -> float:
 
 
 def require_scheduled_writes() -> None:
-    if os.getenv("TM_STANDING_POLICY_ENABLED", "").strip().lower() != "true":
-        raise ValueError("Scheduled Transfermarkt Bronze writes are disabled")
+    validate_daily_refresh_standing_policy()
 
 
 def run_scan_task(**context: Any) -> dict[str, Any]:

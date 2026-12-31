@@ -35,7 +35,6 @@
 | [dag_ingest_transfermarkt](../../dags/dag_ingest_transfermarkt.py) (ежедневное автообновление [transfermarkt_daily_refresh_dag.py](../../dags/utils/transfermarkt_daily_refresh_dag.py), `TM_INGEST_ENGINE=daily_refresh`) | 04:00 UTC |
 | [dag_discover_transfermarkt_registry](../../dags/dag_discover_transfermarkt_registry.py) | 13 слотов в сутки ([#2145](TRANSFERMARKT-DISCOVERY-2145.md)) |
 | `dag_discover_transfermarkt_registry_manual` (тот же файл) | только по подтверждённым пакетам |
-| [dag_backfill_transfermarkt](../../dags/dag_backfill_transfermarkt.py) | непрерывные порции |
 | [dag_ingest_transfermarkt_achievements](../../dags/dag_ingest_transfermarkt_achievements.py) | ежечасно, до 45 мин |
 | [dag_ingest_transfermarkt_referees](../../dags/dag_ingest_transfermarkt_referees.py) | `0 6 * * 0` |
 | [dag_backfill_transfermarkt_referees](../../dags/dag_backfill_transfermarkt_referees.py) | история судей |

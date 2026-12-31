@@ -30,6 +30,7 @@ GW=transfermarkt_gw
 GW_STATE="$TRANSFERMARKT_RUNTIME_DIR/gateway-state"
 INGEST=dag_ingest_transfermarkt
 DISCOVER=dag_discover_transfermarkt_registry
+# Transition/rollback guard for pre-#2950 9-DAG releases (#2950).
 BACKFILL=dag_backfill_transfermarkt
 SILVER=dag_transform_transfermarkt_silver
 MANUAL=dag_discover_transfermarkt_registry_manual

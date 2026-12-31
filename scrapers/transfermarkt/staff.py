@@ -15,7 +15,7 @@ STAFF_RECEIPTS_TABLE = 'iceberg.ops.transfermarkt_club_staff_receipts_v1'
 
 def parse_staff(html, club_id):
     """Keep every section and role, rejecting an incomplete table as a whole."""
-    from scrapers.transfermarkt.scraper import _COACH_HREF_RE, _parse_tm_date
+    from scrapers.transfermarkt.parsing import _COACH_HREF_RE, _parse_tm_date
 
     soup = BeautifulSoup(html, 'html.parser')
     rows = []

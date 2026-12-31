@@ -92,13 +92,15 @@ from dags.utils.transfermarkt_career_debt import career_debt_ctes
 from dataclasses import dataclass, field
 from typing import Any, Iterable, List, Mapping, Sequence
 
-from scrapers.transfermarkt.revisions import CAREER_NULLABLE_ADDITIONS
+CAREER_NULLABLE_ADDITIONS = {
+    'first_seen_at', 'is_value_removed', 'club_id', 'mv_last_change',
+    'from_is_special', 'to_is_special', 'from_country_flag', 'to_country_flag',
+    'from_country_id', 'to_country_id', 'is_loan_end',
+}
 
-from utils.transfermarkt_scope_state import (
-    REGISTRY_STATE_TABLE,
-    SCOPE_COMPLETION_STATUS,
-    SCOPE_MANIFEST_TABLE,
-)
+REGISTRY_STATE_TABLE = 'iceberg.ops.transfermarkt_registry_state_v2'
+SCOPE_COMPLETION_STATUS = 'complete'
+SCOPE_MANIFEST_TABLE = 'iceberg.ops.transfermarkt_scope_manifest_v2'
 
 # Non-slotted promoted-registry relations (values mirror
 # utils.transfermarkt_scope_planner.COMPETITIONS_TABLE / EDITIONS_TABLE;

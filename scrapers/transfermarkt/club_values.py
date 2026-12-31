@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
-from scrapers.transfermarkt.scraper import (
+from scrapers.transfermarkt.parsing import (
     MoneyLocaleError, _TM_MONEY_RE, _TM_MONEY_UNITS,
     _normalise_decimal_number, _parse_tm_money_eur,
 )

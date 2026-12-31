@@ -23,17 +23,142 @@ from scrapers.transfermarkt.denominator import (
 from scrapers.transfermarkt.registry import (
     AgeCategory,
     ClassificationEvidence,
+    CompetitionRecord,
     CompetitionType,
+    EditionRecord,
     EvidenceOrigin,
     Gender,
     SeasonFormat,
     TeamType,
+    canonical_season,
 )
-from tests.unit.dags.test_transfermarkt_scope_planner import (
-    _competition,
-    _edition,
-    _joined_row,
-)
+from datetime import datetime, timezone
+
+NOW = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
+CHECKS_TABLE = "iceberg.ops.transfermarkt_current_checks_v1"
+SIGNALS_TABLE = "iceberg.ops.transfermarkt_current_signals_v1"
+
+
+def _competition(
+    competition_id: str,
+    *,
+    season_format: SeasonFormat = SeasonFormat.SPLIT_YEAR,
+    status: str = "eligible",
+) -> CompetitionRecord:
+    values = {
+        "competition_type": CompetitionType.DOMESTIC_LEAGUE,
+        "gender": Gender.MEN,
+        "team_type": TeamType.CLUB,
+        "age_category": AgeCategory.SENIOR,
+        "season_format": season_format,
+    }
+    if status == "unknown":
+        values["gender"] = Gender.UNKNOWN
+    evidence = ClassificationEvidence(
+        source_field="structured_metadata",
+        source_value="test fixture",
+        source_url=f"https://example.test/{competition_id}",
+        origin=EvidenceOrigin.STRUCTURED,
+        competition_type=values["competition_type"],
+        gender=(None if status == "unknown" else values["gender"]),
+        team_type=values["team_type"],
+        age_category=values["age_category"],
+        season_format=values["season_format"],
+    )
+    return CompetitionRecord(
+        competition_id=competition_id,
+        slug=competition_id.lower(),
+        name=f"Competition {competition_id}",
+        country="Test",
+        confederation="Test confederation",
+        competition_type=values["competition_type"],
+        gender=values["gender"],
+        team_type=values["team_type"],
+        age_category=values["age_category"],
+        season_format=values["season_format"],
+        active=True,
+        source_url=f"https://example.test/{competition_id}",
+        discovered_at=NOW,
+        canonical_competition_id=f"CAN-{competition_id}",
+        evidence=(evidence,),
+        registry_snapshot_id="registry-1",
+        source_body_hash=f"hash-{competition_id}",
+        aliases=(f"league-{competition_id}",),
+    )
+
+
+def _edition(
+    competition_id: str,
+    edition_id: str,
+    *,
+    season_format: SeasonFormat = SeasonFormat.SPLIT_YEAR,
+    current: bool = True,
+) -> EditionRecord:
+    return EditionRecord(
+        competition_id=competition_id,
+        edition_id=edition_id,
+        edition_label=edition_id,
+        canonical_season=canonical_season(edition_id, season_format),
+        season_format=season_format,
+        start_date=None,
+        end_date=None,
+        active=True,
+        current=current,
+        participant_count=20,
+        participant_hash=f"participants-{competition_id}-{edition_id}",
+        source_url=f"https://example.test/{competition_id}/{edition_id}",
+        discovered_at=NOW,
+        registry_snapshot_id="registry-1",
+        source_body_hash=f"hash-{competition_id}-{edition_id}",
+    )
+
+
+def _joined_row(
+    competition: CompetitionRecord,
+    edition: EditionRecord,
+    *,
+    last_success_at: datetime | None = None,
+    career_fetches_pending: int = 0,
+) -> dict:
+    return {
+        "competition_id": competition.competition_id,
+        "slug": competition.slug,
+        "name": competition.name,
+        "country": competition.country,
+        "confederation": competition.confederation,
+        "competition_type": competition.competition_type.value,
+        "gender": competition.gender.value,
+        "team_type": competition.team_type.value,
+        "age_category": competition.age_category.value,
+        "competition_season_format": competition.season_format.value,
+        "competition_active": competition.active,
+        "competition_source_url": competition.source_url,
+        "competition_discovered_at": competition.discovered_at.isoformat(),
+        "canonical_competition_id": competition.canonical_competition_id,
+        "classification_status": competition.classification_status.value,
+        "classification_evidence": json.dumps([item.as_dict() for item in competition.evidence]),
+        "competition_source_body_hash": competition.source_body_hash,
+        "competition_parser_revision": competition.parser_revision,
+        "competition_schema_revision": competition.schema_revision,
+        "edition_id": edition.edition_id,
+        "edition_label": edition.edition_label,
+        "canonical_season": edition.canonical_season,
+        "edition_season_format": edition.season_format.value,
+        "start_date": edition.start_date,
+        "end_date": edition.end_date,
+        "edition_active": edition.active,
+        "is_current": edition.current,
+        "participant_count": edition.participant_count,
+        "participant_hash": edition.participant_hash,
+        "edition_source_url": edition.source_url,
+        "edition_discovered_at": edition.discovered_at.isoformat(),
+        "edition_source_body_hash": edition.source_body_hash,
+        "edition_parser_revision": edition.parser_revision,
+        "edition_schema_revision": edition.schema_revision,
+        "registry_snapshot_id": edition.registry_snapshot_id,
+        "last_success_at": last_success_at.isoformat() if last_success_at else None,
+        "career_fetches_pending": career_fetches_pending,
+    }
 
 
 def section(
@@ -635,71 +760,6 @@ def test_real_pinned_registry_matches_independent_oracle():
     assert differences == [("BRRD", "competition_class", "unknown", "core_club")]
 
 
-def test_planner_registry_source_is_lazy_and_materializes_generator(monkeypatch):
-    from types import SimpleNamespace
-    from dags.utils import transfermarkt_denominator_registry as adapter
-    from dags.utils import transfermarkt_scope_planner as planner
-    from tests.unit.dags.test_transfermarkt_scope_planner import NOW
-
-    row = registry_row(
-        "GB1", evidence=(section(CompetitionType.DOMESTIC_LEAGUE, "First Tier"),)
-    )
-    selected = build_registry_denominator([row]).denominator
-    calls = []
-
-    def fake_build(rows):
-        calls.append(list(rows))
-        return SimpleNamespace(denominator=selected)
-
-    monkeypatch.setattr(adapter, "build_registry_denominator", fake_build)
-    monkeypatch.delenv("TRANSFERMARKT_DENOMINATOR_SOURCE", raising=False)
-    planner.plan_transfermarkt_scopes(
-        {},
-        parent_cycle_id="offline-default",
-        registry_rows=[row],
-        now=NOW,
-        selection_mode="current_only",
-    )
-    assert calls == []
-    monkeypatch.setenv("TRANSFERMARKT_DENOMINATOR_SOURCE", "registry")
-    planner.plan_transfermarkt_scopes(
-        {},
-        parent_cycle_id="offline-registry",
-        registry_rows=(item for item in [row]),
-        now=NOW,
-        selection_mode="current_only",
-    )
-    assert calls == [[row]]
-
-
-def test_current_runner_uses_registry_version_without_injection(tmp_path, monkeypatch):
-    from dags.scripts import run_transfermarkt_current as current
-    from tests.unit.scripts.test_run_transfermarkt_current import Offline
-
-    offline = Offline(tmp_path, monkeypatch)
-    monkeypatch.setenv("TRANSFERMARKT_DENOMINATOR_SOURCE", "registry")
-    row = registry_row(
-        "GB1", evidence=(section(CompetitionType.DOMESTIC_LEAGUE, "First Tier"),)
-    )
-    report = current.run_current_portion(
-        [row],
-        {"paid_io_allowed": True, "write_mode": "dual", "revision": 1},
-        "registry-source",
-        state_dir=offline.root / "registry-state",
-        qualification=offline.qualification,
-        max_seconds=2400,
-        scraper_factory=offline.factory,
-        roster_writer=offline.roster_writer,
-        career_writer=offline.career_writer,
-        coach_writer=offline.coach_writer,
-        now_fn=lambda: offline.clock.wall,
-        monotonic_fn=lambda: offline.clock.elapsed,
-    )
-    assert report["denominator_source"] == "registry"
-    assert report["universe_version"] == "registry-1"
-    assert report["denominator_competition_ids"] == ["GB1"]
-
-
 def discovery_manifest():
     return {
         "snapshot_id": "registry-1",
@@ -875,8 +935,6 @@ def test_cli_requires_one_actual_registry_version(offline_cli, tmp_path, bad_ver
 
 @pytest.mark.parametrize("value", [True, 1.5, 0, -1, 2**63, "1", "1 OR TRUE"])
 def test_cli_rejects_invalid_journal_snapshot_ids(offline_cli, tmp_path, value):
-    from dags.utils.transfermarkt_current_state import CHECKS_TABLE, SIGNALS_TABLE
-
     path = tmp_path / "pins.json"
     path.write_text(json.dumps({CHECKS_TABLE: value, SIGNALS_TABLE: 1}))
     code, output = offline_cli(
@@ -886,8 +944,6 @@ def test_cli_rejects_invalid_journal_snapshot_ids(offline_cli, tmp_path, value):
 
 
 def test_cli_rejects_invalid_journal_pin_sets(offline_cli, tmp_path):
-    from dags.utils.transfermarkt_current_state import CHECKS_TABLE, SIGNALS_TABLE
-
     path = tmp_path / "pins.json"
     for pins in (
         None,
@@ -969,7 +1025,6 @@ def test_execute_dual_run_uses_one_pinned_registry_and_two_reports(
     from dags.scripts import transfermarkt_daily_report as cli
     from dags.utils import transfermarkt_daily_measure as measure
     from dags.utils import transfermarkt_native_v2 as native
-    from dags.utils.transfermarkt_current_state import CHECKS_TABLE, SIGNALS_TABLE
 
     path = legacy_file(
         tmp_path, [("GB1", "core_club", "1", "wettbewerb", True, "2026")]

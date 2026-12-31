@@ -10,7 +10,6 @@ import pytest
 import sqlglot
 
 from dags.scripts import transfermarkt_traffic_report as cli
-from dags.utils import transfermarkt_backfill_state as backfill
 from dags.utils import transfermarkt_traffic_report as traffic
 from dags.utils.transfermarkt_daily_measure import day_bounds, utc
 
@@ -408,10 +407,20 @@ def scope_row(scope, competition, edition, status, *, manifest=None, evidence=()
             json.dumps({"unavailable_confirmation_days": list(days)}))
 
 
+_SCOPE_DDL = (
+    "CREATE TABLE ops.transfermarkt_backfill_scope_v1 ("
+    "campaign_id VARCHAR, scope_id VARCHAR, status VARCHAR, "
+    "scope_manifest_uri VARCHAR, raw_evidence_ids_json VARCHAR, "
+    "target_json VARCHAR, record_json VARCHAR)"
+)
+_CAMPAIGN_DDL = (
+    "CREATE TABLE ops.transfermarkt_backfill_campaign_v1 ("
+    "campaign_id VARCHAR, status VARCHAR, target_count BIGINT)"
+)
+
+
 def editions(rows, campaign=None):
-    ddl = next(item for item in backfill.ddl_statements() if backfill.SCOPE_TABLE in item)
-    setup = [sqlglot.transpile(ddl.split(" WITH (format")[0].replace("iceberg.ops.", "ops."),
-                               read="trino", write="duckdb")[0]]
+    setup = [_SCOPE_DDL]
     setup += ["INSERT INTO ops.transfermarkt_backfill_scope_v1 (campaign_id, scope_id, status, scope_manifest_uri, "
               "raw_evidence_ids_json, target_json, record_json) VALUES " + ", ".join(
                   "(" + ", ".join("NULL" if v is None else "'" + v.replace("'", "''") + "'" for v in row) + ")"
@@ -420,9 +429,7 @@ def editions(rows, campaign=None):
 
 
 def campaigns(rows, scopes=(), campaign=None):
-    ddl = {item.split("(")[0].split()[-1]: item for item in backfill.ddl_statements()}
-    setup = [sqlglot.transpile(ddl[table].split(" WITH (format")[0].replace("iceberg.ops.", "ops."),
-                               read="trino", write="duckdb")[0] for table in (backfill.CAMPAIGN_TABLE, backfill.SCOPE_TABLE)]
+    setup = [_CAMPAIGN_DDL, _SCOPE_DDL]
     if rows:
         setup.append("INSERT INTO ops.transfermarkt_backfill_campaign_v1 (campaign_id, status, target_count) VALUES "
                      + ", ".join(f"('{c}', '{status}', {count})" for c, status, count in rows))
@@ -614,20 +621,6 @@ def test_cli_malformed_as_of_is_iso_error(capsys):
     assert exit_code.value.code == 2
     captured = capsys.readouterr()
     assert "--as-of должен быть ISO8601 с часовым поясом" in captured.err and captured.out == ""
-
-
-def test_entity_groups_cover_every_label_and_output_name():
-    from dags.scripts.run_transfermarkt_current import _ENTITY_LABELS
-    from dags.scripts.run_transfermarkt_scope_cycle import ENTITY_OUTPUTS
-
-    for group, labels in _ENTITY_LABELS.items():
-        assert traffic.entity_group(group) == group
-        for label in labels:
-            assert traffic.entity_group(label) == group, label
-    for group, outputs in ENTITY_OUTPUTS.items():
-        assert traffic.entity_group(group) == group
-        for _key, name in outputs:
-            assert traffic.entity_group(name) == group, name
 
 
 def test_listing_bytes_meet_squad_memberships_ops():

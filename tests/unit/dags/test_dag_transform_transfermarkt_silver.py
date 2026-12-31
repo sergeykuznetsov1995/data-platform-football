@@ -140,8 +140,6 @@ def test_obsolete_v2_silver_dag_tests_removed_and_live_bronze_preserved():
     for mod_name in (
         "utils.transfermarkt_native_v2",
         "utils.transfermarkt_approval",
-        "utils.transfermarkt_scope_planner",
-        "utils.transfermarkt_scope_state",
         "utils.transfermarkt_registry_publish",
         "utils.transfermarkt_bronze_dq",
     ):

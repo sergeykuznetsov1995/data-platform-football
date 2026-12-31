@@ -22,14 +22,7 @@ def test_canon_rejects_a_half_set_parent_pair(monkeypatch):
         models._assert_budget_canon()
 
 
-def test_canon_and_scope_cycle_accept_the_same_parent_pairs():
-    import pytest
-
-    from dags.scripts.run_transfermarkt_scope_cycle import (
-        ScopeCycleError,
-        _parent_byte_caps,
-    )
-
+def test_canon_accepts_only_valid_parent_pairs():
     scope_hard = models.SCOPE_HARD_PROVIDER_BYTE_CAP
     cases = [
         ((None, None), True),
@@ -45,8 +38,3 @@ def test_canon_and_scope_cycle_accept_the_same_parent_pairs():
     ]
     for (hard, soft), ok in cases:
         assert models.parent_byte_caps_valid(hard, soft) is ok, (hard, soft)
-        if ok:
-            assert _parent_byte_caps(hard, soft) == (hard, soft)
-        else:
-            with pytest.raises(ScopeCycleError):
-                _parent_byte_caps(hard, soft)

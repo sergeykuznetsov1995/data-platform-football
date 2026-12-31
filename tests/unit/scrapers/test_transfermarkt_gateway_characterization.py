@@ -31,7 +31,6 @@ from pathlib import Path
 
 import pytest
 
-from scrapers.transfermarkt import TransfermarktScraper
 from scrapers.transfermarkt.client import (
     LeaseConcurrencyLimited,
     ProxyFilterLeaseProvider,
@@ -493,22 +492,3 @@ def test_recorded_gateway_probe_body_commits_verified_raw_evidence(tmp_path):
     assert replayed == body
     assert record.endpoint == "gateway_probe"
     assert client.get_traffic_stats()["decoded_response_body_bytes"] == len(body)
-
-
-@pytest.mark.unit
-def test_recorded_squad_body_passes_the_endpoint_validator(tmp_path):
-    entry = _recorded_entry("squad", status_code=200)
-    body = _recorded_body(entry)
-    raw_store = RawResponseStore.from_uri((tmp_path / "raw").as_uri())
-    client = _client([_Response(body)], raw_store=raw_store)
-
-    outcome = client.fetch(
-        entry["url"],
-        as_json=False,
-        label="squad",
-        validator=TransfermarktScraper._endpoint_validator("squad", False),
-    )
-
-    assert outcome.status is FetchStatus.OK
-    assert outcome.raw_capture_id
-    assert client.get_raw_attempt_records()[0]["endpoint"] == "squad"

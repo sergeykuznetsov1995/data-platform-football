@@ -65,7 +65,6 @@ def test_build_live_client_wires_proxy_filter_lease_provider(monkeypatch):
 def test_write_options_returns_zero_trino_pyiceberg_writer_without_opening_trino(monkeypatch):
     import trino.dbapi
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
-    from scrapers.transfermarkt.writer import TransfermarktIcebergWriter
 
     monkeypatch.setattr(
         trino.dbapi,
@@ -75,5 +74,4 @@ def test_write_options_returns_zero_trino_pyiceberg_writer_without_opening_trino
     args = SimpleNamespace(write_bronze=True, trino_host="trino", trino_port=8443, trino_user="src_transfermarkt")
     opts = cli._write_options(args)
     assert "connection_factory" not in opts
-    assert isinstance(opts["writer"], TransfermarktIcebergWriter)
-    assert isinstance(opts["writer"].pyiceberg_writer, PyIcebergBronzeWriter)
+    assert isinstance(opts["writer"], PyIcebergBronzeWriter)

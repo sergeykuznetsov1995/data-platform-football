@@ -7,10 +7,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
-from dags.utils.transfermarkt_scope_planner import (
-    _competition_from_joined_row,
-    _edition_from_joined_row,
-)
+from dags.utils.transfermarkt_career_debt import career_debt_ctes
 from scrapers.transfermarkt.denominator import (
     Denominator,
     DenominatorError,
@@ -22,8 +19,16 @@ from scrapers.transfermarkt.registry import (
     EvidenceOrigin,
     Gender,
     TeamType,
+    _competition_from_joined_row,
+    _edition_from_joined_row,
     season_window_year,
 )
+
+REGISTRY_STATE_TABLE = "iceberg.ops.transfermarkt_registry_state_v2"
+SCOPE_MANIFEST_TABLE = "iceberg.ops.transfermarkt_scope_manifest_v2"
+SCOPE_COMPLETION_STATUS = "complete"
+COMPETITIONS_TABLE = "iceberg.bronze.transfermarkt_competitions"
+EDITIONS_TABLE = "iceberg.bronze.transfermarkt_competition_editions"
 
 TIER_BY_SECTION = {
     "First Tier": "1",
@@ -556,11 +561,157 @@ def compare_denominators(
     return report
 
 
+def _sql_literal(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _required_text(name: str, value: Any) -> str:
+    text = str(value).strip()
+    if not text:
+        raise ValueError(f"{name} is required")
+    return text
+
+
+def build_promoted_registry_query(
+    *, registry_snapshot_id: str | None = None, current_only: bool = False,
+) -> str:
+    """Build, but never execute, the promoted registry read query."""
+
+    state_filter = "state_key = 'canonical'"
+    snapshot_filter = ""
+    if registry_snapshot_id is not None:
+        snapshot = _required_text("registry_snapshot_id", registry_snapshot_id)
+        state_filter = (
+            "(state_key = 'canonical' OR regexp_like("
+            "state_key, '^history:[0-9]+$'))"
+        )
+        snapshot_filter = (
+            " AND registry_snapshot_id = " + _sql_literal(snapshot)
+        )
+    return f"""WITH promoted AS (
+    SELECT registry_snapshot_id
+    FROM {REGISTRY_STATE_TABLE}
+    WHERE {state_filter}
+      AND status = 'promoted'
+      AND unknown_active_count = 0{snapshot_filter}
+    ORDER BY revision DESC
+    LIMIT 1
+), {career_debt_ctes()}, last_complete_scope AS (
+    SELECT competition_id, edition_id,
+           with_timezone(committed_at, 'UTC') AS last_success_at
+    FROM (
+        SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY competition_id, edition_id
+            ORDER BY committed_at DESC
+        ) AS rn
+        FROM {SCOPE_MANIFEST_TABLE}
+        WHERE status = '{SCOPE_COMPLETION_STATUS}'
+          -- #1392: a cup scope closed empty from the script-rendered
+          -- /pokalwettbewerb/ page alone proved nothing; it goes back to the
+          -- queue.  New empties carry the tmapi URL, so this marker, not a
+          -- date, selects exactly the old rows.  Rows are kept (reversible).
+          AND NOT (
+              COALESCE(json_extract_scalar(entity_manifest_json,
+                  '$.dq_evidence.scope_capture.listing_status'), '')
+                  = 'authoritative_empty'
+              AND COALESCE(json_extract_scalar(entity_manifest_json,
+                  '$.dq_evidence.scope_capture.listing_source_url'), '')
+                  LIKE '%/pokalwettbewerb/%'
+          )
+    )
+    WHERE rn = 1
+), promoted_competitions AS (
+    SELECT *
+    FROM (
+        SELECT b.*, ROW_NUMBER() OVER (
+            PARTITION BY b.competition_id
+            ORDER BY b.discovered_at DESC, b.source_body_hash DESC
+        ) AS _tm_rn
+        FROM {COMPETITIONS_TABLE} b
+        JOIN promoted p ON p.registry_snapshot_id = b.registry_snapshot_id
+        WHERE b.competition_id IS NOT NULL
+    )
+    WHERE _tm_rn = 1
+), promoted_editions AS (
+    SELECT *
+    FROM (
+        SELECT b.*, ROW_NUMBER() OVER (
+            PARTITION BY b.competition_id, b.edition_id
+            ORDER BY b.discovered_at DESC, b.source_body_hash DESC
+        ) AS _tm_rn
+        FROM {EDITIONS_TABLE} b
+        JOIN promoted p ON p.registry_snapshot_id = b.registry_snapshot_id
+        WHERE b.competition_id IS NOT NULL AND b.edition_id IS NOT NULL
+    )
+    WHERE _tm_rn = 1
+)
+SELECT
+    c.competition_id,
+    c.slug,
+    c.name,
+    c.country,
+    c.confederation,
+    c.competition_type,
+    c.gender,
+    c.team_type,
+    c.age_category,
+    c.season_format AS competition_season_format,
+    c.active AS competition_active,
+    c.source_url AS competition_source_url,
+    -- Iceberg stores these without a zone; discovery writes them in UTC.
+    with_timezone(c.discovered_at, 'UTC') AS competition_discovered_at,
+    c.canonical_competition_id,
+    c.classification_status,
+    c.classification_evidence,
+    c.source_body_hash AS competition_source_body_hash,
+    c.parser_revision AS competition_parser_revision,
+    c.schema_revision AS competition_schema_revision,
+    e.edition_id,
+    e.edition_label,
+    e.canonical_season,
+    e.season_format AS edition_season_format,
+    e.start_date,
+    e.end_date,
+    e.active AS edition_active,
+    e."current" AS is_current,
+    e.participant_count,
+    e.participant_hash,
+    e.source_url AS edition_source_url,
+    with_timezone(e.discovered_at, 'UTC') AS edition_discovered_at,
+    e.source_body_hash AS edition_source_body_hash,
+    e.parser_revision AS edition_parser_revision,
+    e.schema_revision AS edition_schema_revision,
+    p.registry_snapshot_id,
+    s.last_success_at,
+    COALESCE(d.pending, 0) AS career_fetches_pending
+FROM promoted_competitions c
+JOIN promoted_editions e
+  ON e.competition_id = c.competition_id
+JOIN promoted p
+  ON p.registry_snapshot_id = c.registry_snapshot_id
+ AND p.registry_snapshot_id = e.registry_snapshot_id
+LEFT JOIN (
+    SELECT competition_id, edition_id, COUNT(DISTINCT player_id) AS pending
+    FROM career_debt GROUP BY competition_id, edition_id
+) d ON d.competition_id = c.competition_id AND d.edition_id = e.edition_id
+LEFT JOIN last_complete_scope s
+  ON s.competition_id = c.competition_id
+ AND s.edition_id = e.edition_id
+{'WHERE e."current" = TRUE' if current_only else ''}
+ORDER BY c.competition_id, e.edition_id"""
+
+
 __all__ = [
     "ARCHIVE_SECTION",
+    "COMPETITIONS_TABLE",
+    "EDITIONS_TABLE",
+    "REGISTRY_STATE_TABLE",
+    "SCOPE_COMPLETION_STATUS",
+    "SCOPE_MANIFEST_TABLE",
     "TIER_BY_SECTION",
     "RegistryDenominator",
     "UniverseEntry",
+    "build_promoted_registry_query",
     "build_registry_denominator",
     "compare_denominators",
     "current_denominator_snapshot_id",

@@ -8,7 +8,6 @@ from scrapers.transfermarkt import (
     FetchStatus,
     ProxyRequiredError,
     TrafficBudgetExceeded,
-    TransfermarktScraper,
 )
 from scrapers.transfermarkt.client import (
     DEFAULT_HEADERS,
@@ -96,25 +95,6 @@ def _manager(count=2):
             username=f'user{idx}', password=f'secret{idx}',
         )
     return manager
-
-
-@pytest.fixture
-def scraper():
-    return TransfermarktScraper(leagues=['ENG-Premier League'], seasons=[2025])
-
-
-@pytest.mark.unit
-def test_zero_traffic_shape(scraper):
-    stats = scraper.get_traffic_stats()
-    assert stats['proxy_response_bytes'] == 0
-    assert stats['proxy_response_mb'] == 0.0
-    assert stats['decoded_response_body_bytes'] == 0
-    assert stats['request_attempts'] == 0
-    assert stats['retries'] == 0
-    assert stats['status_counts'] == {}
-    assert stats['budget_exhausted'] is False
-    assert stats['circuit_state'] == 'closed'
-    assert stats['top_traffic_urls'] == []
 
 
 @pytest.mark.unit
@@ -637,99 +617,7 @@ def _career_replay(body_sizes, *, empty=False, market_value=False):
         proxy='http://proxy.invalid:8000', client_factory=factory,
         rate_limiter=_NoWaitLimiter(),
     )
-    scraper = TransfermarktScraper()
-    scraper._http_client = client
-    return scraper, client, factory
-
-
-def test_bra4_career_replay_commits_a_window_before_decoded_cap():
-    # Same aggregate bytes/request count as BRA4/2025. Synthetic valid bodies
-    # replay the real fan-out and transport without paid requests or storage.
-    base, remainder = divmod(12608149, 422)
-    sizes = [base + (i < remainder) for i in range(500)]
-    scraper, client, factory = _career_replay(sizes)
-    frame = scraper.read_transfer_events(
-        'ENG-Premier League', 2025,
-        player_ids=[str(i) for i in range(1, 501)], limit=500,
-        decoded_body_soft_stop_bytes=12 * 1024 * 1024 * 3 // 4,
-    )
-    window = scraper.get_career_window('transfer_events')
-    assert len(frame) == len(window['attempted_ids']) == 316
-    assert len(window['deferred_ids']) == 184
-    assert window['stop_reason'] == 'decoded_body_soft_stop'
-    assert client.get_traffic_stats()['decoded_response_body_bytes'] < 12582912
-    assert client.get_traffic_stats()['budget_exhausted'] is False
-    assert sum(len(item.get_calls) for item in factory.clients) == 316
-
-
-@pytest.mark.parametrize('empty', [False, True])
-@pytest.mark.parametrize('soft_stop,expected', [(999, 2), (1000, 2), (1001, 3)])
-def test_career_soft_stop_only_at_whole_player_boundary(empty, soft_stop, expected):
-    scraper, _, factory = _career_replay([500] * 5, empty=empty)
-    frame = scraper.read_transfer_events(
-        'ENG-Premier League', 2025, player_ids=['1', '2', '3', '4', '5'],
-        decoded_body_soft_stop_bytes=soft_stop,
-    )
-    window = scraper.get_career_window('transfer_events')
-    assert window['attempted_ids'] == ['1', '2', '3', '4', '5'][:expected]
-    assert len(frame) == (0 if empty else expected)
-    assert sum(len(item.get_calls) for item in factory.clients) == expected
-    if empty:
-        outcomes = scraper.get_fetch_outcomes()['transfer_events']
-        assert set(outcomes) == set(window['attempted_ids'])
-        assert all(v['status'] == 'authoritative_empty' for v in outcomes.values())
-
-
-def test_career_soft_stop_keeps_hard_cap_failure():
-    scraper, _, _ = _career_replay([12 * 1024 * 1024 + 1])
-    with pytest.raises(TrafficBudgetExceeded, match='decoded-body budget'):
-        scraper.read_transfer_events(
-            'ENG-Premier League', 2025, player_ids=['1'],
-            decoded_body_soft_stop_bytes=9 * 1024 * 1024,
-        )
-
-
-def test_career_window_does_not_turn_zero_work_into_empty_success():
-    from scrapers.transfermarkt.scraper import PartialScrapeError
-
-    scraper, client, factory = _career_replay([500])
-    client._decoded_body_bytes = 1000
-    with pytest.raises(PartialScrapeError, match='no career requests'):
-        scraper.read_transfer_events(
-            'ENG-Premier League', 2025, player_ids=['1'],
-            decoded_body_soft_stop_bytes=1000,
-        )
-    assert factory.clients == []
-
-
-def test_market_value_window_uses_same_whole_career_boundary():
-    scraper, _, factory = _career_replay([500] * 5, market_value=True)
-    frame = scraper.read_market_value_points(
-        'ENG-Premier League', 2025, player_ids=['1', '2', '3', '4', '5'],
-        decoded_body_soft_stop_bytes=1000,
-    )
-    assert list(frame['player_id']) == ['1', '2']
-    assert scraper.get_career_window('market_value_points')['deferred_ids'] == ['3', '4', '5']
-    assert sum(len(c.get_calls) for c in factory.clients) == 2
-
-
-def test_soft_stop_does_not_exclude_failed_attempts_from_quality_ratio(monkeypatch):
-    from scrapers.transfermarkt.scraper import PartialScrapeError
-
-    scraper, client, _ = _career_replay([])
-    payloads = iter([None, {'transfers': []}])
-
-    def fetch(*a, **k):
-        client._decoded_body_bytes += 500
-        return next(payloads)
-
-    monkeypatch.setattr(scraper, '_fetch_json', fetch)
-    with pytest.raises(PartialScrapeError, match='only 1/2'):
-        scraper.read_transfer_events(
-            'ENG-Premier League', 2025, player_ids=[str(i) for i in range(1, 21)],
-            decoded_body_soft_stop_bytes=1000,
-        )
-    assert scraper.get_career_window('transfer_events')['attempted_ids'] == ['1', '2']
+    return None, client, factory
 
 
 @pytest.mark.unit
@@ -836,79 +724,6 @@ def test_socks_proxy_credentials_are_redacted():
     )
 
     assert rendered == 'failed socks5://****:****@proxy.invalid:1080'
-
-
-@pytest.mark.unit
-def test_tm_init_skips_large_pool_prevalidation(tmp_path, monkeypatch):
-    proxy_file = tmp_path / 'proxies.txt'
-    proxy_file.write_text('\n'.join(
-        f'proxy-{idx}.invalid:{8000 + idx}:user{idx}:pass{idx}'
-        for idx in range(11)
-    ))
-    validate = MagicMock(side_effect=AssertionError('must not validate'))
-    monkeypatch.setattr(ProxyManager, 'validate_proxies', validate)
-
-    scraper = TransfermarktScraper(proxy_file=str(proxy_file))
-
-    assert scraper._proxy_manager.total_count == 11
-    assert scraper._proxy_manager.config.rotation_strategy == 'random'
-    validate.assert_not_called()
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize('requested,expected', [(1000, 12), (0, 1), (-5, 1)])
-def test_rate_limit_override_is_clamped_to_safe_range(requested, expected):
-    scraper = TransfermarktScraper(rate_limit=requested)
-
-    assert scraper._rate_limiter.config.max_requests == expected
-    assert scraper._rate_limiter.config.burst_size == 1
-
-
-@pytest.mark.unit
-def test_200_empty_list_is_authoritative_empty_fetch_outcome(monkeypatch):
-    scraper = TransfermarktScraper(proxy='http://user:pass@proxy.invalid:1')
-    factory = _ClientFactory([
-        _FakeResp(b'{"list":[]}', json_value={'list': []}),
-    ])
-    scraper._http_client = TransfermarktHttpClient(
-        proxy='http://user:pass@proxy.invalid:1',
-        client_factory=factory,
-        rate_limiter=_NoWaitLimiter(),
-    )
-
-    frame = scraper.read_market_value_points(
-        'ENG-Premier League', 2025, player_ids=['42'],
-    )
-
-    assert frame.empty
-    outcome = scraper.get_fetch_outcomes()['market_value_points']['42']
-    assert outcome['status'] == 'authoritative_empty'
-    assert outcome['status_code'] == 200
-    assert outcome['row_count'] == 0
-    assert outcome['payload_hash']
-
-
-@pytest.mark.unit
-def test_career_404_cannot_be_negative_cached_or_deleted():
-    scraper = TransfermarktScraper(proxy='http://user:pass@proxy.invalid:1')
-    factory = _ClientFactory([_FakeResp(b'not found', status=404)])
-    scraper._http_client = TransfermarktHttpClient(
-        proxy='http://user:pass@proxy.invalid:1',
-        client_factory=factory,
-        rate_limiter=_NoWaitLimiter(),
-    )
-
-    frame = scraper.read_market_value_points(
-        'ENG-Premier League', 2025, player_ids=['404-player'],
-    )
-
-    assert frame.empty
-    outcome = scraper.get_fetch_outcomes()[
-        'market_value_points'
-    ]['404-player']
-    assert outcome['status'] == 'retry_exhausted'
-    assert outcome['status_code'] == 404
-    assert outcome['row_count'] == 0
 
 
 @pytest.mark.unit

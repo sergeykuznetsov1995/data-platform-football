@@ -33,7 +33,7 @@ def policy_expiry_warnings():
     for name in (
         "standing_approval_policy.json",
         "standing_registry_policy.json",
-        "standing_backfill_policy.json",
+        "achievements_standing_approval_policy.json",
     ):
         path = ROOT / "dags" / "configs" / "transfermarkt" / name
         try:
@@ -373,9 +373,9 @@ def execute_measure(
     from dags.utils.transfermarkt_daily_measure import MeasurementError
     from dags.utils import transfermarkt_native_v2 as native
     from dags.utils.transfermarkt_denominator_registry import (
+        build_promoted_registry_query,
         current_denominator_snapshot_id,
     )
-    from dags.utils.transfermarkt_scope_planner import build_promoted_registry_query
 
     snapshot_id = current_denominator_snapshot_id(registry_snapshot_id, source=source)
     connection = native.connect()

@@ -42,7 +42,9 @@ def test_daily_refresh_engine_builds_expected_dag_graph(monkeypatch):
     assert refresh._init_kwargs["pool"] == "transfermarkt_proxy"
 
 
-def test_daily_refresh_tasks_enforce_standing_policy(monkeypatch):
+def test_daily_refresh_tasks_enforce_standing_policy(monkeypatch, tmp_path):
+    import json
+    from datetime import datetime, timezone
     from dags.utils import transfermarkt_daily_refresh_dag as mod
 
     monkeypatch.delenv("TM_STANDING_POLICY_ENABLED", raising=False)
@@ -51,6 +53,23 @@ def test_daily_refresh_tasks_enforce_standing_policy(monkeypatch):
         mod.run_scan_task(**ctx)
     with pytest.raises(ValueError, match="Disabled|disabled"):
         mod.run_refresh_task(**ctx)
+
+    monkeypatch.setenv("TM_STANDING_POLICY_ENABLED", "true")
+    raw = json.loads(mod.DEFAULT_STANDING_POLICY_PATH.read_text("utf-8"))
+    expired = tmp_path / "expired.json"
+    expired.write_text(
+        json.dumps({**raw, "approved_at": "2024-01-01T00:00:00Z", "expires_at": "2025-01-01T00:00:00Z"}),
+        "utf-8",
+    )
+    monkeypatch.setenv("TM_STANDING_POLICY_PATH", str(expired))
+    with pytest.raises(RuntimeError, match="expired"):
+        mod.require_scheduled_writes()
+
+    valid = mod.validate_daily_refresh_standing_policy(
+        now=datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc),
+        policy_path=mod.DEFAULT_STANDING_POLICY_PATH,
+    )
+    assert valid.dag_id == mod.DAG_ID
 
 
 def test_run_scan_task_rotates_leases_across_chunks(monkeypatch, tmp_path):

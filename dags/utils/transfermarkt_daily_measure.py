@@ -11,14 +11,78 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
+import numbers
 import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
-from dags.utils.transfermarkt_backfill_state import ATTEMPT_TABLE, BATCH_TABLE, SCOPE_TABLE
-from scrapers.transfermarkt.current_capture import semantic_signature
 from scrapers.transfermarkt.registry import RegistryError, deterministic_scope_id
+
+SCOPE_TABLE = "iceberg.ops.transfermarkt_backfill_scope_v1"
+ATTEMPT_TABLE = "iceberg.ops.transfermarkt_backfill_attempt_v1"
+BATCH_TABLE = "iceberg.ops.transfermarkt_backfill_batch_v1"
+
+_ROW_TIMESTAMP_COLUMNS = frozenset({"fetched_at", "observed_at", "_ingested_at", "first_seen_at"})
+
+
+def _semantic_json(value: Any) -> str:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+        default=lambda v: v.isoformat() if isinstance(v, (date, datetime)) else str(v),
+    )
+
+
+def semantic_signature(value: Any) -> str:
+    """Only normalized semantic values enter the content address."""
+    return hashlib.sha256(_semantic_json(value).encode("utf-8")).hexdigest()
+
+
+def _cell(column: str, value: Any) -> Any:
+    """Store-independent value for one frame cell."""
+    import numpy as np
+    import pandas as pd
+
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple, dict, set, bytes)):
+        try:
+            if bool(pd.isna(value)):
+                return None
+        except (TypeError, ValueError):
+            pass
+    if column in _ROW_TIMESTAMP_COLUMNS:
+        parsed = pd.Timestamp(value)
+        if parsed.tzinfo is not None:
+            parsed = parsed.tz_convert("UTC").tz_localize(None)
+        return parsed.isoformat(timespec="microseconds")
+    if isinstance(value, (bool, np.bool_)):
+        return "true" if value else "false"
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        return str(int(number)) if number.is_integer() else repr(number)
+    text = str(value)
+    if text in {"nan", "NaT", "<NA>", "None"}:
+        return "__NULL__"
+    return text
+
+
+def _rows(frame: Any) -> list[tuple[Any, ...]]:
+    rows = [
+        tuple(_cell(column, value) for column, value in zip(frame.columns, row))
+        for row in frame.itertuples(index=False, name=None)
+    ]
+    return sorted(rows, key=lambda row: json.dumps(row))
 
 SIGNALS_TABLE = 'iceberg.ops.transfermarkt_current_signals_v1'
 CHECKS_TABLE = 'iceberg.ops.transfermarkt_current_checks_v1'
@@ -114,7 +178,7 @@ def current_scope_targets(
             selected[competition] = row
     targets: list[CurrentTarget] = []
     blocked = dict(quarantined or {})
-    from .transfermarkt_scope_planner import _competition_from_joined_row, _edition_from_joined_row
+    from scrapers.transfermarkt.registry import _competition_from_joined_row, _edition_from_joined_row
 
     for competition, denominator_row in sorted(selected.items()):
         if competition in blocked:
@@ -455,9 +519,8 @@ def import_site_sample(samples: Iterable[Mapping[str, Any]], *, evidence_dir: Pa
     boolean supplied by the importer. No collector or live connection is used.
     """
     from bs4 import BeautifulSoup
-    from scrapers.transfermarkt.scraper import (_parse_squad_page, _parse_mv_history, _parse_transfers,
-                                               _parse_coach_history, _source_row_semantic_error)
-    from scrapers.transfermarkt.writer import _rows
+    from scrapers.transfermarkt.parsing import (_parse_squad_page, _parse_mv_history, _parse_transfers,
+                                                _parse_coach_history, _source_row_semantic_error)
     import pandas as pd
 
     start, end = day_bounds(day)
