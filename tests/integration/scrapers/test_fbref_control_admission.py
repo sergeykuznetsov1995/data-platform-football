@@ -1694,3 +1694,180 @@ def test_1325_resumed_enrichment_yields_to_new_urgent_and_uses_spare_capacity(is
     spare = store.create_due_run_cohort(run, limit=25)
     assert len(spare) == 25
     assert len(store.claim_targets(run, "worker", limit=25)) == 25
+
+
+def test_wave2_summary_rollup_fast_path_and_history_reconcile(
+    isolated_postgres_uri,
+):
+    """Real PostgreSQL 16 verification of all Wave 2 summary-rollup SQL paths."""
+    from scrapers.fbref.control import FrontierTarget
+    from scrapers.fbref.history import HistoryCampaign
+
+    store = ControlStore(isolated_postgres_uri)
+    snap = str(uuid.uuid4())
+    with store._transaction() as cursor:
+        cursor.execute(
+            """INSERT INTO fbref_control.registry_snapshot(snapshot_id,successful,fetched_at)
+               VALUES (%s,true,clock_timestamp())""",
+            (snap,),
+        )
+        cursor.execute(
+            """INSERT INTO fbref_control.competition_registry(
+                 competition_id,canonical_url,name,gender,classification,crawl_state,
+                 first_seen_at,last_seen_at,first_snapshot_id,last_snapshot_id)
+               VALUES ('9','https://fbref.com/en/comps/9','Premier League','male','league:club','active',
+                       clock_timestamp(),clock_timestamp(),%s,%s)""",
+            (snap, snap),
+        )
+        cursor.execute(
+            """INSERT INTO fbref_control.season_registry(
+                 competition_id,season_id,canonical_url,is_current,
+                 first_seen_at,last_seen_at,first_snapshot_id,last_snapshot_id)
+               VALUES ('9','2026-2027','https://fbref.com/en/comps/9/2026-2027',true,
+                       clock_timestamp(),clock_timestamp(),%s,%s),
+                      ('9','2025-2026','https://fbref.com/en/comps/9/2025-2026',false,
+                       clock_timestamp(),clock_timestamp(),%s,%s)""",
+            (snap, snap, snap, snap),
+        )
+
+    store.upsert_frontier_target(
+        FrontierTarget(
+            "fbref:squad:wave2-cur",
+            "squad",
+            "https://fbref.com/en/squads/11111111/Team",
+            {"competition_id": "9", "season_id": "2026-2027"},
+            "weekly",
+            50,
+        )
+    )
+    store.upsert_frontier_target(
+        FrontierTarget(
+            "fbref:match:wave2-cur",
+            "match",
+            "https://fbref.com/en/matches/22222222/Match",
+            {"competition_id": "9", "season_id": "2026-2027", "match_id": "22222222"},
+            "daily",
+            80,
+        )
+    )
+    store.upsert_frontier_target(
+        FrontierTarget(
+            "fbref:season:9:2025-2026",
+            "season",
+            "https://fbref.com/en/comps/9/2025-2026/2025-2026-Stats",
+            {"competition_id": "9", "season_id": "2025-2026"},
+            "historical_once",
+            10,
+        )
+    )
+    store.upsert_frontier_target(
+        FrontierTarget(
+            "fbref:match:wave2-hist",
+            "match",
+            "https://fbref.com/en/matches/33333333/Hist-Match",
+            {},
+            "historical_once",
+            10,
+        )
+    )
+    with store._transaction() as cursor:
+        cursor.execute(
+            """INSERT INTO fbref_control.frontier_provenance(
+                 provenance_id,parent_target_id,child_target_id,relation,
+                 carried_competition_id,carried_season_id,
+                 parent_content_hash,parser_version)
+               VALUES (%s,'fbref:season:9:2025-2026','fbref:match:wave2-hist','match',
+                       '9','2025-2026','hash-wave2','parser-wave2')""",
+            (str(uuid.uuid4()),),
+        )
+
+    store.backfill_page_scopes(batch_size=100)
+    store.refresh_page_scopes()
+
+    with store._transaction() as cursor:
+        assert store._summary_rollup_ready(cursor) is True
+        full_cte = store._full_frontier_scope_cte(cursor)
+        assert "WITH canonical_scope AS" in full_cte
+        assert "scope_frontier.source" in full_cte
+
+    # 1. Full and targeted reconcile_frontier_scope
+    assert isinstance(store.reconcile_frontier_scope(), dict)
+    assert isinstance(
+        store.reconcile_frontier_scope(target_ids=["fbref:match:wave2-hist"]), dict
+    )
+
+    # 2. normalize_current_enrichment moves current squad weekly -> monthly
+    store.normalize_current_enrichment()
+    assert store.get_frontier_target("fbref:squad:wave2-cur")["refresh_policy"] == "monthly"
+
+    # 3. HistoryCampaign.reconcile() full and only_in_progress=True use canonical_scope
+    campaign = HistoryCampaign(store)
+    full_summary = campaign.reconcile()
+    assert full_summary["years"]["2025"]["in_progress"] == 1
+    in_progress_summary = campaign.reconcile(only_in_progress=True)
+    assert in_progress_summary["years"]["2025"]["in_progress"] == 1
+
+    # 4. Backfill history run select + create_due_run_cohort + claim_targets
+    backfill_run = store.create_run("backfill", request_limit=100, byte_limit=50 * 1024 * 1024)
+    store.start_run(backfill_run)
+    selected = campaign.select(backfill_run)
+    assert [(row["competition_id"], row["season_id"]) for row in selected] == [
+        ("9", "2025-2026")
+    ]
+    cohort = store.create_due_run_cohort(
+        backfill_run,
+        page_kinds=("season", "match"),
+        refresh_policies=("historical_once",),
+        limit=5,
+    )
+    assert sorted(item.target_id for item in cohort) == [
+        "fbref:match:wave2-hist",
+        "fbref:season:9:2025-2026",
+    ]
+    leases = store.claim_targets(
+        backfill_run,
+        "worker-1",
+        page_kinds=("season", "match"),
+        refresh_policies=("historical_once",),
+        limit=5,
+    )
+    assert sorted(lease.target_id for lease in leases) == [
+        "fbref:match:wave2-hist",
+        "fbref:season:9:2025-2026",
+    ]
+
+    # 5. Current run get_run_summary via summary rollup CTE
+    current_run = store.create_run("current", request_limit=100, byte_limit=50 * 1024 * 1024)
+    store.start_run(current_run)
+    run_summary = store.get_run_summary(current_run)
+    assert run_summary["run_id"] == current_run
+
+    # 6. record_dataset_manifest_batch: insert, idempotent repeat, and conflict
+    entries = [
+        {
+            "target_id": "fbref:match:wave2-cur",
+            "content_hash": "hash-m1",
+            "parser_version": "pv1",
+            "dataset": "typed:match_meta",
+            "availability": "available",
+            "parse_status": "succeeded",
+            "persistence_status": "succeeded",
+            "validation_status": "succeeded",
+            "row_count": 1,
+        },
+        {
+            "target_id": "fbref:match:wave2-cur",
+            "content_hash": "hash-m1",
+            "parser_version": "pv1",
+            "dataset": "typed:lineups",
+            "availability": "available",
+            "parse_status": "succeeded",
+            "persistence_status": "succeeded",
+            "validation_status": "succeeded",
+            "row_count": 22,
+        },
+    ]
+    store.record_dataset_manifest_batch(entries)
+    store.record_dataset_manifest_batch(entries)
+    with pytest.raises(StateConflict):
+        store.record_dataset_manifest_batch([{**entries[0], "row_count": 2}])

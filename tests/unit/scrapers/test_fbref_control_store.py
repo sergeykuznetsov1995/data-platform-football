@@ -3612,6 +3612,8 @@ def test_wave2_record_dataset_manifest_batch_locks_and_checks_immutability():
 
 
 def test_wave2_summary_rollup_fast_path_skips_frontier_provenance(monkeypatch):
+    from scrapers.fbref.history import HistoryCampaign
+
     run_id = str(uuid.uuid4())
     seen = []
 
@@ -3641,9 +3643,16 @@ def test_wave2_summary_rollup_fast_path_skips_frontier_provenance(monkeypatch):
     store.reconcile_frontier_scope()
     store.reconcile_frontier_scope(target_ids=["fbref:match:1"])
     store.normalize_current_enrichment()
+    HistoryCampaign(store).reconcile()
+    HistoryCampaign(store).reconcile(only_in_progress=True)
     store.create_due_run_cohort(run_id, page_kinds=("match",), refresh_policies=("historical_once",), limit=5)
     store.claim_targets(run_id, "worker-1", page_kinds=("match",), refresh_policies=("historical_once",), limit=5)
 
+    canonical_joins = [sql for sql, _ in seen if "LEFT JOIN canonical_scope" in sql]
+    assert len(canonical_joins) == 2
+    for sql in canonical_joins:
+        assert "WITH canonical_scope AS (" in sql
+        assert "scope_frontier.source" in sql
     for sql, _params in seen:
         assert "frontier_provenance" not in sql
     assert any("page_scope_summary AS summary" in sql for sql, _ in seen)
