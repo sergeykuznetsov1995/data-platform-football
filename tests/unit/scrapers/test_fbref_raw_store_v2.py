@@ -702,3 +702,42 @@ def test_v1_import_fails_closed_on_source_identity_mismatch(tmp_path):
             logical_refresh_id="refresh-import",
         )
     assert not store.has_fetch("refresh-import")
+
+
+def test_v2_http_200_uses_target_mirror_without_reading_prior_blob_or_history(
+    tmp_path, monkeypatch
+):
+    store = _store(tmp_path)
+    target = match_page_target("a071faa8")
+    store.commit_fetch(
+        target,
+        b"<html>first</html>",
+        logical_refresh_id="refresh-1",
+        http_status=200,
+    )
+    store.commit_fetch(
+        target,
+        b"<html>second</html>",
+        logical_refresh_id="refresh-2",
+        http_status=200,
+    )
+
+    def _forbid_history(_target):
+        raise AssertionError("O(N) history scan must not run on normal HTTP 200")
+
+    def _forbid_load_latest(_target):
+        raise AssertionError("prior HTML blob must not be downloaded on HTTP 200")
+
+    monkeypatch.setattr(store, "_latest_history_record", _forbid_history)
+    monkeypatch.setattr(store, "load_latest_response", _forbid_load_latest)
+
+    third = store.commit_fetch(
+        target,
+        b"<html>third</html>",
+        logical_refresh_id="refresh-3",
+        http_status=200,
+    )
+    assert third.content_changed is True
+    body, latest = store.load_fetch(third.logical_refresh_id)
+    assert body == b"<html>third</html>"
+    assert latest.previous_content_hash is not None

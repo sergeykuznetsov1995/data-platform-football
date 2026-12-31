@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import threading
 import uuid
 import zlib
 from dataclasses import asdict, dataclass
@@ -271,6 +272,7 @@ class RawPageStore:
     def __init__(self, filesystem: fs.FileSystem, root: str) -> None:
         self.filesystem = filesystem
         self.root = root.strip("/") if not root.startswith("/") else root.rstrip("/")
+        self._mirror_lock = threading.Lock()
 
     @classmethod
     def from_uri(cls, uri: str) -> "RawPageStore":
@@ -549,6 +551,21 @@ class RawPageStore:
                 return record
         return None
 
+    def _latest_target_record_metadata(
+        self,
+        target: PageTarget,
+    ) -> Optional[RawFetchRecord]:
+        """Read latest target metadata without downloading HTML or listing full history."""
+
+        mirror_key = self._v2_target_manifest_key(target)
+        if self._exists(mirror_key):
+            record = self._fetch_record(
+                self._read_json(mirror_key), mirror_key
+            )
+            self._validate_recovery_identity(target, record, version="v2")
+            return record
+        return self._latest_history_record(target)
+
     def _publish_target_record(
         self,
         target: PageTarget,
@@ -561,6 +578,27 @@ class RawPageStore:
         )
         self._write_immutable_json(history_key, asdict(record))
         mirror_key = self._v2_target_manifest_key(target)
+        with self._mirror_lock:
+            if self._exists(mirror_key):
+                current_mirror = self._fetch_record(
+                    self._read_json(mirror_key), mirror_key
+                )
+                self._validate_recovery_identity(
+                    target, current_mirror, version="v2"
+                )
+                if self._fetch_order(current_mirror) > self._fetch_order(record):
+                    current_history_key = self._v2_target_history_manifest_key(
+                        target, current_mirror.logical_refresh_id
+                    )
+                    if self._exists(current_history_key):
+                        return
+                else:
+                    self._write_json(mirror_key, asdict(record))
+                    mirrored = self._fetch_record(
+                        self._read_json(mirror_key), mirror_key
+                    )
+                    if mirrored.logical_refresh_id == record.logical_refresh_id:
+                        return
         for _ in range(3):
             latest = self._latest_history_record(target)
             if latest is None:  # pragma: no cover - candidate was just verified
@@ -1038,11 +1076,13 @@ class RawPageStore:
                     "A 304 base_content_hash has no committed raw content"
                 )
             self._load_record_blob(previous, response=False)
-        else:
+        elif status == 304:
             try:
                 _, previous = self.load_latest_response(target)
             except RawPageNotFound:
                 pass
+        else:
+            previous = self._latest_target_record_metadata(target)
 
         response_hash, response_blob_key, response_encoded = (
             self._store_verified_blob(body)

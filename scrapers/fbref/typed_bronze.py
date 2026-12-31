@@ -883,6 +883,18 @@ class TypedSquadRosterPersistItem:
 
 
 @dataclass(frozen=True)
+class TypedSourcePartitionPersistItem:
+    """One already-parsed schedule or season-stats dataset ready for batch persistence."""
+
+    dataset: str
+    table: str
+    result: DatasetParseResult
+    context: TypedSourceContext
+    run_id: str
+    source_target_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class _ValidatedMatchPersistItem:
     item: TypedMatchPersistItem
     actions: Mapping[str, str]
@@ -1377,6 +1389,7 @@ class FBrefTypedBronzeWriter:
         # introduce an additive parser column, while a transient failed
         # existence probe must never become a cached "table is absent" decision.
         self._known_tables: set[str] = set()
+        self._absent_tables: set[str] = set()
         self._table_columns: Dict[str, Dict[str, str]] = {}
         self._table_schemas: Dict[str, pa.Schema] = {}
 
@@ -1472,6 +1485,7 @@ class FBrefTypedBronzeWriter:
         self._table_schemas[table] = arrow_schema
         self._table_columns[table] = self._schema_to_columns_map(arrow_schema)
         self._known_tables.add(table)
+        self._absent_tables.discard(table)
         return arrow_schema
 
     def _cached_table_columns(self, table: str) -> Dict[str, str]:
@@ -1550,6 +1564,7 @@ class FBrefTypedBronzeWriter:
             resolved_schema
         )
         self._known_tables.add(table)
+        self._absent_tables.discard(table)
         return dict(self._table_columns[table])
 
     @staticmethod
@@ -1706,17 +1721,21 @@ class FBrefTypedBronzeWriter:
         context: TypedSourceContext,
         run_id: str,
     ) -> int:
+        if table in self._absent_tables:
+            return 0
         if table not in self._known_tables:
             exists, arrow_schema = pyiceberg_table_exists(
                 self.pyiceberg_writer, self.schema, table
             )
             if not exists or arrow_schema is None:
+                self._absent_tables.add(table)
                 return 0
             self._table_schemas[table] = arrow_schema
             self._table_columns[table] = self._schema_to_columns_map(
                 arrow_schema
             )
             self._known_tables.add(table)
+            self._absent_tables.discard(table)
 
         existing = self._cached_table_columns(table)
         missing_source_cols = [
@@ -2022,6 +2041,9 @@ class FBrefTypedBronzeWriter:
                     write.table, write.decorated
                 )
                 continue
+            if write.table in self._absent_tables:
+                absent_clear_tables.add(write.table)
+                continue
             if write.table not in self._known_tables:
                 exists, arrow_schema = pyiceberg_table_exists(
                     self.pyiceberg_writer, self.schema, write.table
@@ -2032,7 +2054,9 @@ class FBrefTypedBronzeWriter:
                         self._schema_to_columns_map(arrow_schema)
                     )
                     self._known_tables.add(write.table)
+                    self._absent_tables.discard(write.table)
                 else:
+                    self._absent_tables.add(write.table)
                     absent_clear_tables.add(write.table)
             if write.table not in absent_clear_tables:
                 target_column_types[write.table] = (
@@ -2166,7 +2190,7 @@ class FBrefTypedBronzeWriter:
         ] = {}
         for mid in affected_match_ids:
             match_rows = rows_by_match.get(mid, [])
-            if mid in existing_ids or not match_rows:
+            if mid in existing_ids:
                 part_scope = self._partition_scope_for_context(
                     table, match_contexts[mid]
                 )
@@ -2177,7 +2201,7 @@ class FBrefTypedBronzeWriter:
                 replace_by_partition.setdefault(
                     tuple(sorted(part_scope.items())), []
                 ).append((replace_scope, match_rows))
-            else:
+            elif match_rows:
                 new_rows.extend(match_rows)
 
         if new_rows:
@@ -2669,11 +2693,17 @@ class FBrefTypedBronzeWriter:
 
         batchable_exist_checks = [*[(idx, item) for idx, item, _ in prepared_writes], *clear_items]
         if batchable_exist_checks:
-            if not prepared_writes and SQUAD_ROSTER_TABLE not in self._known_tables:
+            if not prepared_writes and SQUAD_ROSTER_TABLE in self._absent_tables:
+                for idx, _item in clear_items:
+                    counts_by_idx[idx] = {"squad_roster": 0}
+                clear_items = []
+                batchable_exist_checks = []
+            elif not prepared_writes and SQUAD_ROSTER_TABLE not in self._known_tables:
                 exists, arrow_schema = pyiceberg_table_exists(
                     self.pyiceberg_writer, self.schema, SQUAD_ROSTER_TABLE
                 )
                 if not exists or arrow_schema is None:
+                    self._absent_tables.add(SQUAD_ROSTER_TABLE)
                     for idx, _item in clear_items:
                         counts_by_idx[idx] = {"squad_roster": 0}
                     clear_items = []
@@ -2684,6 +2714,7 @@ class FBrefTypedBronzeWriter:
                         self._schema_to_columns_map(arrow_schema)
                     )
                     self._known_tables.add(SQUAD_ROSTER_TABLE)
+                    self._absent_tables.discard(SQUAD_ROSTER_TABLE)
 
         if batchable_exist_checks:
             self._require_textual_scope_columns(
@@ -2854,17 +2885,21 @@ class FBrefTypedBronzeWriter:
             scope_columns.append("source_competition_id")
 
         if action == "clear":
+            if table in self._absent_tables:
+                return {dataset: 0}
             if table not in self._known_tables:
                 exists, arrow_schema = pyiceberg_table_exists(
                     self.pyiceberg_writer, self.schema, table
                 )
                 if not exists or arrow_schema is None:
+                    self._absent_tables.add(table)
                     return {dataset: 0}
                 self._table_schemas[table] = arrow_schema
                 self._table_columns[table] = self._schema_to_columns_map(
                     arrow_schema
                 )
                 self._known_tables.add(table)
+                self._absent_tables.discard(table)
             self._require_textual_scope_columns(
                 table, self._cached_table_columns(table), tuple(scope_columns)
             )
@@ -2966,6 +3001,525 @@ class FBrefTypedBronzeWriter:
                 f"Incomplete write for {table}: {res.rows_written} of {len(rows)}"
             )
         return {dataset: len(rows)}
+
+    def persist_source_partition_batch(
+        self, items: Sequence[TypedSourcePartitionPersistItem]
+    ) -> list[Dict[str, int]]:
+        """Persist a cohort of schedule and season-stats datasets in batched Iceberg commits."""
+
+        materialized = tuple(items)
+        if not materialized:
+            return []
+        counts_by_idx: list[Dict[str, int]] = [{} for _ in materialized]
+        by_table: dict[str, list[tuple[int, TypedSourcePartitionPersistItem, str]]] = {}
+        standings_items: list[tuple[int, TypedSourcePartitionPersistItem]] = []
+        ingested_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        for idx, item in enumerate(materialized):
+            action = _persistence_action(item.result)
+            if action == "skip":
+                continue
+            if item.dataset == "standings":
+                standings_items.append((idx, item))
+                continue
+            by_table.setdefault(item.table, []).append((idx, item, action))
+
+        for table, table_entries in by_table.items():
+            # Duplicate (comp, season) keys within one batch fall back sequentially
+            # so later observations win deterministically.
+            keys_seen: set[tuple[str, str]] = set()
+            has_duplicate = False
+            for _idx, item, _action in table_entries:
+                key = (
+                    str(item.context.source_competition_id),
+                    str(item.context.source_season_id),
+                )
+                if key in keys_seen:
+                    has_duplicate = True
+                    break
+                keys_seen.add(key)
+
+            if has_duplicate or not callable(
+                getattr(self.pyiceberg_writer, "load_table", None)
+            ):
+                for idx, item, action in table_entries:
+                    if action == "clear":
+                        counts_by_idx[idx][item.dataset] = (
+                            self._persist_source_partition_empty(
+                                table=table,
+                                context=item.context,
+                                run_id=item.run_id,
+                            )
+                        )
+                    else:
+                        assert item.result.frame is not None
+                        counts_by_idx[idx][item.dataset] = (
+                            self._persist_source_partition_frame(
+                                dataset=item.dataset,
+                                table=table,
+                                frame=item.result.frame,
+                                context=item.context,
+                                run_id=item.run_id,
+                                ingested_at=ingested_at,
+                            )
+                        )
+                continue
+
+            prepared_writes: list[
+                tuple[int, TypedSourcePartitionPersistItem, pd.DataFrame]
+            ] = []
+            clear_entries: list[tuple[int, TypedSourcePartitionPersistItem]] = []
+            for idx, item, action in table_entries:
+                if action == "clear":
+                    clear_entries.append((idx, item))
+                    continue
+                assert item.result.frame is not None
+                decorated = self._decorate(
+                    item.result.frame,
+                    dataset=item.dataset,
+                    context=item.context,
+                    run_id=item.run_id,
+                    ingested_at=ingested_at,
+                )
+                self._ensure_table(table, decorated)
+                prepared_writes.append((idx, item, decorated))
+
+            if not prepared_writes:
+                if table in self._absent_tables:
+                    for idx, item in clear_entries:
+                        counts_by_idx[idx][item.dataset] = 0
+                    continue
+                if table not in self._known_tables:
+                    exists, arrow_schema = pyiceberg_table_exists(
+                        self.pyiceberg_writer, self.schema, table
+                    )
+                    if not exists or arrow_schema is None:
+                        self._absent_tables.add(table)
+                        for idx, item in clear_entries:
+                            counts_by_idx[idx][item.dataset] = 0
+                        continue
+                    self._table_schemas[table] = arrow_schema
+                    self._table_columns[table] = self._schema_to_columns_map(
+                        arrow_schema
+                    )
+                    self._known_tables.add(table)
+                    self._absent_tables.discard(table)
+
+            target_types = self._cached_table_columns(table)
+            missing_source_cols = [
+                col
+                for col in ("source_competition_id", "source_season_id")
+                if col.casefold() not in target_types
+            ]
+            if missing_source_cols:
+                current_schema = self._cached_table_schema(table)
+                evolved_desired = pa.schema(
+                    [
+                        *current_schema,
+                        *(
+                            pa.field(col, pa.string(), nullable=True)
+                            for col in missing_source_cols
+                        ),
+                    ]
+                )
+                resolved = ensure_and_evolve_pyiceberg_table(
+                    self.pyiceberg_writer,
+                    self.schema,
+                    table,
+                    evolved_desired,
+                    known_existing=True,
+                )
+                self._table_schemas[table] = resolved
+                self._table_columns[table] = self._schema_to_columns_map(resolved)
+                target_types = dict(self._table_columns[table])
+
+            self._require_textual_scope_columns(
+                table,
+                target_types,
+                ("source_competition_id", "source_season_id"),
+            )
+            target_schema = self._cached_table_schema(table)
+
+            all_entries = [
+                *[(idx, item) for idx, item, _frame in prepared_writes],
+                *clear_entries,
+            ]
+            purged_partitions: set[tuple[str, int]] = set()
+            for _idx, item in all_entries:
+                if item.context.season is None:
+                    continue
+                pk = (str(item.context.league), int(item.context.season))
+                if pk in purged_partitions:
+                    continue
+                purged_partitions.add(pk)
+                self._purge_legacy_null_source_rows_if_present(
+                    table=table,
+                    context=item.context,
+                    run_id=item.run_id,
+                    target_schema=target_schema,
+                )
+
+            grouped: dict[
+                tuple[tuple[str, Any], ...],
+                list[TypedSourcePartitionPersistItem],
+            ] = {}
+            for _idx, item in all_entries:
+                part_scope = self._partition_scope_for_context(table, item.context)
+                grouped.setdefault(tuple(sorted(part_scope.items())), []).append(item)
+
+            existing_keys: set[tuple[str, str]] = set()
+            for part_items, group_items in grouped.items():
+                in_filters: Dict[str, Sequence[Any]] = {
+                    col: [val] for col, val in part_items
+                }
+                in_filters["source_competition_id"] = list(
+                    dict.fromkeys(
+                        str(it.context.source_competition_id) for it in group_items
+                    )
+                )
+                in_filters["source_season_id"] = list(
+                    dict.fromkeys(
+                        str(it.context.source_season_id) for it in group_items
+                    )
+                )
+                existing_tuples = scan_existing_tuples_for_in_filter(
+                    self.pyiceberg_writer,
+                    self.schema,
+                    table,
+                    in_filters=in_filters,
+                    select_columns=("source_competition_id", "source_season_id"),
+                )
+                existing_keys.update((str(t[0]), str(t[1])) for t in existing_tuples)
+
+            new_rows: list[dict[str, Any]] = []
+            replace_by_partition: dict[
+                tuple[tuple[str, Any], ...],
+                list[tuple[Mapping[str, Any], list[dict[str, Any]]]],
+            ] = {}
+            batch_id = str(all_entries[-1][1].run_id)
+
+            for idx, item, decorated in prepared_writes:
+                rows = dataframe_to_normalized_rows(decorated, target_schema)
+                _validate_rows_against_arrow_schema(rows, target_schema)
+                counts_by_idx[idx][item.dataset] = len(rows)
+                key = (
+                    str(item.context.source_competition_id),
+                    str(item.context.source_season_id),
+                )
+                if key in existing_keys:
+                    part_scope = self._partition_scope_for_context(
+                        table, item.context
+                    )
+                    scope = {
+                        **part_scope,
+                        "source_competition_id": key[0],
+                        "source_season_id": key[1],
+                    }
+                    replace_by_partition.setdefault(
+                        tuple(sorted(part_scope.items())), []
+                    ).append((scope, rows))
+                else:
+                    new_rows.extend(rows)
+
+            for idx, item in clear_entries:
+                counts_by_idx[idx][item.dataset] = 0
+                key = (
+                    str(item.context.source_competition_id),
+                    str(item.context.source_season_id),
+                )
+                if key in existing_keys:
+                    part_scope = self._partition_scope_for_context(
+                        table, item.context
+                    )
+                    scope = {
+                        **part_scope,
+                        "source_competition_id": key[0],
+                        "source_season_id": key[1],
+                    }
+                    replace_by_partition.setdefault(
+                        tuple(sorted(part_scope.items())), []
+                    ).append((scope, []))
+
+            if new_rows:
+                append_spec = WriteSpec(
+                    database=self.schema,
+                    table=table,
+                    mode="append",
+                    natural_key=(),
+                    scope_filter={},
+                    source="fbref",
+                    batch_id=batch_id,
+                )
+                append_res: WriteResult = call_pyiceberg_io(
+                    f"append {self.schema}.{table}",
+                    lambda r=new_rows, sp=append_spec: self.pyiceberg_writer.commit_batch(
+                        r, sp
+                    ),
+                )
+                if (
+                    not append_res.skipped_idempotent
+                    and append_res.rows_written != len(new_rows)
+                ):
+                    raise TypedBronzePersistenceError(
+                        f"Row count mismatch for {table}: "
+                        f"written={append_res.rows_written}, expected={len(new_rows)}"
+                    )
+
+            for replace_items in replace_by_partition.values():
+                self._commit_batched_replace_scopes(
+                    table=table,
+                    scope_items=replace_items,
+                    batch_id=batch_id,
+                )
+
+        if standings_items:
+            standings_counts = self.persist_standings_snapshots(
+                [item for _idx, item in standings_items]
+            )
+            for (idx, _item), count_map in zip(standings_items, standings_counts):
+                counts_by_idx[idx].update(count_map)
+
+        return counts_by_idx
+
+    def persist_standings_snapshots(
+        self, items: Sequence[TypedSourcePartitionPersistItem]
+    ) -> list[Dict[str, int]]:
+        """Persist a cohort of standings snapshots in batched Iceberg commits."""
+
+        materialized = tuple(items)
+        if not materialized:
+            return []
+        table = SEASON_DATASET_TABLES["standings"]
+        if len(materialized) == 1 or not callable(
+            getattr(self.pyiceberg_writer, "load_table", None)
+        ):
+            return [
+                self.persist_table_snapshot(
+                    item.result,
+                    source_target_id=str(item.source_target_id or ""),
+                    season_id=item.context.source_season_id,
+                    context=item.context,
+                    run_id=item.run_id,
+                )
+                for item in materialized
+            ]
+
+        seen_keys: set[tuple[str, str, str]] = set()
+        for item in materialized:
+            if not item.source_target_id:
+                raise TypedBronzePersistenceError(
+                    "Standings require their stable source target ID"
+                )
+            key = (
+                item.source_target_id,
+                str(item.context.source_competition_id),
+                str(item.context.source_season_id),
+            )
+            if key in seen_keys:
+                return [
+                    self.persist_table_snapshot(
+                        it.result,
+                        source_target_id=str(it.source_target_id or ""),
+                        season_id=it.context.source_season_id,
+                        context=it.context,
+                        run_id=it.run_id,
+                    )
+                    for it in materialized
+                ]
+            seen_keys.add(key)
+
+        counts_by_idx: dict[int, Dict[str, int]] = {}
+        prepared_writes: list[
+            tuple[int, TypedSourcePartitionPersistItem, pd.DataFrame]
+        ] = []
+        clear_items: list[tuple[int, TypedSourcePartitionPersistItem]] = []
+        ingested_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        for idx, item in enumerate(materialized):
+            action = _persistence_action(item.result)
+            if action == "skip":
+                counts_by_idx[idx] = {}
+                continue
+            if action == "clear":
+                clear_items.append((idx, item))
+                continue
+            frame = self._prepare_table_snapshot_frame(
+                item.result,
+                source_target_id=str(item.source_target_id),
+                season_id=item.context.source_season_id,
+                context=item.context,
+                run_id=item.run_id,
+                ingested_at=ingested_at,
+            )
+            self._ensure_table(table, frame, schema=FBREF_STANDINGS_SCHEMA)
+            prepared_writes.append((idx, item, frame))
+
+        all_entries = [
+            *[(idx, item) for idx, item, _frame in prepared_writes],
+            *clear_items,
+        ]
+        if not all_entries:
+            return [counts_by_idx[idx] for idx in range(len(materialized))]
+
+        if not prepared_writes:
+            if table in self._absent_tables:
+                for idx, _item in clear_items:
+                    counts_by_idx[idx] = {"standings": 0}
+                return [counts_by_idx[idx] for idx in range(len(materialized))]
+            if table not in self._known_tables:
+                exists, arrow_schema = pyiceberg_table_exists(
+                    self.pyiceberg_writer, self.schema, table
+                )
+                if not exists or arrow_schema is None:
+                    self._absent_tables.add(table)
+                    for idx, _item in clear_items:
+                        counts_by_idx[idx] = {"standings": 0}
+                    return [counts_by_idx[idx] for idx in range(len(materialized))]
+                self._table_schemas[table] = arrow_schema
+                self._table_columns[table] = self._schema_to_columns_map(arrow_schema)
+                self._known_tables.add(table)
+                self._absent_tables.discard(table)
+
+        self._require_textual_scope_columns(
+            table,
+            self._cached_table_columns(table),
+            ("source_target_id", "source_competition_id", "source_season_id"),
+        )
+        target_schema = self._cached_table_schema(table)
+
+        grouped: dict[
+            tuple[tuple[str, Any], ...],
+            list[TypedSourcePartitionPersistItem],
+        ] = {}
+        for _idx, item in all_entries:
+            part_scope = self._table_snapshot_partition_scope(
+                table,
+                season_id=item.context.source_season_id,
+                context=item.context,
+            )
+            grouped.setdefault(tuple(sorted(part_scope.items())), []).append(item)
+
+        existing_keys: set[tuple[str, str, str]] = set()
+        for part_items, group_items in grouped.items():
+            in_filters: Dict[str, Sequence[Any]] = {
+                col: [val] for col, val in part_items
+            }
+            in_filters["source_target_id"] = list(
+                dict.fromkeys(str(it.source_target_id) for it in group_items)
+            )
+            in_filters["source_competition_id"] = list(
+                dict.fromkeys(
+                    str(it.context.source_competition_id) for it in group_items
+                )
+            )
+            in_filters["source_season_id"] = list(
+                dict.fromkeys(
+                    str(it.context.source_season_id) for it in group_items
+                )
+            )
+            existing_tuples = scan_existing_tuples_for_in_filter(
+                self.pyiceberg_writer,
+                self.schema,
+                table,
+                in_filters=in_filters,
+                select_columns=(
+                    "source_target_id",
+                    "source_competition_id",
+                    "source_season_id",
+                ),
+            )
+            existing_keys.update(
+                (str(t[0]), str(t[1]), str(t[2])) for t in existing_tuples
+            )
+
+        new_rows: list[dict[str, Any]] = []
+        replace_by_partition: dict[
+            tuple[tuple[str, Any], ...],
+            list[tuple[Mapping[str, Any], list[dict[str, Any]]]],
+        ] = {}
+        batch_id = str(all_entries[-1][1].run_id)
+
+        for idx, item, frame in prepared_writes:
+            rows = dataframe_to_normalized_rows(frame, target_schema)
+            _validate_rows_against_arrow_schema(rows, target_schema)
+            counts_by_idx[idx] = {"standings": len(rows)}
+            key = (
+                str(item.source_target_id),
+                str(item.context.source_competition_id),
+                str(item.context.source_season_id),
+            )
+            if key in existing_keys:
+                part_scope = self._table_snapshot_partition_scope(
+                    table,
+                    season_id=item.context.source_season_id,
+                    context=item.context,
+                )
+                scope = {
+                    **part_scope,
+                    "source_target_id": key[0],
+                    "source_competition_id": key[1],
+                    "source_season_id": key[2],
+                }
+                replace_by_partition.setdefault(
+                    tuple(sorted(part_scope.items())), []
+                ).append((scope, rows))
+            else:
+                new_rows.extend(rows)
+
+        for idx, item in clear_items:
+            counts_by_idx[idx] = {"standings": 0}
+            key = (
+                str(item.source_target_id),
+                str(item.context.source_competition_id),
+                str(item.context.source_season_id),
+            )
+            if key in existing_keys:
+                part_scope = self._table_snapshot_partition_scope(
+                    table,
+                    season_id=item.context.source_season_id,
+                    context=item.context,
+                )
+                scope = {
+                    **part_scope,
+                    "source_target_id": key[0],
+                    "source_competition_id": key[1],
+                    "source_season_id": key[2],
+                }
+                replace_by_partition.setdefault(
+                    tuple(sorted(part_scope.items())), []
+                ).append((scope, []))
+
+        if new_rows:
+            append_spec = WriteSpec(
+                database=self.schema,
+                table=table,
+                mode="append",
+                natural_key=(),
+                scope_filter={},
+                source="fbref",
+                batch_id=batch_id,
+            )
+            append_res: WriteResult = call_pyiceberg_io(
+                f"append {self.schema}.{table}",
+                lambda: self.pyiceberg_writer.commit_batch(new_rows, append_spec),
+            )
+            if (
+                not append_res.skipped_idempotent
+                and append_res.rows_written != len(new_rows)
+            ):
+                raise TypedBronzePersistenceError(
+                    f"Incomplete write for {table}: "
+                    f"{append_res.rows_written} of {len(new_rows)}"
+                )
+
+        for replace_items in replace_by_partition.values():
+            self._commit_batched_replace_scopes(
+                table=table,
+                scope_items=replace_items,
+                batch_id=batch_id,
+            )
+
+        return [counts_by_idx[idx] for idx in range(len(materialized))]
 
     def persist_season_stats(
         self,
@@ -3133,6 +3687,7 @@ __all__ = [
     "TypedBronzeError",
     "TypedBronzePersistenceError",
     "TypedMatchPersistItem",
+    "TypedSourcePartitionPersistItem",
     "TypedSquadRosterPersistItem",
     "TypedSourceContext",
     "compatibility_league_alias",

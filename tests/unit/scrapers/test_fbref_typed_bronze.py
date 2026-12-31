@@ -642,7 +642,22 @@ def test_persist_matches_rejects_duplicate_match_or_target_identity_before_ddl(
 @pytest.mark.unit
 def test_persist_matches_mixed_write_clear_skip_uses_only_exact_table_scope() -> None:
     manager = RecordingManager()
-    manager.columns["fbref_lineups"] = {"match_id": "VARCHAR"}
+    manager.columns["fbref_lineups"] = {
+        "league": "VARCHAR",
+        "season": "BIGINT",
+        "match_id": "VARCHAR",
+    }
+    # Seed match-clear so clearing exercises replace_scope; new empty matches skip redundant deletes.
+    manager.tables[("bronze", "fbref_lineups")] = pa.Table.from_pylist(
+        [
+            {
+                "league": "ENG-Premier League",
+                "season": 2025,
+                "match_id": "match-clear",
+            }
+        ],
+        schema=columns_map_to_arrow_schema(manager.columns["fbref_lineups"]),
+    )
     items = [
         _match_item(
             "match-write",
@@ -805,6 +820,10 @@ def test_persist_matches_preserves_disjoint_nullable_extension_dtypes() -> None:
 def test_persist_matches_all_clear_batches_replace_each_table_only_once() -> None:
     manager = RecordingManager()
     manager.columns["fbref_match_events"] = {"match_id": "VARCHAR"}
+    manager.tables[("bronze", "fbref_match_events")] = pa.Table.from_pylist(
+        [{"match_id": "match-a"}, {"match_id": "match-b"}],
+        schema=columns_map_to_arrow_schema({"match_id": "VARCHAR"}),
+    )
 
     counts = typed.FBrefTypedBronzeWriter(manager).persist_matches(
         [
@@ -1392,9 +1411,8 @@ def test_empty_schedule_with_absent_table_is_successful_zero() -> None:
     assert counts == {"schedule": 0}
     assert manager.writes == []
 
-    # Negative existence is deliberately not cached: Trino's table_exists()
-    # treats a failed metadata query as false, so a later observation must
-    # probe again instead of silently preserving stale rows.
+    # Negative existence is cached per writer instance to avoid repeated 404 probes
+    # for optional/absent tables such as fbref_shot_events across match batches.
     writer = typed.FBrefTypedBronzeWriter(manager)
     empty = DatasetParseResult("schedule", DatasetStatus.EMPTY)
     writer.persist_schedule(
@@ -1410,7 +1428,6 @@ def test_empty_schedule_with_absent_table_is_successful_zero() -> None:
         target_identity="schedule:9:2025-2026",
     )
     assert manager.table_exists_calls == [
-        "fbref_schedule",
         "fbref_schedule",
         "fbref_schedule",
     ]
@@ -1734,6 +1751,11 @@ def test_match_error_or_unknown_is_rejected_before_any_write(
     manager = RecordingManager()
     for table in typed.MATCH_DATASET_TABLES.values():
         manager.columns[table] = {"match_id": "VARCHAR"}
+    for table in ("fbref_lineups", "fbref_match_player_stats"):
+        manager.tables[("bronze", table)] = pa.Table.from_pylist(
+            [{"match_id": "scoped-match"}],
+            schema=columns_map_to_arrow_schema({"match_id": "VARCHAR"}),
+        )
 
     with pytest.raises(
         (MatchPageParseError, typed.TypedBronzePersistenceError)
@@ -1767,6 +1789,10 @@ def test_empty_match_replaces_each_dataset_and_availability_last() -> None:
     for name, table in typed.MATCH_DATASET_TABLES.items():
         if name != "match_officials":
             manager.columns[table] = {"match_id": "VARCHAR"}
+            manager.tables[("bronze", table)] = pa.Table.from_pylist(
+                [{"match_id": "empty-match"}],
+                schema=columns_map_to_arrow_schema({"match_id": "VARCHAR"}),
+            )
 
     counts = typed.FBrefTypedBronzeWriter(manager).persist_match(
         parsed,
@@ -1813,6 +1839,10 @@ def test_available_lineup_and_empty_player_stats_commit_in_safe_order() -> None:
     manager.columns["fbref_match_player_stats"] = {
         "match_id": "VARCHAR"
     }
+    manager.tables[("bronze", "fbref_match_player_stats")] = pa.Table.from_pylist(
+        [{"match_id": "mixed-match"}],
+        schema=columns_map_to_arrow_schema({"match_id": "VARCHAR"}),
+    )
 
     counts = typed.FBrefTypedBronzeWriter(manager).persist_match(
         parsed,
@@ -1853,6 +1883,11 @@ def test_match_does_not_clear_disabled_or_unparsed_datasets() -> None:
     manager = RecordingManager()
     for table in typed.MATCH_DATASET_TABLES.values():
         manager.columns[table] = {"match_id": "VARCHAR"}
+    for table in ("fbref_lineups", "fbref_match_player_stats"):
+        manager.tables[("bronze", table)] = pa.Table.from_pylist(
+            [{"match_id": "scoped-match"}],
+            schema=columns_map_to_arrow_schema({"match_id": "VARCHAR"}),
+        )
 
     counts = typed.FBrefTypedBronzeWriter(manager).persist_match(
         parsed,
@@ -1932,6 +1967,10 @@ def test_empty_match_failure_propagates_before_completion_replacement() -> None:
     manager = RecordingManager(fail_table="fbref_lineups")
     for table in typed.MATCH_DATASET_TABLES.values():
         manager.columns[table] = {"match_id": "VARCHAR"}
+        manager.tables[("bronze", table)] = pa.Table.from_pylist(
+            [{"match_id": "failed-empty-match"}],
+            schema=columns_map_to_arrow_schema({"match_id": "VARCHAR"}),
+        )
 
     with pytest.raises(RuntimeError, match="injected failure"):
         typed.FBrefTypedBronzeWriter(manager).persist_match(

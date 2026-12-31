@@ -578,6 +578,7 @@ class FBrefGenericBronzeWriter:
         schema: str = "bronze",
         pyiceberg_writer: Optional[PyIcebergBronzeWriter] = None,
         catalog_factory: Optional[Callable[[], Any]] = None,
+        enabled: bool = True,
     ) -> None:
         self.pyiceberg_writer = resolve_pyiceberg_writer(
             manager,
@@ -586,6 +587,7 @@ class FBrefGenericBronzeWriter:
         )
         self.manager = None
         self.schema = schema
+        self.enabled = bool(enabled)
         self._tables_ready = False
         self._table_schemas: Dict[str, pa.Schema] = {}
 
@@ -768,6 +770,16 @@ class FBrefGenericBronzeWriter:
     ) -> dict:
         """Preserve the legacy error manifest before raising to the caller."""
 
+        if not self.enabled:
+            if page.errors:
+                raise GenericPersistenceError(
+                    f"Page {page.target_id} contained parser errors: {page.errors[:3]}"
+                )
+            return {
+                "cells": len(tuple(page.cell_records())),
+                "tables": len(tuple(page.inventory_records())),
+                "manifest": 1,
+            }
         self.ensure_tables()
         persisted_at = datetime.now(timezone.utc).replace(tzinfo=None)
         base_token = _token(staging_identity or run_id)
@@ -963,6 +975,15 @@ class FBrefGenericBronzeWriter:
         if not materialized:
             return []
         validated = self._validate_page_batch(materialized)
+        if not self.enabled:
+            return [
+                {
+                    "cells": len(item.cells),
+                    "tables": len(item.inventory),
+                    "manifest": 1,
+                }
+                for item in validated
+            ]
         return self._persist_validated_page_batch(validated)
 
 

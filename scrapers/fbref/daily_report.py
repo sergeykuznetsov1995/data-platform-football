@@ -298,7 +298,16 @@ def page_age_metrics(snapshot: Mapping, as_of: datetime) -> dict:
     active, pairs = page_age_scope(snapshot)
     buckets = {kind: [] for kind in PUBLICATION_FRESHNESS_PAGE_KINDS}
     seen = set()
-    standings = {(r["target_id"], r["content_hash"]) for r in snapshot.get("standings_inventory", [])}
+    standings_hashed = {
+        (r["target_id"], r["content_hash"])
+        for r in snapshot.get("standings_inventory", [])
+        if r.get("content_hash") is not None
+    }
+    standings_targets = {
+        r["target_id"]
+        for r in snapshot.get("standings_inventory", [])
+        if r.get("content_hash") is None
+    }
     standings_confirmed = 0
     for row in snapshot.get("page_ages", []):
         if row["target_id"] in seen:
@@ -323,8 +332,14 @@ def page_age_metrics(snapshot: Mapping, as_of: datetime) -> dict:
         if reason:
             excluded[reason] += 1
             continue
-        if (kind == "season" and row.get("processed") and
-                (row["target_id"], row.get("last_content_hash")) in standings):
+        if (
+            kind == "season"
+            and row.get("processed")
+            and (
+                (row["target_id"], row.get("last_content_hash")) in standings_hashed
+                or row["target_id"] in standings_targets
+            )
+        ):
             standings_confirmed += 1
         fetched = instant(row.get("last_fetched_at"))
         buckets[kind].append(None if fetched is None else (as_of-fetched).total_seconds()/3600)

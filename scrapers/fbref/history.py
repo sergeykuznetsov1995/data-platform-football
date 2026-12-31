@@ -163,8 +163,69 @@ class HistoryCampaign:
     def __init__(self, control):
         self.control = control
 
-    def reconcile(self):
+    def reconcile(self, *, only_in_progress: bool = False):
         """DB checkpoint derives completion from all canonical/provenance scope."""
+        if only_in_progress:
+            with self.control._transaction() as cursor:
+                self.control._lock_publication_writer_fence(cursor, "fbref")
+                scope_cte_fn = getattr(self.control, "_full_frontier_scope_cte", None)
+                full_scope_cte = (
+                    scope_cte_fn(cursor)
+                    if callable(scope_cte_fn)
+                    else _FRONTIER_SCOPE_CTE
+                )
+                cursor.execute(
+                    full_scope_cte
+                    + """
+                    , health AS (
+                      SELECT campaign.competition_id,campaign.season_id,
+                        count(DISTINCT frontier.target_id) AS discovered,
+                        count(DISTINCT frontier.target_id) FILTER (WHERE
+                          NOT (frontier.state = 'quarantined'
+                               AND frontier.last_error_class = 'RedirectUnresolved')
+                          AND (frontier.state <> 'fetched' OR frontier.last_content_hash IS NULL
+                          OR NOT EXISTS (
+                            SELECT 1 FROM fbref_control.fetch_attempt attempt
+                            JOIN fbref_control.observation_processing observed
+                              ON observed.logical_refresh_id=attempt.logical_refresh_id
+                            WHERE attempt.target_id=frontier.target_id
+                              AND attempt.content_hash=frontier.last_content_hash
+                              AND attempt.status='succeeded'
+                              AND observed.parser_version=%s AND observed.typed_parser_version=%s
+                              AND observed.stateful_parser_version=%s
+                              AND observed.status='succeeded' AND observed.generic_status='succeeded'
+                              AND observed.typed_status IN ('succeeded','skipped')
+                              AND observed.stateful_status IN ('succeeded','skipped')
+                              AND observed.validation_status='succeeded'
+                          ))) AS remaining,
+                        bool_or(frontier.page_kind='season' OR (campaign.direct_match_only AND frontier.page_kind='match')) AS root_seen
+                      FROM fbref_control.history_campaign_season campaign
+                      LEFT JOIN canonical_scope scope ON scope.competition_id=campaign.competition_id
+                        AND scope.season_id=campaign.season_id AND scope.source='fbref'
+                      LEFT JOIN fbref_control.page_frontier frontier ON frontier.target_id=scope.target_id
+                        AND frontier.page_kind=ANY(%s)
+                        AND strpos(frontier.canonical_url,'#superseded:')=0
+                      WHERE campaign.campaign_id=%s AND campaign.state IN ('in_progress','pending')
+                      GROUP BY campaign.competition_id,campaign.season_id
+                    )
+                    UPDATE fbref_control.history_campaign_season campaign
+                    SET state=CASE WHEN health.discovered>0 AND health.root_seen AND health.remaining=0
+                                   THEN 'closed' WHEN health.discovered>0 THEN 'in_progress' ELSE 'pending' END,
+                        discovered=health.discovered,remaining=health.remaining,
+                        updated_at=clock_timestamp()
+                    FROM health WHERE campaign.campaign_id=%s
+                      AND campaign.competition_id=health.competition_id AND campaign.season_id=health.season_id
+                """,
+                    (
+                        PAGE_DOCUMENT_VERSION,
+                        TYPED_BRONZE_PARSER_VERSION,
+                        DISCOVERY_PARSER_VERSION,
+                        list(HISTORY_PAGE_KINDS),
+                        CAMPAIGN_ID,
+                        CAMPAIGN_ID,
+                    ),
+                )
+            return self.summary()
         with self.control._transaction() as cursor:
             # Same writer fence as source lock acquisition. No external I/O.
             self.control._lock_publication_writer_fence(cursor, "fbref")
@@ -236,9 +297,7 @@ class HistoryCampaign:
                             season["season_id"],
                         ),
                     )
-            for row in rows:
-                cursor.execute(
-                    """
+            insert_sql = """
                     INSERT INTO fbref_control.history_campaign_season
                       (campaign_id,competition_id,season_id,year,canonical_url,state,catalog_snapshot_id,direct_match_only)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
@@ -251,18 +310,32 @@ class HistoryCampaign:
                                    WHEN history_campaign_season.state IN ('current_owned','unavailable','missing')
                                    THEN 'pending' ELSE history_campaign_season.state END,
                         updated_at=clock_timestamp()
-                """,
-                    (
-                        CAMPAIGN_ID,
-                        str(row["competition_id"]),
-                        row["season_id"],
-                        row["year"],
-                        row.get("canonical_url"),
-                        row["state"],
-                        row.get("catalog_snapshot_id"),
-                        bool(row.get("direct_match_only")),
-                    ),
+                """
+            insert_params = [
+                (
+                    CAMPAIGN_ID,
+                    str(row["competition_id"]),
+                    row["season_id"],
+                    row["year"],
+                    row.get("canonical_url"),
+                    row["state"],
+                    row.get("catalog_snapshot_id"),
+                    bool(row.get("direct_match_only")),
                 )
+                for row in rows
+            ]
+            if insert_params:
+                try:
+                    from psycopg2.extras import execute_batch
+                except ImportError:
+                    execute_batch = None
+                if execute_batch is not None and type(cursor).__module__.startswith(
+                    "psycopg2"
+                ):
+                    execute_batch(cursor, insert_sql, insert_params, page_size=500)
+                else:
+                    for params in insert_params:
+                        cursor.execute(insert_sql, params)
             # Missing placeholders stop being debt once that edition is discovered.
             cursor.execute(
                 """

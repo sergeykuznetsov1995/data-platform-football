@@ -3953,7 +3953,8 @@ def test_schedule_seeds_50_mixed_matches_in_one_frontier_batch(tmp_path):
     assert evidence["raw_key"] == raw.fetch_manifest_key(record.logical_refresh_id)
     assert len(evidence["records"]) == 50
     assert sum(row["completed"] for row in evidence["records"]) == 25
-    assert seed_eligible_reads == [1]
+    assert control.eligible_competition_calls == 1
+    assert seed_eligible_reads == [0]
     assert len(control.frontier_batches) == 1
     targets, provenance = control.frontier_batches[0]
     assert len(targets) == len(provenance) == 50

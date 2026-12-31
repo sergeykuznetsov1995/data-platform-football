@@ -1664,3 +1664,122 @@ def test_persist_matches_batches_replace_and_availability_upsert_commits(
     assert not any(r["match_id"] == "m1" and str(r["player"]).endswith(":v1") for r in ps_rows)
     assert any(r["match_id"] == "m3" and str(r["player"]).endswith(":sib") for r in ps_rows)
     assert any(r["match_id"] == "m4" and str(r["player"]).endswith(":new") for r in ps_rows)
+
+
+def test_new_match_empty_dataset_skips_replace_and_caches_absent_table(
+    tmp_path: Path, monkeypatch
+) -> None:
+    pywriter, _ = _make_pywriter(tmp_path)
+    writer = FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
+    ctx = TypedSourceContext("9", "2025-2026")
+    commit_calls: list[tuple[str, str]] = []
+    orig_commit = pywriter.commit_batch
+
+    def _spy_commit(rows, spec):
+        commit_calls.append((spec.table, spec.mode))
+        return orig_commit(rows, spec)
+
+    monkeypatch.setattr(pywriter, "commit_batch", _spy_commit)
+    item1 = TypedMatchPersistItem(
+        parsed=MatchParseResult(
+            parser_version="test",
+            parsed_at="2026-08-08T00:00:00+00:00",
+            status=DatasetStatus.AVAILABLE,
+            datasets={
+                "match_events": DatasetParseResult("match_events", DatasetStatus.EMPTY),
+                "shot_events": DatasetParseResult("shot_events", DatasetStatus.EMPTY),
+            },
+        ),
+        match_id="m_empty_1",
+        context=ctx,
+        run_id="r1",
+        target_identity="raw-1",
+    )
+    writer.persist_matches([item1])
+    assert ("fbref_match_events", "replace_scope") not in commit_calls
+    assert "fbref_shot_events" in writer._absent_tables
+
+    exists_calls: list[str] = []
+    import scrapers.fbref.typed_bronze as tb_mod
+    orig_exists = tb_mod.pyiceberg_table_exists
+
+    def _spy_exists(w, schema, table):
+        exists_calls.append(table)
+        return orig_exists(w, schema, table)
+
+    monkeypatch.setattr(tb_mod, "pyiceberg_table_exists", _spy_exists)
+    item2 = replace(item1, match_id="m_empty_2", run_id="r2", target_identity="raw-2")
+    writer.persist_matches([item2])
+    assert "fbref_shot_events" not in exists_calls
+
+
+def test_persist_source_partition_batch_isolates_neighbors_and_batches_writes(
+    tmp_path: Path,
+) -> None:
+    from scrapers.fbref.typed_bronze import (
+        TypedSourcePartitionPersistItem,
+        parse_schedule_html,
+    )
+
+    pywriter, _ = _make_pywriter(tmp_path)
+    writer = FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
+    ctx_a = TypedSourceContext("9", "2025-2026")
+    ctx_b = TypedSourceContext("9", "2025")
+    ctx_c = TypedSourceContext("12", "2025-2026")
+
+    def _sched(home: str, mid: str) -> str:
+        return f"""
+        <html><body><table id="sched_all">
+          <thead><tr><th data-stat="date">Date</th><th data-stat="home_team">Home</th>
+            <th data-stat="away_team">Away</th><th data-stat="match_report">Match Report</th></tr></thead>
+          <tbody><tr><td data-stat="date">2025-08-16</td><td data-stat="home_team">{home}</td>
+            <td data-stat="away_team">Opp</td>
+            <td data-stat="match_report"><a href="/en/matches/{mid}/m">Match Report</a></td></tr></tbody>
+        </table></body></html>
+        """
+
+    writer.persist_source_partition_batch(
+        [
+            TypedSourcePartitionPersistItem(
+                dataset="schedule",
+                table="fbref_schedule",
+                result=parse_schedule_html(_sched("Arsenal", "11111111"), context=ctx_a),
+                context=ctx_a,
+                run_id="r1",
+            ),
+            TypedSourcePartitionPersistItem(
+                dataset="schedule",
+                table="fbref_schedule",
+                result=parse_schedule_html(_sched("Liverpool", "22222222"), context=ctx_b),
+                context=ctx_b,
+                run_id="r1",
+            ),
+        ]
+    )
+    snaps_after_seed = _snapshot_count(pywriter, "fbref_schedule")
+
+    writer.persist_source_partition_batch(
+        [
+            TypedSourcePartitionPersistItem(
+                dataset="schedule",
+                table="fbref_schedule",
+                result=parse_schedule_html(_sched("ArsenalV2", "11111111"), context=ctx_a),
+                context=ctx_a,
+                run_id="r2",
+            ),
+            TypedSourcePartitionPersistItem(
+                dataset="schedule",
+                table="fbref_schedule",
+                result=parse_schedule_html(_sched("Barcelona", "33333333"), context=ctx_c),
+                context=ctx_c,
+                run_id="r2",
+            ),
+        ]
+    )
+    rows = pywriter.scan_table("bronze", "fbref_schedule").to_pylist()
+    assert {(r["source_competition_id"], r["source_season_id"], r["home"]) for r in rows} == {
+        ("9", "2025-2026", "ArsenalV2"),
+        ("9", "2025", "Liverpool"),
+        ("12", "2025-2026", "Barcelona"),
+    }
+    assert _snapshot_count(pywriter, "fbref_schedule") >= snaps_after_seed + 1

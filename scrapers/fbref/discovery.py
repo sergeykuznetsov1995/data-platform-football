@@ -13,7 +13,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Comment, Tag
@@ -1447,6 +1447,8 @@ def discover_page_links(
     *,
     parent_source_ids: Optional[Mapping[str, str]] = None,
     parent_url: Optional[str] = None,
+    unwrap_comments: bool = True,
+    exclude_page_kinds: Collection[str] = (),
 ) -> List[DiscoveredPageLink]:
     """Inventory supported FBref page links without constructing any URL.
 
@@ -1457,11 +1459,23 @@ def discover_page_links(
 
     inherited = dict(parent_source_ids or {})
     current_season_parent = _current_season_competition(parent_url)
+    excluded_kinds = frozenset(str(kind) for kind in exclude_page_kinds)
+    skip_players = {"player", "matchlog"}.issubset(excluded_kinds)
+    skip_matches = "match" in excluded_kinds
     found: Dict[tuple[str, str], DiscoveredPageLink] = {}
-    for document in _document_soups(html):
+    documents = (
+        _document_soups(html)
+        if unwrap_comments
+        else [BeautifulSoup(html, "lxml")]
+    )
+    for document in documents:
         for anchor in _discovery_anchors(document):
             href = str(anchor.get("href") or "").strip()
             if not href:
+                continue
+            if skip_players and "/players/" in href:
+                continue
+            if skip_matches and "/matches/" in href:
                 continue
             try:
                 canonical = canonicalize_fbref_url(href)

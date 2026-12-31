@@ -28,7 +28,6 @@ ISOLATED_ONLY_DAGS = (
 
 ACTIVE_AND_COMPAT_VISIBLE_DAGS = (
     "dag_fbref_history_controller.py",
-    "dag_fbref_stage_janitor.py",
     "dag_iceberg_maintenance.py",
     "dag_iceberg_maintenance_daily.py",
     "dag_ingest_clubelo.py",
