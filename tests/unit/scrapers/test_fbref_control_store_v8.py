@@ -2272,7 +2272,7 @@ _E2E_SCHEMA = (
     "CREATE TABLE fbref_control.observation_processing (logical_refresh_id TEXT, "
     "parser_version TEXT, typed_parser_version TEXT, stateful_parser_version TEXT, "
     "status TEXT, generic_status TEXT, typed_status TEXT, stateful_status TEXT, "
-    "validation_status TEXT)",
+    "validation_status TEXT, updated_at TEXT)",
     "CREATE TABLE fbref_control.history_campaign_season (campaign_id TEXT, "
     "competition_id TEXT, season_id TEXT, year INTEGER, canonical_url TEXT, state TEXT, "
     "catalog_snapshot_id TEXT, direct_match_only INTEGER, discovered INTEGER, "
@@ -2363,7 +2363,7 @@ def test_repair_twice_keeps_discontinued_history_closed_without_campaign_debt():
             (target_id, "hash:" + target_id, "refresh:" + target_id))
         database.execute(
             "INSERT INTO fbref_control.observation_processing VALUES "
-            "(?, ?, ?, ?, 'succeeded', 'succeeded', 'succeeded', 'succeeded', 'succeeded')",
+            "(?, ?, ?, ?, 'succeeded', 'succeeded', 'succeeded', 'succeeded', 'succeeded', '2026-10-01')",
             ("refresh:" + target_id, PAGE_DOCUMENT_VERSION, TYPED_BRONZE_PARSER_VERSION,
              DISCOVERY_PARSER_VERSION))
 
@@ -2508,9 +2508,10 @@ def test_history_campaign_reconcile_ignores_nonhistorical_subpages_terminal_and_
         ("fbref:match:11:rolled-over", "match", "https://fbref.com/en/matches/11111111/Match", "11", "current_completed_once", "quarantined", "ScopeQuarantined", "h5", (PAGE_DOCUMENT_VERSION, TYPED_BRONZE_PARSER_VERSION, DISCOVERY_PARSER_VERSION)),
         ("fbref:squad:11:contract-q", "squad", "https://fbref.com/en/squads/ghi/2025-2026/Team-Stats", "11", "historical_once", "quarantined", "ParseContractQuarantined", "h6", None),
         ("fbref:squad:11:dead-oversize", "squad", "https://fbref.com/en/squads/jkl/2025-2026/Team-Stats", "11", "historical_once", "dead", "response_too_large", None, None),
-        # 12 / 2025-2026: one real queued roster squad remains
+        # 12 / 2025-2026: one real queued roster squad + one prior-succeeded/later-failed squad remain
         ("fbref:season:12:2025-2026", "season", "https://fbref.com/en/comps/12/2025-2026", "12", "historical_once", "fetched", None, "h7", (PAGE_DOCUMENT_VERSION, TYPED_BRONZE_PARSER_VERSION, DISCOVERY_PARSER_VERSION)),
         ("fbref:squad:12:queued-roster", "squad", "https://fbref.com/en/squads/999/2025-2026/Real-Team-Stats", "12", "historical_once", "queued", None, None, None),
+        ("fbref:squad:12:later-failed", "squad", "https://fbref.com/en/squads/998/2025-2026/Broken-Team-Stats", "12", "historical_once", "fetched", None, "h8", ("fbref-page-document-v4", "fbref-typed-bronze-v5", DISCOVERY_PARSER_VERSION)),
         # 13 / 2025-2026: rolled-over daily root not yet seeded as historical_once
         ("fbref:season:13:2025-2026", "season", "https://fbref.com/en/comps/13/2025-2026", "13", "daily", "quarantined", "ScopeQuarantined", None, None),
     ]
@@ -2531,9 +2532,15 @@ def test_history_campaign_reconcile_ignores_nonhistorical_subpages_terminal_and_
             )
             database.execute(
                 "INSERT INTO fbref_control.observation_processing VALUES "
-                "(?, ?, ?, ?, 'succeeded', 'succeeded', 'succeeded', 'succeeded', 'succeeded')",
+                "(?, ?, ?, ?, 'succeeded', 'succeeded', 'succeeded', 'succeeded', 'succeeded', '2026-12-30 10:00:00')",
                 (refresh_id, obs[0], obs[1], obs[2]),
             )
+            if tid == "fbref:squad:12:later-failed":
+                database.execute(
+                    "INSERT INTO fbref_control.observation_processing VALUES "
+                    "(?, ?, ?, ?, 'failed', 'succeeded', 'failed', 'succeeded', 'failed', '2026-12-30 12:00:00')",
+                    (refresh_id, PAGE_DOCUMENT_VERSION, TYPED_BRONZE_PARSER_VERSION, DISCOVERY_PARSER_VERSION),
+                )
 
     def handler(sql, params):
         if sql.startswith(
@@ -2567,7 +2574,7 @@ def test_history_campaign_reconcile_ignores_nonhistorical_subpages_terminal_and_
             assert result[("11", "2025-2026")][0] == "closed"
             assert result[("11", "2025-2026")][2] == 0
             assert result[("12", "2025-2026")][0] == "in_progress"
-            assert result[("12", "2025-2026")][2] == 1
+            assert result[("12", "2025-2026")][2] == 2
             assert result[("13", "2025-2026")] == ("pending", 0, 0)
     finally:
         database.close()

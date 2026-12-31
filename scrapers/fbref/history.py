@@ -191,6 +191,12 @@ def _history_campaign_health_update_sql(state_where_sql: str) -> str:
                           AND observed.typed_status IN ('succeeded','skipped')
                           AND observed.stateful_status IN ('succeeded','skipped')
                           AND observed.validation_status='succeeded'
+                          AND NOT EXISTS (
+                            SELECT 1 FROM fbref_control.observation_processing later_failed
+                            WHERE later_failed.logical_refresh_id=attempt.logical_refresh_id
+                              AND later_failed.status='failed'
+                              AND later_failed.updated_at>observed.updated_at
+                          )
                       ))) AS remaining,
                     bool_or(frontier.page_kind='season' OR (campaign.direct_match_only AND frontier.page_kind='match')) AS root_seen
                   FROM fbref_control.history_campaign_season campaign
