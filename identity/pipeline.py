@@ -119,6 +119,7 @@ class IncrementalPipelineConfig:
     threads: int = 4
     max_row_drop_share: float = 0.05
     max_existing_merge_share: float = 0.005
+    max_upgrade_merge_share: float = 0.02
     enforce_window: bool = False
     mark_missing_stale: bool = True
 
@@ -341,10 +342,19 @@ def run_incremental_pipeline(
                         input_manifest.tables,
                         max_drop_share=config.max_row_drop_share,
                     )
+                prev_algo = _latest_store_algorithm_version(store)
                 input_changed = _input_manifest_differs(
                     prev_manifest,
                     input_manifest,
-                    prev_algorithm_version=_latest_store_algorithm_version(store),
+                    prev_algorithm_version=prev_algo,
+                )
+                is_algo_upgrade = (
+                    prev_algo is not None and prev_algo != input_manifest.algorithm_version
+                )
+                effective_max_merge_share = (
+                    max(config.max_existing_merge_share, config.max_upgrade_merge_share)
+                    if is_algo_upgrade
+                    else config.max_existing_merge_share
                 )
 
                 pre_fp = compute_full_store_fingerprint(store)
@@ -382,7 +392,7 @@ def run_incremental_pipeline(
                     store,
                     run_id,
                     pre_existing_active_entities=pre_existing_active,
-                    max_existing_merge_share=config.max_existing_merge_share,
+                    max_existing_merge_share=effective_max_merge_share,
                     cannot_link_violations=cannot_link_v,
                     dob_conflict_violations=dob_conflict_v,
                     raise_on_trip=True,

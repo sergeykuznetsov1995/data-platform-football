@@ -494,3 +494,85 @@ def test_preexisting_tm_dob_drift_and_circuit_breaker_and_flora_club_guard(tmp_p
         assert cb.system_merges_in_run == 1
         assert cb.existing_merge_share == 0.5
         assert cb.ok is True
+
+
+def test_pipeline_upgrade_merge_share_allowance_reverts_after_upgrade(tmp_path: Path) -> None:
+    """One-time algorithm_version upgrade allows up to max_upgrade_merge_share (2%),
+    commits the new manifest version, and reverts to strict 0.5% on the very next run.
+    """
+    import pytest
+
+    from identity.lifecycle import CircuitBreakerTripped
+    from identity.pipeline import IncrementalPipelineConfig, run_incremental_pipeline
+    from identity.snapshot import InputSliceManifest, TableSliceEntry
+
+    state_db = tmp_path / "state" / "identity.duckdb"
+    cfg = IncrementalPipelineConfig(
+        state_db_path=state_db,
+        spill_dir=tmp_path / "spill",
+        human_backup_dir=tmp_path / "backup",
+        max_existing_merge_share=0.005,
+        max_upgrade_merge_share=0.02,
+    )
+
+    def _manifest(algo: str, run_id: str) -> InputSliceManifest:
+        return InputSliceManifest(
+            identity_version=run_id,
+            run_id=run_id,
+            policy_version="2026-12-26.1",
+            algorithm_version=algo,
+            created_at="2026-12-31T16:00:00+00:00",
+            tables={
+                "t": TableSliceEntry(table_name="t", snapshot_id="s1", row_count=100, key_hash="h1"),
+            },
+        )
+
+    # Seed 100 active team entities under 0.2.0 (odd indices use sofascore so merges are cross-source)
+    def _seed(store: IdentityStore, rid: str) -> None:
+        for i in range(100):
+            src = "sofascore" if i in (1, 3) else "fotmob"
+            reconcile_cluster(
+                store,
+                rid,
+                EntityType.TEAM,
+                [SourceRefRecord(SourceRefKey(src, "team_id", "global", str(i)), EntityType.TEAM, f"Team {i}")],
+            )
+
+    run_incremental_pipeline(
+        cfg,
+        run_id="seed",
+        identity_version="seed",
+        input_manifest=_manifest("identity-p4b-0.2.0", "seed"),
+        resolve_fn=_seed,
+    )
+
+    # Upgrade 0.2.0 -> 0.3.0 with 1 merge / 100 entities = 1.0% (> 0.5%, <= 2.0%) -> ALLOWED
+    def _merge_one(store: IdentityStore, rid: str) -> None:
+        e0 = store.con.execute("SELECT entity_id FROM source_ref_current WHERE source_id='0'").fetchone()[0]
+        e1 = store.con.execute("SELECT entity_id FROM source_ref_current WHERE source_id='1'").fetchone()[0]
+        store.merge_entities(f"{rid}:p1", e1, e0, reason="upgrade_merge", bypass_circuit_breaker=True)
+
+    res_up = run_incremental_pipeline(
+        cfg,
+        run_id="upgrade",
+        identity_version="upgrade",
+        input_manifest=_manifest("identity-p4b-0.3.0", "upgrade"),
+        resolve_fn=_merge_one,
+    )
+    assert res_up.circuit_breaker.ok is True
+    assert res_up.circuit_breaker.existing_merge_share == 0.01
+
+    # Next 0.3.0 -> 0.3.0 run with 1 merge / 99 entities = 1.01% (> 0.5%) -> BLOCKED
+    def _merge_next(store: IdentityStore, rid: str) -> None:
+        e2 = store.con.execute("SELECT entity_id FROM source_ref_current WHERE source_id='2'").fetchone()[0]
+        e3 = store.con.execute("SELECT entity_id FROM source_ref_current WHERE source_id='3'").fetchone()[0]
+        store.merge_entities(f"{rid}:p1", e3, e2, reason="unexpected_merge", bypass_circuit_breaker=True)
+
+    with pytest.raises(CircuitBreakerTripped):
+        run_incremental_pipeline(
+            cfg,
+            run_id="next_daily",
+            identity_version="next_daily",
+            input_manifest=_manifest("identity-p4b-0.3.0", "next_daily"),
+            resolve_fn=_merge_next,
+        )

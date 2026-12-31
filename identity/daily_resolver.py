@@ -423,6 +423,11 @@ def build_incremental_resolve_fn(
                 "SELECT COUNT(*) FROM entity WHERE entity_type = 'player' AND status IN ('active', 'provisional')"
             ).fetchone()[0]
         ) > 0
+        prev_algo_for_upgrade = _latest_store_algorithm_version(store)
+        algo_upgraded = (
+            prev_algo_for_upgrade is not None
+            and prev_algo_for_upgrade != input_manifest.algorithm_version
+        )
         summary.full_window_run = bool(cfg.full_window or not had_existing_players)
 
         # ------------------------------------------------------------------
@@ -504,10 +509,6 @@ def build_incremental_resolve_fn(
         # so existing players outside lookback_days are re-evaluated under the updated DOB shift rules.
         p2_profiles = load_player_profiles(p2_dir) if (p2_dir / "player_profiles.parquet").is_file() else {}
         p2_enrich_dir = p2_dir
-        prev_algo_for_p2 = _latest_store_algorithm_version(store)
-        algo_upgraded = (
-            prev_algo_for_p2 is not None and prev_algo_for_p2 != input_manifest.algorithm_version
-        )
         if client is not None and p2_cache_dir is not None:
             merged_candidate = slice_dir / "p2_merged"
             p2_enrich_dir = _merge_p2_cache_parquet(
@@ -598,7 +599,7 @@ def build_incremental_resolve_fn(
                 tm_players,
                 squads,
                 transfers,
-                touched_teams,
+                None if algo_upgraded else touched_teams,
             )
             if sel_players:
                 canon_clusters = build_canon_player_clusters_from_slice(store, p2_enrich_dir, heights)
