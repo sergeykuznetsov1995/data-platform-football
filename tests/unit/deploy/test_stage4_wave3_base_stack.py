@@ -164,7 +164,8 @@ def _make_wave3_sandbox(tmp_path: Path) -> tuple[dict[str, str], dict[str, Path]
     (legacy_base / "logs" / "proxy_filter" / "bytes.json").write_text('{"b":1}\n', encoding="utf-8")
     (legacy_base / "logs" / "proxy_filter" / "bytes.json.tmp-1234").write_text("transient\n", encoding="utf-8")
     (legacy_base / "logs" / "fbref" / "proxy_filter" / "bytes.json").write_text('{"b":2}\n', encoding="utf-8")
-    (legacy_base / "base.cfg").write_text(f"PUBLIC_IP=127.0.0.1\nLEGACY_REF={legacy_base}/foo\n", encoding="utf-8")
+    (legacy_base / "base.cfg").write_text(f"PUBLIC_IP=127.0.0.1\nSHARED_KEY=from_layer1\nLEGACY_REF={legacy_base}/foo\n", encoding="utf-8")
+    (legacy_base / "layer2.cfg").write_text("SHARED_KEY=from_layer2\nLAYER2_ONLY=yes\n", encoding="utf-8")
     (legacy_base / "shared_pool.list").write_text("p1\n", encoding="utf-8")
 
     legacy_ws954 = tmp_path / "legacy-ws954"
@@ -263,7 +264,7 @@ if [ "${{1:-}}" = "inspect" ]; then
     echo "healthy"
     exit 0
   fi
-  echo "/opt/data-platform/base-tree"
+  echo "${{MOCK_INSPECT_WD:-/opt/data-platform/base-tree}}"
   exit 0
 fi
 if [ "${{1:-}}" = "exec" ]; then
@@ -306,7 +307,7 @@ exit 0
         "LOGROTATE_FILE": str(logrotate_file),
         "PLATFORM_BACKUP_LOCK": str(backup_lock),
         "LEGACY_BASE_TREE": str(legacy_base),
-        "LEGACY_BASE_ENV_FILE": str(legacy_base / "base.cfg"),
+        "LEGACY_BASE_ENV_FILES": f"{legacy_base / 'base.cfg'}:{legacy_base / 'layer2.cfg'}",
         "LEGACY_PLATFORM_PROXY_FILE": str(legacy_base / "shared_pool.list"),
         "LEGACY_WS954_RUNTIME": str(legacy_ws954),
         "LEGACY_FBREF_RUNTIME": str(legacy_fbref),
@@ -357,13 +358,18 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
     assert "CHECK_RESULT=OK" in res.stdout
     assert not (p["opt_dir"] / "base-tree").exists()
 
-    # 2a. --stage fails closed when active legacy reference remains in base.cfg
+    # 2a. --stage fails closed when active legacy reference remains in base.cfg (including engine29/fbref-secrets)
     res = subprocess.run([str(WAVE3_SCRIPT), "--stage"], env=env, capture_output=True, text=True, check=False)
     assert res.returncode != 0
     assert "still has active reference" in res.stderr
 
-    # 2b. --stage copies tree byte-for-byte, skips transient .tmp and secrets, creates NO active markers
-    (p["legacy_base"] / "base.cfg").write_text("PUBLIC_IP=127.0.0.1\n", encoding="utf-8")
+    (p["legacy_base"] / "base.cfg").write_text(f"PUBLIC_IP=127.0.0.1\nENGINE_REF={p['legacy_engine29']}\n", encoding="utf-8")
+    res = subprocess.run([str(WAVE3_SCRIPT), "--stage"], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode != 0
+    assert "still has active reference" in res.stderr
+
+    # 2b. --stage merges layered env files (later wins), copies tree byte-for-byte, skips .tmp, creates NO active markers
+    (p["legacy_base"] / "base.cfg").write_text("PUBLIC_IP=127.0.0.1\nSHARED_KEY=from_layer1\n", encoding="utf-8")
     res = subprocess.run([str(WAVE3_SCRIPT), "--stage"], env=env, capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
     assert "BASE_TREE_PARITY_OK" in res.stdout
@@ -376,6 +382,9 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
     assert not (p["opt_dir"] / "current").exists()
     assert not (p["varlib"] / "data-platform" / "active").exists()
     staged_cfg = (p["etc_dir"] / "platform.cfg").read_text(encoding="utf-8")
+    assert "SHARED_KEY=from_layer2" in staged_cfg
+    assert "SHARED_KEY=from_layer1" not in staged_cfg
+    assert "LAYER2_ONLY=yes" in staged_cfg
     assert f"PLATFORM_PROXY_FILE_HOST_PATH={p['etc_dir']}/fbref-pool.list" in staged_cfg
     assert f"FBREF_PROXY_POOL_FILE={p['etc_dir']}/platform-pool.list" in staged_cfg
     # Verify distinct modes
@@ -418,13 +427,32 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
 
     bk_dir = next(line.split("=", 1)[1] for line in res.stdout.splitlines() if line.startswith("BACKUP_DIR="))
 
-    # 4b. --rollback cleanly restores crontab, watchdogs, and removes active markers while legacy dirs exist
-    res = subprocess.run([str(WAVE3_SCRIPT), "--rollback", bk_dir], env=env, capture_output=True, text=True, check=False)
+    # 4b. --rollback refuses if core services already moved to NEW_BASE_TREE
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--rollback", bk_dir],
+        env={**env, "MOCK_INSPECT_WD": str(p["opt_dir"] / "base-tree")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "core service" in res.stderr
+
+    # 4c. --rollback cleanly restores crontab, watchdogs, reverse-syncs gateway logs & removes markers
+    (p["varlib"] / "data-platform" / "logs" / "proxy_filter" / "bytes.json").write_text('{"b":99}\n', encoding="utf-8")
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--rollback", bk_dir],
+        env={**env, "MOCK_INSPECT_WD": str(p["legacy_base"])},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert res.returncode == 0, res.stderr
     assert "ROLLBACK_RESULT=OK" in res.stdout
     assert not (p["opt_dir"] / "current").exists()
     assert not (p["varlib"] / "data-platform" / "active").exists()
     assert "TREE=" not in p["crontab"].read_text(encoding="utf-8")
+    assert (p["legacy_base"] / "logs" / "proxy_filter" / "bytes.json").read_text(encoding="utf-8") == '{"b":99}\n'
 
     # 4c. Re-apply app layer cleanly (idempotent)
     res = subprocess.run([str(WAVE3_SCRIPT), "--apply-app-layer"], env=env, capture_output=True, text=True, check=False)
@@ -433,10 +461,10 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
     cron_text = p["crontab"].read_text(encoding="utf-8")
     assert cron_text.count(f"TREE={p['opt_dir']}/base-tree ") == 2
 
-    # 5. --cleanup-app-legacy fails closed when any container references legacy path
+    # 5. --cleanup-app-legacy fails closed when any container references legacy path (including envf label)
     res = subprocess.run(
         [str(WAVE3_SCRIPT), "--cleanup-app-legacy"],
-        env={**env, "MOCK_INSPECT_REFS": f"/foo wd={p['legacy_engine29']} cf=x mounts="},
+        env={**env, "MOCK_INSPECT_REFS": f"/foo wd={p['legacy_engine29']} cf=x envf= mounts="},
         capture_output=True,
         text=True,
         check=False,
@@ -444,6 +472,17 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
     assert res.returncode != 0
     assert "still reference legacy paths" in res.stderr
     assert p["legacy_engine29"].exists()
+
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--cleanup-app-legacy"],
+        env={**env, "MOCK_INSPECT_REFS": f"/foo wd= cf=x envf={p['legacy_fbref_secrets']}/a.cfg mounts="},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "still reference legacy paths" in res.stderr
+    assert p["legacy_fbref_secrets"].exists()
 
     # Succeeds when zero refs remain
     res = subprocess.run([str(WAVE3_SCRIPT), "--cleanup-app-legacy"], env=env, capture_output=True, text=True, check=False)

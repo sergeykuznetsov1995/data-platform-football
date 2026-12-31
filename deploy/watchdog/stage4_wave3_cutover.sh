@@ -37,7 +37,10 @@ PLATFORM_BACKUP_LOCK="${PLATFORM_BACKUP_LOCK:-/root/backups/platform/.backup.loc
 
 # Legacy paths
 LEGACY_BASE_TREE="${LEGACY_BASE_TREE:-/root/dpf-whoscored-merge}"
-LEGACY_BASE_ENV_FILE="${LEGACY_BASE_ENV_FILE:-$LEGACY_BASE_TREE/.env}"
+# Exact ordered live environment layers (later wins), matching Docker Compose
+# com.docker.compose.project.environment_file labels on live data-platform containers.
+# Note: /root/a0-window-2026-08-03 was archived during Wave 2a into stage4-wave2a-archive-*.
+LEGACY_BASE_ENV_FILES="${LEGACY_BASE_ENV_FILES:-$REPO/.env:/root/.secrets/whoscored-runtime-v2.env:/root/.secrets/whoscored-proxy-v2.env:/root/fbref-949-secrets/acceptance-949-go.env:/var/lib/dpf/watchdog/backups/stage4-wave2a-archive-20261230T175025Z/a0-window-2026-08-03/a0-window.env}"
 LEGACY_PLATFORM_PROXY_FILE="${LEGACY_PLATFORM_PROXY_FILE:-$LEGACY_BASE_TREE/proxys.txt}"
 LEGACY_WS954_RUNTIME="${LEGACY_WS954_RUNTIME:-/root/whoscored-954-runtime}"
 LEGACY_FBREF_RUNTIME="${LEGACY_FBREF_RUNTIME:-/root/fbref-949-runtime}"
@@ -187,6 +190,58 @@ try:
         os.fsync(fh.fileno())
     os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
     os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+PY
+}
+
+merge_env_files() {
+  local dst="$1" spec="$2"
+  python3 - "$dst" "$spec" <<'PY'
+import os
+import re
+import stat
+import sys
+import tempfile
+
+dst, spec = sys.argv[1], sys.argv[2]
+files = [p for p in spec.split(":") if p]
+if not files:
+    raise SystemExit("ERROR: LEGACY_BASE_ENV_FILES is empty")
+for path in files:
+    if not os.path.isfile(path):
+        raise SystemExit(f"ERROR: required legacy env layer missing: {path}")
+
+KEY_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+order: list[str] = []
+values: dict[str, str] = {}
+for path in files:
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.rstrip("\r\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = KEY_RE.match(line)
+            if not m:
+                continue
+            key, val = m.group(1), m.group(2)
+            if key not in values:
+                order.append(key)
+            values[key] = val
+
+dir_name = os.path.dirname(os.path.abspath(dst))
+os.makedirs(dir_name, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=".envmrg-", dir=dir_name)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        for key in order:
+            fh.write(f"{key}={values[key]}\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+    os.replace(tmp, dst)
 finally:
     if os.path.exists(tmp):
         os.unlink(tmp)
@@ -593,7 +648,7 @@ check_all_containers_no_legacy_refs() {
   fi
   set +e
   # shellcheck disable=SC2086
-  inspect_out=$(docker inspect --format '{{.Name}} wd={{index .Config.Labels "com.docker.compose.project.working_dir"}} cf={{index .Config.Labels "com.docker.compose.project.config_files"}} mounts={{range .Mounts}}{{.Source}} {{end}}' $all_ids 2>/dev/null)
+  inspect_out=$(docker inspect --format '{{.Name}} wd={{index .Config.Labels "com.docker.compose.project.working_dir"}} cf={{index .Config.Labels "com.docker.compose.project.config_files"}} envf={{index .Config.Labels "com.docker.compose.project.environment_file"}} mounts={{range .Mounts}}{{.Source}} {{end}}' $all_ids 2>/dev/null)
   rc=$?
   set -e
   if [ "$rc" -ne 0 ]; then
@@ -634,14 +689,12 @@ for line in lines:
     updated = line
     for t in targets:
         if t in updated:
-            if re.search(r"(^|\s)TREE=\S+\s+" + re.escape(t), updated):
-                updated = re.sub(
-                    r"(^|\s)TREE=\S+(\s+)" + re.escape(t),
-                    rf"\1TREE={new_tree}\2{t}",
-                    updated,
-                )
+            prefix, sep, suffix = updated.partition(t)
+            if re.search(r"(^|\s)TREE=\S+", prefix):
+                prefix = re.sub(r"(^|\s)TREE=\S+", rf"\1TREE={new_tree}", prefix, count=1)
+                updated = prefix + sep + suffix
             else:
-                updated = updated.replace(t, f"TREE={new_tree} {t}", 1)
+                updated = prefix + f"TREE={new_tree} " + sep + suffix
     out.append(updated)
 sys.stdout.write("".join(out))
 ' "$NEW_BASE_TREE"
@@ -670,10 +723,18 @@ stage_files() {
     echo "ERROR: legacy base tree missing or incomplete: $LEGACY_BASE_TREE" >&2
     exit 1
   fi
-  if [ ! -f "$LEGACY_BASE_ENV_FILE" ]; then
-    echo "ERROR: legacy platform env file missing: $LEGACY_BASE_ENV_FILE" >&2
+  local env_item
+  IFS=':' read -r -a _env_layers <<< "$LEGACY_BASE_ENV_FILES"
+  if [ "${#_env_layers[@]}" -eq 0 ]; then
+    echo "ERROR: LEGACY_BASE_ENV_FILES is empty" >&2
     exit 1
   fi
+  for env_item in "${_env_layers[@]}"; do
+    if [ ! -f "$env_item" ]; then
+      echo "ERROR: legacy platform env layer missing: $env_item" >&2
+      exit 1
+    fi
+  done
   if [ ! -f "$LEGACY_PLATFORM_PROXY_FILE" ]; then
     echo "ERROR: legacy platform proxy file missing: $LEGACY_PLATFORM_PROXY_FILE" >&2
     exit 1
@@ -738,7 +799,7 @@ stage_files() {
     exit 1
   fi
 
-  atomic_install "$LEGACY_BASE_ENV_FILE" "$NEW_PLATFORM_ENV" 0600
+  merge_env_files "$NEW_PLATFORM_ENV" "$LEGACY_BASE_ENV_FILES"
   set_env_key "$NEW_PLATFORM_ENV" "AIRFLOW_LOGS_HOST_DIR" "$AIRFLOW_LOGS_HOST_DIR_VAL"
   set_env_key "$NEW_PLATFORM_ENV" "DPF_GATEWAY_LOGS_HOST_DIR" "$NEW_GATEWAY_LOGS"
   set_env_key "$NEW_PLATFORM_ENV" "PLATFORM_PROXY_FILE_HOST_PATH" "$NEW_FBREF_PROXY_FILE"
@@ -759,6 +820,7 @@ stage_files() {
   local ref_rc=0
   env_active_references "$NEW_PLATFORM_ENV" \
     "$LEGACY_BASE_TREE" "$LEGACY_WS954_RUNTIME" "$LEGACY_FBREF_RUNTIME" "$LEGACY_SS_RUNTIME" \
+    "$LEGACY_FBREF_SECRETS" "$LEGACY_ENGINE29" "$LEGACY_STACK_RECOVERY" \
     || ref_rc=$?
   if [ "$ref_rc" -eq 0 ]; then
     echo "ERROR: $NEW_PLATFORM_ENV still has active reference to a legacy /root path" >&2
@@ -1062,11 +1124,23 @@ run_bg_mode() {
 }
 
 rollback_mode() {
-  local bk="$1" f svc
+  local bk="$1" f svc env_item
+  local -a env_flags=()
   if [ -z "$bk" ] || [ ! -d "$bk" ]; then
     echo "ERROR: usage: $0 --rollback <BACKUP_DIR>" >&2
     exit 2
   fi
+  mkdir -p "$STATE_DIR"
+  exec 9>"$STATE_DIR/stage4-wave3.lock"
+  flock -n 9 || { echo "ERROR: stage4-wave3.lock is already held" >&2; exit 1; }
+
+  for svc in "${CORE_SERVICES[@]}"; do
+    if [ "$(read_container_wd "$svc")" = "$NEW_BASE_TREE" ]; then
+      echo "ERROR: refusing rollback — core service $svc already runs from $NEW_BASE_TREE" >&2
+      exit 1
+    fi
+  done
+
   if [ -f "$bk/crontab.before" ]; then
     crontab "$bk/crontab.before"
   fi
@@ -1077,19 +1151,46 @@ rollback_mode() {
   [ -f "$bk/platform.env.before" ] && atomic_install "$bk/platform.env.before" "$NEW_PLATFORM_ENV" 0600
 
   if [ -d "$LEGACY_BASE_TREE" ]; then
+    IFS=':' read -r -a _rb_env_layers <<< "$LEGACY_BASE_ENV_FILES"
+    for env_item in "${_rb_env_layers[@]}"; do
+      if [ ! -f "$env_item" ]; then
+        echo "ERROR: refusing rollback — legacy env layer missing: $env_item" >&2
+        exit 1
+      fi
+      env_flags+=(--env-file "$env_item")
+    done
+
     rm -f "$DP_CURRENT_LINK" "$DP_ACTIVE_MARKER"
     if [ -d "$LEGACY_WS954_RUNTIME/registry-data" ]; then
       WHOSCORED_REGISTRY_DATA_DIR="$LEGACY_WS954_RUNTIME/registry-data" \
         docker compose -p whoscored-registry -f "$REGISTRY_COMPOSE_FILE" \
         up -d --no-deps --force-recreate "$REGISTRY_NAME"
+      wait_container_healthy "$REGISTRY_NAME" 4096
     fi
     for svc in "${APP_SERVICES[@]}"; do
+      case "$svc" in
+        proxy_filter)
+          docker stop -t 15 proxy_filter >/dev/null 2>&1 || true
+          if [ -d "$NEW_GATEWAY_LOGS/proxy_filter" ]; then
+            sync_tree_live "$NEW_GATEWAY_LOGS/proxy_filter" "$LEGACY_BASE_TREE/logs/proxy_filter" "update_changed"
+            chown -R 50000:0 "$LEGACY_BASE_TREE/logs/proxy_filter" 2>/dev/null || true
+          fi
+          ;;
+        fbref_proxy_filter)
+          docker stop -t 15 fbref_proxy_filter >/dev/null 2>&1 || true
+          if [ -d "$NEW_GATEWAY_LOGS/fbref/proxy_filter" ]; then
+            sync_tree_live "$NEW_GATEWAY_LOGS/fbref/proxy_filter" "$LEGACY_BASE_TREE/logs/fbref/proxy_filter" "update_changed"
+            chown -R 50000:0 "$LEGACY_BASE_TREE/logs/fbref/proxy_filter" 2>/dev/null || true
+          fi
+          ;;
+      esac
       docker compose -p data-platform \
         --project-directory "$LEGACY_BASE_TREE" \
-        --env-file "$LEGACY_BASE_ENV_FILE" \
+        "${env_flags[@]}" \
         -f "$LEGACY_BASE_TREE/compose.yaml" \
         -f "$OVERRIDE_FILE" \
         up -d --no-deps --force-recreate "$svc"
+      wait_container_healthy "$svc" "$(expected_pids_for "$svc")"
     done
     if [ -x "$WATCHDOG_DIR/pin_cpus.sh" ]; then
       bash "$WATCHDOG_DIR/pin_cpus.sh"

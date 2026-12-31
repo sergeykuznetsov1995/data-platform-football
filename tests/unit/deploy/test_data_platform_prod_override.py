@@ -92,6 +92,7 @@ def test_registry_compose_is_self_contained_and_localhost_bound() -> None:
     assert svc["deploy"]["resources"]["limits"]["memory"] == "512M"
     assert svc["deploy"]["resources"]["limits"]["pids"] == 4096
     assert "pids_limit" not in svc
+    assert svc["healthcheck"]["test"] == ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:5000/v2/"]
     assert svc["memswap_limit"] == "512M"
     assert svc["cpu_shares"] == 1024
 
