@@ -488,7 +488,7 @@ def test_live_incremental_lifecycle_replay_stale_guards_and_override(tmp_path: P
 
         # Verify bounded FotMob since_date predicate & P2 dynamic config predicates were used
         assert any("CAST(kickoff_utc AS DATE) >= DATE '2025-03-01'" in q for q in world.seen_sql)
-        assert any("bronze_season IN ('2526','2627')" in q and "sofascore_match_lineups" in q for q in world.seen_sql)
+        assert any("bronze_season IN ('2025','2026','2526','2627')" in q and "sofascore_match_lineups" in q for q in world.seen_sql)
         assert any("season_year IN (2025,2026)" in q and "espn_match_lineups" in q for q in world.seen_sql)
 
         # Verify rolling _p2_cache persisted Odegaard & Saka profiles

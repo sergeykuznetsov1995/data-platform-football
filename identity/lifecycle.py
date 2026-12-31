@@ -349,7 +349,7 @@ def merge_keep_older(
     reason: str = "verified_match",
     meta: MergeCandidateMeta | None = None,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.2.0",
+    algorithm_version: str = "identity-p4b-0.3.0",
     actor: str = "system",
     bypass_circuit_breaker: bool = False,
     proposed_merges_in_run: int = 1,
@@ -465,7 +465,7 @@ def split_entity(
     reason: str = "split_distinct_entities",
     actor: str = "system",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.2.0",
+    algorithm_version: str = "identity-p4b-0.3.0",
     group_names: Sequence[str | None] | None = None,
 ) -> SplitResult:
     """Split a live entity into >= 2 brand-new ULID entities, transferring all active assertions."""
@@ -647,7 +647,7 @@ def split_off_keys(
     reason: str = "split_detached_keys",
     actor: str = "system",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.2.0",
+    algorithm_version: str = "identity-p4b-0.3.0",
 ) -> SplitResult:
     """Convenience wrapper splitting detach_keys off into a new entity while keeping the rest together."""
     live_id = store.resolve_redirect(entity_id)
@@ -951,7 +951,7 @@ def apply_manual_override(
     evidence_ref: str | None = None,
     run_id: str = "manual",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.2.0",
+    algorithm_version: str = "identity-p4b-0.3.0",
     override_id: str | None = None,
     decision_id: str | None = None,
     created_at: datetime | str | None = None,
@@ -1127,7 +1127,7 @@ def enforce_manual_overrides(
     run_id: str,
     *,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.2.0",
+    algorithm_version: str = "identity-p4b-0.3.0",
 ) -> dict[str, int]:
     """Idempotently re-apply all persisted manual_override rows without duplicating them."""
     rows = store.con.execute(
@@ -1227,14 +1227,14 @@ def evaluate_run_circuit_breaker(
     """Evaluate hard publication safety gates after a run before committing to Iceberg."""
     system_merges = int(
         store.con.execute(
-            "SELECT COUNT(*) FROM decision_log WHERE run_id = ? AND action = 'merge' AND actor = 'system'",
-            [run_id],
+            "SELECT COUNT(*) FROM decision_log WHERE (run_id = ? OR STARTS_WITH(run_id, ?)) AND action = 'merge' AND actor = 'system'",
+            [run_id, f"{run_id}:"],
         ).fetchone()[0]
     )
     human_merges = int(
         store.con.execute(
-            "SELECT COUNT(*) FROM decision_log WHERE run_id = ? AND action = 'merge' AND actor <> 'system'",
-            [run_id],
+            "SELECT COUNT(*) FROM decision_log WHERE (run_id = ? OR STARTS_WITH(run_id, ?)) AND action = 'merge' AND actor <> 'system'",
+            [run_id, f"{run_id}:"],
         ).fetchone()[0]
     )
     merge_share = (
@@ -1376,7 +1376,7 @@ def retire_female_scope(
     run_id: str,
     *,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.2.0",
+    algorithm_version: str = "identity-p4b-0.3.0",
 ) -> dict[str, int]:
     """Idempotently retire out-of-scope female entities, assertions, and open women review items.
 
@@ -1462,6 +1462,35 @@ def retire_female_scope(
         for cid, fcnt in female_teams_by_club.items()
         if fcnt > 0 and non_female_teams_by_club.get(cid, 0) == 0
     }
+    # Preserve any parent club whose active parent_club source ref matches an active non-female team
+    # (e.g. a men's club whose legacy club_team row still pointed to a retired women-tagged team).
+    if female_only_club_eids:
+        active_non_female_team_refs = {
+            (str(r[0]).lower(), str(r[1]))
+            for r in con.execute(
+                """
+                SELECT r.source_system, r.source_id, r.entity_id
+                FROM source_ref_current r
+                JOIN entity e ON e.entity_id = r.entity_id
+                WHERE r.entity_type = 'team'
+                  AND e.status IN ('active', 'provisional')
+                """
+            ).fetchall()
+            if str(r[2]) not in female_team_eids
+        }
+        protected_club_eids = {
+            str(r[0])
+            for r in con.execute(
+                """
+                SELECT entity_id, source_system, source_id
+                FROM source_ref_current
+                WHERE entity_type = 'club' AND source_scope = 'parent_club'
+                """
+            ).fetchall()
+            if str(r[0]) in female_only_club_eids
+            and (str(r[1]).lower(), str(r[2])) in active_non_female_team_refs
+        }
+        female_only_club_eids -= protected_club_eids
 
     # 6. Explicitly female persons/venues
     female_other_eids = {
@@ -1695,3 +1724,76 @@ def retire_female_scope(
         "assertions_retracted": retracted_count,
         "review_items_dismissed": dismissed_reviews_count,
     }
+
+
+def dismiss_superseded_open_reviews(
+    store: IdentityStore,
+    run_id: str,
+    *,
+    policy_version: str = "2026-12-26.1",
+    algorithm_version: str = "identity-p4b-0.3.0",
+) -> dict[str, int]:
+    """Idempotently dismiss open review_items whose left_ref and right_ref share one live entity_id.
+
+    Never touches non-open review_item rows (resolved_link / resolved_unlink / dismissed).
+    """
+    con = store.con
+    cur_rows = con.execute(
+        """
+        SELECT source_system, source_id_type, source_scope, source_id, entity_id
+        FROM source_ref_current
+        """
+    ).fetchall()
+    cur_eid_by_tok: dict[str, str] = {
+        SourceRefKey(str(r[0]), str(r[1]), str(r[2]), str(r[3])).as_token(): str(r[4])
+        for r in cur_rows
+    }
+    open_rows = con.execute(
+        """
+        SELECT review_item_id, entity_type, left_ref, right_ref
+        FROM review_item
+        WHERE status = 'open'
+          AND left_ref IS NOT NULL
+          AND right_ref IS NOT NULL
+          AND COALESCE(reason_code, '') NOT IN ('persisted_dob_drift', 'persisted_cannot_link_drift')
+        ORDER BY review_item_id
+        """
+    ).fetchall()
+
+    dismissed = 0
+    reason_note = "superseded_same_live_entity"
+    for rev_id, etype, left_ref, right_ref in open_rows:
+        l_tok = str(left_ref)
+        r_tok = str(right_ref)
+        l_eid = cur_eid_by_tok.get(l_tok)
+        r_eid = cur_eid_by_tok.get(r_tok)
+        if not l_eid or not r_eid or l_eid != r_eid:
+            continue
+        ts = _next_monotonic_ts(store, "review_item", "resolved_at", "review_item_id = ?", [str(rev_id)])
+        dec_id = store._append_decision(
+            action="reject",
+            entity_type=str(etype),
+            reason_code=reason_note,
+            policy_version=policy_version,
+            algorithm_version=algorithm_version,
+            run_id=run_id,
+            subject_entity_id=l_eid,
+            target_entity_id=l_eid,
+            details={"review_item_id": str(rev_id), "left_ref": l_tok, "right_ref": r_tok},
+            decided_at=ts,
+        )
+        con.execute(
+            """
+            UPDATE review_item
+            SET status = 'dismissed',
+                reviewer = 'system',
+                resolution_note = ?,
+                resolution_decision_id = ?,
+                resolved_at = ?
+            WHERE review_item_id = ? AND status = 'open'
+            """,
+            [reason_note, dec_id, ts, str(rev_id)],
+        )
+        dismissed += 1
+
+    return {"superseded_reviews_dismissed": dismissed}

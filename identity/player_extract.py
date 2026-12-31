@@ -265,7 +265,7 @@ def extract_live_player_slice(
                    shirt_number, jersey_number, is_starter, is_unused_substitute,
                    is_substitute, participation_status
             FROM iceberg.silver.sofascore_match_lineups
-            WHERE bronze_season IN ('2425','2526','2627')
+            WHERE bronze_season IN ('2425','2526','2627','2025','2026')
               AND match_id IN {in_list}
             """,
             ss_mids,
@@ -276,7 +276,7 @@ def extract_live_player_slice(
             """
             SELECT match_id, player_id, minutes_played, goals, goal_assist, own_goals
             FROM iceberg.silver.sofascore_match_player_stats
-            WHERE bronze_season IN ('2425','2526','2627')
+            WHERE bronze_season IN ('2425','2526','2627','2025','2026')
               AND match_id IN {in_list}
             """,
             ss_mids,
@@ -287,7 +287,7 @@ def extract_live_player_slice(
             """
             SELECT match_id, incident_type, minute, player_id, player_in_id, player_out_id, assist1_id
             FROM iceberg.silver.sofascore_match_incidents
-            WHERE bronze_season IN ('2425','2526','2627')
+            WHERE bronze_season IN ('2425','2526','2627','2025','2026')
               AND match_id IN {in_list}
             """,
             ss_mids,

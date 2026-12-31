@@ -471,9 +471,10 @@ def test_unresolved_raw_team_bucket_not_flagged_as_opposing_cannot_link(tmp_path
 
 
 def test_preexisting_persisted_dob_drift_routes_to_review_without_breaking_run(tmp_path: Path):
-    """When an already-linked pair later receives a 1-day upstream DOB shift, it must
-    route to review_item (persisted_dob_drift) instead of crashing P2 invariants,
-    while replay remains zero-diff.
+    """When an already-linked pair later receives a confirmed (>=2-day) upstream DOB drift,
+    it must route to review_item (persisted_dob_drift) instead of crashing P2 invariants,
+    while replay remains zero-diff. (SofaScore +-1-day shifts are handled by
+    ``sofascore_1day_shift`` as of identity-p4b-0.3.0.)
     """
     from identity.store import compute_full_store_fingerprint
 
@@ -487,7 +488,7 @@ def test_preexisting_persisted_dob_drift_routes_to_review_without_breaking_run(t
         _mk_slot("sofascore", "1861665", "Quentin Ndjantou", cmid="m2", ctid="tem_psg", shirt=47, pos_g="FWD",
                  dob="2007-07-22", dob_field="sofascore.date_of_birth"),
         _mk_slot("fotmob", "1699549", "Quentin Ndjantou", cmid="m2", ctid="tem_psg", shirt=47, pos_g="FWD",
-                 dob="2007-07-23", dob_field="fotmob.birth_date"),
+                 dob="2007-07-25", dob_field="fotmob.birth_date"),
     ]
     with IdentityStore(db_path=tmp_path / "dob_drift.duckdb") as store:
         r1 = run_player_resolution(store, r1_slots, run_id="r1")

@@ -14,6 +14,7 @@ Implements:
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -390,6 +391,7 @@ class IdentityStore:
         self.circuit_breaker_max_merge_share = circuit_breaker_max_merge_share
         self.clubelo_min_match_signatures = clubelo_min_match_signatures
         self._buffer: BulkWriteBuffer | None = None
+        self._active_keys_index: tuple[Any, Any, dict[str, set[SourceRefKey]]] | None = None
         self.con = duckdb.connect(self.db_path)
         self._configure_resources()
         apply_ddl(self.con)
@@ -404,6 +406,7 @@ class IdentityStore:
             self.con.execute(f"SET temp_directory = '{safe_dir}'")
 
     def close(self) -> None:
+        self._active_keys_index = None
         self.con.close()
 
     def __enter__(self) -> "IdentityStore":
@@ -1527,6 +1530,22 @@ def reconcile_cluster(
             return cur
         return _resolve_redirect_chain(store, eid)
 
+    def _get_active_keys_by_eid() -> dict[str, set[SourceRefKey]]:
+        cached = store._active_keys_index
+        if (
+            cached is not None
+            and cached[0] is existing_assertions_map
+            and cached[1] is redirect_map
+        ):
+            return cached[2]
+        idx: dict[str, set[SourceRefKey]] = defaultdict(set)
+        assert existing_assertions_map is not None
+        for ek, ep in existing_assertions_map.items():
+            if ep["status"] == "active":
+                idx[_follow(ep["entity_id"])].add(ek)
+        store._active_keys_index = (existing_assertions_map, redirect_map, idx)
+        return idx
+
     # Identify live persisted entities referenced by cluster keys
     live_entities: dict[str, datetime] = {}
     for key, prev in prev_map.items():
@@ -1604,6 +1623,7 @@ def reconcile_cluster(
         target_eid = ordered_live[0][0]
         if len(ordered_live) > 1 and store._buffer is not None:
             store._buffer.flush()
+        active_idx = _get_active_keys_by_eid() if existing_assertions_map is not None else None
         for other_eid, _ in ordered_live[1:]:
             if other_eid == target_eid:
                 continue
@@ -1625,6 +1645,10 @@ def reconcile_cluster(
                 for k_old, k_cur in list(redirect_map.items()):
                     if k_cur == other_eid:
                         redirect_map[k_old] = target_eid
+            if active_idx is not None:
+                moved = active_idx.pop(other_eid, None)
+                if moved:
+                    active_idx[target_eid].update(moved)
             stats["merges"] += 1
 
     # Persist candidate_pairs and attached evidence once when mutating the cluster
@@ -1675,8 +1699,10 @@ def reconcile_cluster(
     if not allow_same_src and stats["created_entities"] == 0:
         existing_key_by_ns: dict[tuple[str, str, str], str] = {}
         if existing_assertions_map is not None:
-            for ek, ep in existing_assertions_map.items():
-                if ep["status"] == "active" and _follow(ep["entity_id"]) == target_eid:
+            active_idx = _get_active_keys_by_eid()
+            for ek in active_idx.get(target_eid, ()):
+                ep = existing_assertions_map.get(ek)
+                if ep is not None and ep["status"] == "active" and _follow(ep["entity_id"]) == target_eid:
                     existing_key_by_ns[(ek.source_system, ek.source_id_type, ek.source_scope)] = ek.source_id
         else:
             rows = store.con.execute(
@@ -1772,6 +1798,17 @@ def reconcile_cluster(
                 "status": "active",
                 "confidence_tier": rec.confidence_tier,
             }
+            if (
+                store._active_keys_index is not None
+                and store._active_keys_index[0] is existing_assertions_map
+                and store._active_keys_index[1] is redirect_map
+            ):
+                aidx = store._active_keys_index[2]
+                if prev is not None:
+                    old_live = _follow(prev["entity_id"])
+                    if old_live != target_eid and old_live in aidx:
+                        aidx[old_live].discard(rec.key)
+                aidx[target_eid].add(rec.key)
 
     return target_eid, stats
 

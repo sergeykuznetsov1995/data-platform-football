@@ -672,6 +672,7 @@ def compare_dobs(
     Returns (relation, score_delta) where relation is one of:
     - "exact_match"
     - "placeholder_jan1"
+    - "sofascore_1day_shift"      (UTC +-1d shift involving SofaScore; corroborated in P2, review in TM)
     - "day_month_transposition"   (routes to review_item, NOT hard veto)
     - "confirmed_conflict"        (HARD VETO confirmed_dob_conflict)
     - "soft_birth_year_match"     (fbref.birth_year or year-only)
@@ -697,6 +698,8 @@ def compare_dobs(
             if ld.year == rd.year:
                 return "placeholder_jan1", 0.01
             return "placeholder_jan1", 0.0
+        if abs((ld - rd).days) == 1 and ("sofascore" in lf or "sofascore" in rf):
+            return "sofascore_1day_shift", 0.08
         if ld.year == rd.year and ld.month == rd.day and ld.day == rd.month and ld.day != ld.month:
             return "day_month_transposition", 0.0
         return "confirmed_conflict", -1.0
