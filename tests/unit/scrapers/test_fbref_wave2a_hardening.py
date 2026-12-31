@@ -563,8 +563,7 @@ def test_lineup_coverage_prepare_tolerates_malformed_timestamps_and_ids():
         assert "unverified_cutoff_or_direct_registry" in malformed_result["issues"]
 
 
-def test_acceptance_and_pipeline_tasks_close_trino_managers_without_masking_errors(monkeypatch):
-    import utils.fbref_bronze_acceptance_tasks as acc_tasks
+def test_pipeline_tasks_close_trino_managers_without_masking_errors(monkeypatch):
     import utils.fbref_pipeline_tasks as pipe_tasks
 
     closed = []
@@ -606,28 +605,6 @@ def test_acceptance_and_pipeline_tasks_close_trino_managers_without_masking_erro
         pipe_tasks.validate_fbref_publication_scope(
             control_run_id="00000000-0000-4000-8000-000000000005"
         )
-
-    # parse_fbref_acceptance_replay closes manager even if profile validation fails before replay.
-    replay_conn = MagicMock()
-    replay_conn.close.side_effect = ConnectionError("broken close")
-    replay_mgr = SimpleNamespace(_conn=replay_conn)
-    fake_pipeline = SimpleNamespace(
-        batch_persist_enabled=False,
-        control=SimpleNamespace(get_run=lambda _id: {"status": "failed", "run_type": "replay"}),
-    )
-    monkeypatch.setattr(
-        acc_tasks,
-        "_acceptance_replay_pipeline",
-        lambda **_kwargs: (fake_pipeline, replay_mgr),
-    )
-    with pytest.raises(acc_tasks.FBrefAcceptanceError, match="Replay parser profile differs"):
-        acc_tasks.parse_fbref_acceptance_replay(
-            airflow_run_id="manual__1",
-            dag_id="dag_replay_fbref_bronze",
-            source_control_run_id="00000000-0000-4000-8000-000000000007",
-        )
-    replay_conn.close.assert_called_once()
-    assert replay_mgr._conn is None
 
     # run_fbref_live_waves closes Popen stdout/stderr pipes in finally on timeout.
     stdout_pipe = MagicMock()

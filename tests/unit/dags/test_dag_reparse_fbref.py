@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import sys
 
+from pathlib import Path
+
 import pytest
 
 
@@ -31,14 +33,14 @@ def loaded_dag(request):
 
 @pytest.mark.unit
 class TestFBrefReparseTopology:
-    def test_is_paused_hourly_and_low_priority_on_the_fbref_pool(
+    def test_is_paused_manual_and_low_priority_on_the_fbref_pool(
         self, loaded_dag
     ):
         module, _ = loaded_dag
         kwargs = module.dag._dag_kwargs
         assert module.dag.dag_id == "dag_reparse_fbref"
         assert kwargs["is_paused_upon_creation"] is True
-        assert kwargs["schedule"] == "40 * * * *"
+        assert kwargs["schedule"] is None
         assert kwargs["catchup"] is False
         assert kwargs["max_active_runs"] == 1
         assert kwargs["on_failure_callback"].__name__ == (
@@ -98,3 +100,32 @@ class TestFBrefReparseTopology:
         assert sensor["op_kwargs"]["ttl_seconds"] == (
             module.REPARSE_LOCK_TTL_SECONDS
         )
+
+    def test_dedicated_pool_is_created_idempotently(self):
+        compose = (
+            Path(__file__).resolve().parents[3] / "compose.yaml"
+        ).read_text(encoding="utf-8")
+        command = compose.split("airflow-init:", 1)[1].split(
+            "airflow-webserver:", 1
+        )[0]
+
+        assert command.count(
+            "airflow pools set 'fbref_scraper_pool' 1"
+        ) == 1
+        assert command.count(
+            "airflow pools set 'ingest_scraper_pool' 1"
+        ) == 1
+
+    def test_retired_fbref_legacy_dags_are_absent(self):
+        dags_dir = Path(__file__).resolve().parents[3] / "dags"
+        retired = (
+            "dag_backfill_fbref.py",
+            "dag_bootstrap_fbref.py",
+            "dag_accept_fbref_bronze.py",
+            "dag_replay_fbref_bronze.py",
+            "dag_fbref_stage_janitor.py",
+            "utils/fbref_bronze_acceptance_tasks.py",
+            "utils/fbref_maintenance.py",
+        )
+        for rel in retired:
+            assert not (dags_dir / rel).exists(), rel

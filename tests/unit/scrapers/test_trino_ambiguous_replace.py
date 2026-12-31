@@ -415,17 +415,11 @@ class AtomicReplacementStageTests(unittest.TestCase):
 
 class ReplaySafeSubclassCompatibilityTests(unittest.TestCase):
     def test_fbref_counting_subclasses_forward_replay_safe_false(self):
-        from dags.utils.fbref_bronze_acceptance_tasks import (
-            _acceptance_replay_manager_cls,
-        )
         from scripts.research.bench_fbref_persistence import (
             CountingTrinoTableManager,
         )
 
-        for cls in (
-            _acceptance_replay_manager_cls(),
-            CountingTrinoTableManager,
-        ):
+        for cls in (CountingTrinoTableManager,):
             conn = FakeConnection(outcomes=[[], []])
             manager = cls()
             manager._conn = conn

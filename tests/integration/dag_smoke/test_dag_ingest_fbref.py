@@ -29,11 +29,18 @@ def fbref_dags():
     bag = DagBag(dag_folder=str(DAGS_FOLDER), include_examples=False)
     expected = {
         "dag_ingest_fbref": 16,
-        "dag_bootstrap_fbref": 11,
-        "dag_backfill_fbref": 17,
         "dag_fbref_history_controller": 18,
         "dag_replay_fbref": 9,
+        "dag_reparse_fbref": 6,
     }
+    retired = {
+        "dag_bootstrap_fbref",
+        "dag_backfill_fbref",
+        "dag_accept_fbref_bronze",
+        "dag_replay_fbref_bronze",
+        "dag_fbref_stage_janitor",
+    }
+    assert retired.isdisjoint(bag.dags)
     missing = set(expected).difference(bag.dags)
     assert not missing, (
         f"Missing FBref DAGs {sorted(missing)}; import errors: "
@@ -61,26 +68,12 @@ class TestFBrefDagBag:
             for task_id in dag.task_dict
         )
 
-    def test_backfill_and_replay_are_manual(self, fbref_dags):
-        backfill = fbref_dags["dag_backfill_fbref"]
-        bootstrap = fbref_dags["dag_bootstrap_fbref"]
+    def test_replay_and_reparse_are_manual(self, fbref_dags):
         replay = fbref_dags["dag_replay_fbref"]
-        assert backfill.schedule_interval is None
-        assert bootstrap.schedule_interval is None
-        # A paid path without freshness/publication gates is paused.
-        assert bootstrap.is_paused_upon_creation is True
-        assert "paused by default" in bootstrap.doc_md
-        assert len(bootstrap.task_dict) == 11
-        assert {
-            "validate_current_scope_freshness",
-            "export_publication_scope",
-        }.isdisjoint(bootstrap.task_dict)
+        reparse = fbref_dags["dag_reparse_fbref"]
         assert replay.schedule_interval is None
-        assert "run_live_waves" in backfill.task_dict
-        assert not any(
-            task_id.startswith(("fetch_wave_", "parse_wave_"))
-            for task_id in backfill.task_dict
-        )
+        assert reparse.schedule_interval is None
+        assert reparse.is_paused_upon_creation is True
         assert not any(
             task_id.startswith(("fetch_wave_", "parse_wave_"))
             for task_id in replay.task_dict
@@ -134,23 +127,6 @@ class TestFBrefCurrentFailureEdges:
 
 @pytest.mark.integration
 class TestFBrefBoundedModes:
-    def test_backfill_uses_supported_profile_and_one_live_runner(self, fbref_dags):
-        dag = fbref_dags["dag_backfill_fbref"]
-        initialize = dag.task_dict["initialize_run"]
-        assert initialize.op_kwargs["run_type"] == "backfill"
-        assert initialize.op_kwargs["request_limit"] == (
-            "{{ dag_run.conf.get('request_limit', params.request_limit) }}"
-        )
-        assert dag.task_dict["capture_raw_baseline"].downstream_task_ids == {
-            "recover_raw_before_fetch"
-        }
-        assert dag.task_dict["recover_raw_before_fetch"].downstream_task_ids == {
-            "seed_historical_seasons"
-        }
-        assert dag.task_dict["seed_historical_seasons"].downstream_task_ids == {
-            "run_live_waves"
-        }
-
     def test_replay_has_no_network_task_and_zero_budget(self, fbref_dags):
         dag = fbref_dags["dag_replay_fbref"]
         assert not any(task_id.startswith("fetch") for task_id in dag.task_dict)
@@ -167,13 +143,9 @@ class TestFBrefBoundedModes:
         )
 
     def test_publishing_modes_validate_before_releasing_lock(self, fbref_dags):
-        # Bootstrap has no publication tasks at all (see
-        # test_backfill_and_replay_are_manual), so only the three publishing
-        # DAGs carry this invariant. Backfill routes validate_run through
-        # choose_publication_path before the export.
         expected_export_parent = {
             "dag_ingest_fbref": "validate_run",
-            "dag_backfill_fbref": "choose_publication_path",
+            "dag_fbref_history_controller": "choose_publication_path",
             "dag_replay_fbref": "validate_run",
         }
         for dag_id, parent in expected_export_parent.items():

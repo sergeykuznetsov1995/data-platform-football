@@ -49,7 +49,7 @@ with DAG(
     default_args={**DEFAULT_ARGS, "pool": FBREF_SCRAPER_POOL,
                   "priority_weight": 1, "weight_rule": "absolute"},
     description="Raw-only, zero-network FBref parser-version re-parse",
-    schedule="40 * * * *",
+    schedule=None,
     start_date=datetime(2026, 11, 3),
     catchup=False,
     max_active_runs=1,
@@ -61,7 +61,7 @@ with DAG(
     doc_md="""
     ## FBref version re-parse (#1332)
 
-    Paused on creation: the owner switches it on. Each hourly run creates a
+    Paused on creation: the owner switches it on. Each manual run creates a
     zero-budget replay control run (`execution_mode=version_reparse`), waits
     for the publication lock behind current refresh, re-parses the newest
     version-lagging raw of each target from storage in large groups until
