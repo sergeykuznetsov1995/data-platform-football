@@ -47,9 +47,29 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 
+def _default_state_dir() -> Path:
+    preferred = Path("/var/lib/dpf/sofascore/gateway-state")
+    try:
+        if preferred.is_dir():
+            return preferred
+    except OSError:
+        pass
+    return Path("/root/sofascore-runtime/gateway-state")
+
+
+def _default_expected_mount() -> str:
+    preferred = Path("/opt/sofascore/releases/current")
+    try:
+        if preferred.exists():
+            return str(preferred)
+    except OSError:
+        pass
+    return "/root/dpf-release-aa2ce3ab"
+
+
 DEFAULT_CONTAINER = "sofascore_gw_951"
-DEFAULT_STATE_DIR = Path("/root/sofascore-runtime/gateway-state")
-DEFAULT_EXPECTED_MOUNT = "/root/dpf-release-aa2ce3ab"
+DEFAULT_STATE_DIR = _default_state_dir()
+DEFAULT_EXPECTED_MOUNT = _default_expected_mount()
 DEFAULT_ALERT_COMMAND = "/root/.claude/hooks/tg-send.sh"
 
 BYTES_FILE = "bytes.json"

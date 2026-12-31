@@ -17,13 +17,25 @@ import time
 WRITER = "scrapers/base/iceberg_writer.py"
 BEFORE = "5ab88ead5d77317f17dde11db8033d79501c6ebd0a48fd5b6eb60efc70ad24d3"
 AFTER = "a1d2d2dfa33b496ca891e0752560099ac0b99fef71146c67e4a1d7f09970e9c4"
+def _dir_exists_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 ROOT = Path("/root/dpf-whoscored-merge")
 STATE = Path("/root/watchdog/state")
-SOFASCORE_STATE = Path("/root/sofascore-runtime/auto-deliver")
+_NEW_SOFASCORE_STATE = Path("/var/lib/dpf/sofascore/auto-deliver")
+SOFASCORE_STATE = (
+    _NEW_SOFASCORE_STATE
+    if _dir_exists_safe(_NEW_SOFASCORE_STATE)
+    else Path("/root/sofascore-runtime/auto-deliver")
+)
 _NEW_TRANSFERMARKT_STATE = Path("/var/lib/dpf/transfermarkt/auto-deliver")
 TRANSFERMARKT_STATE = (
     _NEW_TRANSFERMARKT_STATE
-    if _NEW_TRANSFERMARKT_STATE.is_dir()
+    if _dir_exists_safe(_NEW_TRANSFERMARKT_STATE)
     else Path("/root/transfermarkt-runtime/auto-deliver")
 )
 LOCK_PATHS = (

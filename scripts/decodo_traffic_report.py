@@ -50,12 +50,17 @@ def _resolve_gateway_bytes(preferred: str, legacy: str) -> Path:
 
 
 DEFAULT_LOCAL_GATEWAYS: dict[str, Path] = {
-    "SofaScore (актуалка)": Path("/root/sofascore-runtime/gateway-state/bytes.json"),
-    "SofaScore (история)": Path(
-        "/root/sofascore-runtime/gateway-state-history/bytes.json"
+    "SofaScore (актуалка)": _resolve_gateway_bytes(
+        "/var/lib/dpf/sofascore/gateway-state/bytes.json",
+        "/root/sofascore-runtime/gateway-state/bytes.json",
     ),
-    "SofaScore (игроки/тепл.)": Path(
-        "/root/sofascore-runtime/gateway-state-players/bytes.json"
+    "SofaScore (история)": _resolve_gateway_bytes(
+        "/var/lib/dpf/sofascore/gateway-state-history/bytes.json",
+        "/root/sofascore-runtime/gateway-state-history/bytes.json",
+    ),
+    "SofaScore (игроки/тепл.)": _resolve_gateway_bytes(
+        "/var/lib/dpf/sofascore/gateway-state-players/bytes.json",
+        "/root/sofascore-runtime/gateway-state-players/bytes.json",
     ),
     "Transfermarkt": _resolve_gateway_bytes(
         "/var/lib/dpf/transfermarkt/gateway-state/bytes.json",

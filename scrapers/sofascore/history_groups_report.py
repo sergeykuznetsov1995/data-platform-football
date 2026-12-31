@@ -190,11 +190,23 @@ def build_report(*, checkpoint_path, campaign_id, release_root, release_id,
         return _unknown(result, reason)
 
 
+def _default_checkpoint_path() -> str:
+    preferred_dir = Path("/var/lib/dpf/sofascore/all-men")
+    try:
+        if preferred_dir.is_dir():
+            return str(preferred_dir / "history-controller.json")
+    except OSError:
+        pass
+    return "/root/sofascore-runtime/all-men/history-controller.json"
+
+
 def host_history_groups(*, campaign_id, release_id, controller_sha256,
-                        checkpoint_path="/root/sofascore-runtime/all-men/history-controller.json",
+                        checkpoint_path=None,
                         env_path="/etc/data-platform/sofascore.env", checked_at=None,
                         max_age_seconds=86400):
     """Host insertion point: return one line without collecting any other metric."""
+    if checkpoint_path is None:
+        checkpoint_path = _default_checkpoint_path()
     roots = []
     try:
         with Path(env_path).open() as stream:
