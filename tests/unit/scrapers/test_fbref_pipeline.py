@@ -18490,3 +18490,64 @@ def test_recover_unprocessed_wave_threads_include_version_lag(tmp_path):
 
     assert "include_version_lag" not in captured[0]
     assert captured[1]["include_version_lag"] is False
+
+
+def test_wave2_seed_links_narrows_reconcile_for_non_index_and_keeps_full_for_index(tmp_path):
+    raw = _raw_store(tmp_path)
+    control = _TargetedReconcileControl(raw)
+    control.registry["9"] = {
+        "competition_id": "9",
+        "canonical_url": "https://fbref.com/en/comps/9/history/x",
+        "name": "Premier League",
+        "gender": "male",
+        "classification": "league:club",
+        "metadata": {},
+    }
+    pipeline = FBrefPipeline(control, raw, generic_writer=FakeWriter())
+
+    comp_index = _seed_parent(tmp_path)[2]
+    comp_index = replace(comp_index, page_kind="competition_index", target_id="fbref:competition_index:all")
+    schedule_parent = replace(
+        comp_index,
+        page_kind="schedule",
+        target_id="fbref:schedule:9:2026-2027",
+        source_ids={"competition_id": "9", "season_id": "2026-2027"},
+    )
+    match_link = DiscoveredPageLink(
+        page_kind="match",
+        canonical_url="https://fbref.com/en/matches/12345678/Test",
+        source_ids={"competition_id": "9", "season_id": "2026-2027", "match_id": "12345678"},
+    )
+
+    pipeline._seed_links([match_link], historical=False, parent_record=schedule_parent)
+    assert control.scope_reconciles[-1] == ["fbref:match:12345678"]
+
+    pipeline._seed_links([match_link], historical=False, parent_record=comp_index)
+    assert control.scope_reconciles[-1] is None
+
+
+def test_wave2_record_manifests_uses_batch_unless_single_method_overridden(tmp_path):
+    from scrapers.fbref.pipeline import _record_manifests_batch_or_loop
+
+    class BatchControl:
+        def __init__(self):
+            self.batches = []
+            self.singles = []
+
+        def record_dataset_manifest_batch(self, entries):
+            self.batches.append(list(entries))
+
+        def record_dataset_manifest(self, **kwargs):
+            self.singles.append(kwargs)
+
+    entries = [{"target_id": "t1", "dataset": "d1"}]
+    c1 = BatchControl()
+    _record_manifests_batch_or_loop(c1, entries)
+    assert c1.batches == [entries]
+    assert c1.singles == []
+
+    c2 = BatchControl()
+    c2.record_dataset_manifest = lambda **kwargs: c2.singles.append(kwargs)
+    _record_manifests_batch_or_loop(c2, entries)
+    assert c2.batches == []
+    assert c2.singles == entries

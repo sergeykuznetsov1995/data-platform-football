@@ -405,6 +405,32 @@ def _accepts_keyword_argument(func: Callable, name: str) -> bool:
     )
 
 
+def _control_reuse_connection(control_store: Any):
+    """Enter control_store.reuse_connection() when supported."""
+    reuse = getattr(control_store, "reuse_connection", None)
+    if callable(reuse):
+        return reuse()
+    return nullcontext()
+
+
+def _record_manifests_batch_or_loop(
+    control_store: Any,
+    entries: Sequence[Mapping[str, Any]],
+) -> None:
+    """Use batched manifest upsert unless caller overrides the single method."""
+    if not entries:
+        return
+    batch_fn = getattr(control_store, "record_dataset_manifest_batch", None)
+    if (
+        callable(batch_fn)
+        and "record_dataset_manifest" not in getattr(control_store, "__dict__", {})
+    ):
+        batch_fn(entries)
+        return
+    for entry in entries:
+        control_store.record_dataset_manifest(**entry)
+
+
 def _bounded_int(
     name: str, *, default: int, lower: int, upper: int
 ) -> int:
@@ -3228,6 +3254,22 @@ class FBrefPipeline:
 
         if settings.run_type != "backfill":
             raise ValueError("Historical season seeding requires backfill mode")
+        with _control_reuse_connection(self.control):
+            return self._seed_historical_seasons_inner(
+                run_id=run_id,
+                settings=settings,
+                limit=limit,
+                seasons=seasons,
+            )
+
+    def _seed_historical_seasons_inner(
+        self,
+        *,
+        run_id: str,
+        settings: PipelineSettings,
+        limit: int = MAX_SHARD_SIZE,
+        seasons: Optional[Sequence[Mapping]] = None,
+    ) -> dict:
         run = self.control.get_run(run_id)
         if run is None:
             raise PipelineError(f"Unknown control run {run_id}")
@@ -3302,7 +3344,9 @@ class FBrefPipeline:
             # those selected targets to historical_once; the existing scope
             # reconciler can now reopen only its own resolved quarantines
             # before create_run_cohort enforces crawlable membership.
-            self._reconcile_frontier_scope()
+            self._reconcile_frontier_scope(
+                target_ids=[item.target_id for item in cohort]
+            )
         self.control.create_run_cohort(run_id, cohort)
         return {"seeded": len(rows), "auto_resume": True}
 
@@ -3567,6 +3611,24 @@ class FBrefPipeline:
         if settings.run_type == "replay":
             raise PipelineError("Replay mode cannot execute a fetch wave")
         self._assert_persistent_profile(run_id, settings)
+        with _control_reuse_connection(self.control):
+            return self._fetch_wave_inner(
+                run_id,
+                worker_id=worker_id,
+                page_kinds=page_kinds,
+                settings=settings,
+                _live_session=_live_session,
+            )
+
+    def _fetch_wave_inner(
+        self,
+        run_id: str,
+        *,
+        worker_id: str,
+        page_kinds: Sequence[str],
+        settings: PipelineSettings,
+        _live_session: Optional[_LiveFetchSession] = None,
+    ) -> WaveResult:
         result = WaveResult()
         historical = settings.run_type == "backfill"
         policies = (
@@ -5456,7 +5518,14 @@ class FBrefPipeline:
                         ],
                     )
         if parent_record is not None and reconcile_after:
-            self._reconcile_frontier_scope()
+            if parent_record.page_kind in {"competition_index", "competition"}:
+                self._reconcile_frontier_scope()
+            elif prepared_targets or provenance_edges:
+                touched_ids = sorted(
+                    {target.target_id for target in ordered_targets}
+                    | {edge.child_target_id for edge in provenance_edges}
+                )
+                self._reconcile_frontier_scope(target_ids=touched_ids)
         return len(seeded_targets), len(skipped_targets)
 
     def _reconcile_frontier_scope(
@@ -6151,19 +6220,22 @@ class FBrefPipeline:
         control=None,
     ) -> None:
         control_store = self.control if control is None else control
-        for table in page.tables:
-            control_store.record_dataset_manifest(
-                target_id=record.target_id,
-                content_hash=record.content_hash,
-                parser_version=page.parser_version,
-                dataset=table.dataset,
-                availability=table.availability.value,
-                parse_status="succeeded",
-                persistence_status="succeeded",
-                validation_status="succeeded",
-                row_count=table.row_count,
-                error_message=table.reason,
-            )
+        entries = [
+            {
+                "target_id": record.target_id,
+                "content_hash": record.content_hash,
+                "parser_version": page.parser_version,
+                "dataset": table.dataset,
+                "availability": table.availability.value,
+                "parse_status": "succeeded",
+                "persistence_status": "succeeded",
+                "validation_status": "succeeded",
+                "row_count": table.row_count,
+                "error_message": table.reason,
+            }
+            for table in page.tables
+        ]
+        _record_manifests_batch_or_loop(control_store, entries)
 
     def _typed_context(
         self, record: RawFetchRecord
@@ -6289,6 +6361,7 @@ class FBrefPipeline:
         control=None,
     ) -> None:
         control_store = self.control if control is None else control
+        entries = []
         for name, dataset in parsed.items():
             status = str(getattr(dataset.status, "value", dataset.status))
             requires_persistence = typed_result_requires_persistence(dataset)
@@ -6296,38 +6369,41 @@ class FBrefPipeline:
                 requires_persistence and persisted is None
             )
             was_persisted = bool(persisted is not None and name in persisted)
-            control_store.record_dataset_manifest(
-                target_id=record.target_id,
-                content_hash=record.content_hash,
-                parser_version=TYPED_BRONZE_PARSER_VERSION,
-                dataset=f"typed:{name}",
-                availability=status,
-                parse_status="failed" if status == "error" else "succeeded",
-                persistence_status=(
-                    "failed"
-                    if failed
-                    else "succeeded" if was_persisted else "skipped"
-                ),
-                validation_status=(
-                    "failed"
-                    if failed
-                    else "succeeded"
-                    if (was_persisted or not requires_persistence)
-                    else "skipped"
-                ),
-                row_count=int(getattr(dataset, "row_count", 0) or 0),
-                error_class=(
-                    type(error).__name__
-                    if failed and status != "error" and error is not None
-                    else getattr(dataset, "error_type", None)
-                ),
-                error_message=(
-                    str(error)
-                    if failed and status != "error" and error is not None
-                    else getattr(dataset, "error_message", None)
-                    or getattr(dataset, "reason", None)
-                ),
+            entries.append(
+                {
+                    "target_id": record.target_id,
+                    "content_hash": record.content_hash,
+                    "parser_version": TYPED_BRONZE_PARSER_VERSION,
+                    "dataset": f"typed:{name}",
+                    "availability": status,
+                    "parse_status": "failed" if status == "error" else "succeeded",
+                    "persistence_status": (
+                        "failed"
+                        if failed
+                        else "succeeded" if was_persisted else "skipped"
+                    ),
+                    "validation_status": (
+                        "failed"
+                        if failed
+                        else "succeeded"
+                        if (was_persisted or not requires_persistence)
+                        else "skipped"
+                    ),
+                    "row_count": int(getattr(dataset, "row_count", 0) or 0),
+                    "error_class": (
+                        type(error).__name__
+                        if failed and status != "error" and error is not None
+                        else getattr(dataset, "error_type", None)
+                    ),
+                    "error_message": (
+                        str(error)
+                        if failed and status != "error" and error is not None
+                        else getattr(dataset, "error_message", None)
+                        or getattr(dataset, "reason", None)
+                    ),
+                }
             )
+        _record_manifests_batch_or_loop(control_store, entries)
 
     def _record_typed_completion(
         self,
@@ -8611,7 +8687,8 @@ class FBrefPipeline:
         """Parse raw under a database-held publication-generation fence."""
 
         with self.control.guard_publication_lock(run_id, source="fbref"), \
-                self._deferred_scope_reconcile():
+                self._deferred_scope_reconcile(), \
+                _control_reuse_connection(self.control):
             prev_cache = self._wave_eligible_competitions_cache
             self._wave_eligible_competitions_cache = None
             self._cache_eligible_competitions_in_wave = True
