@@ -3,10 +3,17 @@
 # /root/dpf-whoscored-engine29/ и /root/data-platform-football/.local/tasks/1896/.../trino-484.yaml.
 #
 # Использование (строго точечное --no-deps обновление с разрешения владельца):
-#   docker compose -p data-platform --project-directory /root/dpf-whoscored-merge \
-#     -f /root/dpf-whoscored-merge/compose.yaml \
-#     -f /root/data-platform-football/deploy/data_platform/prod.override.yaml \
-#     up -d --no-deps <service>
+#   Legacy (до волны 3):
+#     docker compose -p data-platform --project-directory /root/dpf-whoscored-merge \
+#       -f /root/dpf-whoscored-merge/compose.yaml \
+#       -f /root/data-platform-football/deploy/data_platform/prod.override.yaml \
+#       up -d --no-deps <service>
+#   Целевой 3-слойный layout (#2882, после волны 3):
+#     docker compose -p data-platform --project-directory /opt/data-platform/base-tree \
+#       --env-file /etc/data-platform/platform.env \
+#       -f /opt/data-platform/base-tree/compose.yaml \
+#       -f /root/data-platform-football/deploy/data_platform/prod.override.yaml \
+#       up -d --no-deps <service>
 #
 # НЕ добавлять сюда compose.seaweedfs-supervised.yaml (оно заменяет `weed mini` на 4-плоскостную
 # схему и удаляет `seaweedfs-s3`) и admission-.../digest-only.yaml (устаревший пин scheduler'а
@@ -17,6 +24,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 8G
     memswap_limit: 9G
     cpu_shares: 2048
@@ -31,6 +39,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 8G
     memswap_limit: 9G
     cpu_shares: 2048
@@ -42,6 +51,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 3G
     memswap_limit: 3G
     cpu_shares: 2048
@@ -50,6 +60,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 512M
     memswap_limit: 512M
     cpu_shares: 2048
@@ -58,6 +69,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 3G
     memswap_limit: 3G
     cpu_shares: 2048
@@ -67,6 +79,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 8192
           memory: 20G
     memswap_limit: 20G
     cpu_shares: 1024
@@ -75,6 +88,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 256M
     memswap_limit: 256M
     cpu_shares: 2048
@@ -83,6 +97,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 1G
     memswap_limit: 1G
     cpu_shares: 1024
@@ -91,6 +106,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 512M
     memswap_limit: 512M
     cpu_shares: 1024
@@ -101,6 +117,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 8192
           memory: 2G
     memswap_limit: 2G
     cpu_shares: 2048
@@ -118,9 +135,11 @@ services:
       SOFASCORE_PROXY_BUDGET_ARTIFACT_ID: "${SOFASCORE_PROXY_BUDGET_ARTIFACT_ID}"
     volumes:
       - ${DPF_SOFASCORE_BUDGET_CANARY_JSON:-/root/sofascore-runtime/artifacts/bf2ea6c81e17ace5e13e95427f25c27a1e67c38217dfbf3ed02c92dc14e8f3fe/proxy_budget_canary.json}:/opt/airflow/configs/sofascore/proxy_budget_canary.json:ro
+      - ${DPF_GATEWAY_LOGS_HOST_DIR:-./logs}:/opt/airflow/logs
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 256M
     memswap_limit: 256M
     cpu_shares: 2048
@@ -171,9 +190,11 @@ services:
     volumes:
       - ./dags:/opt/airflow/dags:ro
       - ./configs/medallion:/opt/airflow/configs/medallion:ro
+      - ${DPF_GATEWAY_LOGS_HOST_DIR:-./logs}:/opt/airflow/logs
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 512M
     memswap_limit: 512M
     cpu_shares: 2048
@@ -183,9 +204,13 @@ services:
     image: 127.0.0.1:5000/ws954/airflow-base@sha256:cc132eddb6d8bb89c5b3a28006f5dfaa35b6ac4e23dece726403733bb384324b
     environment:
       AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.session,airflow.api.auth.backend.basic_auth"
+    volumes:
+      - ${DPF_GATEWAY_LOGS_HOST_DIR:-./logs}:/opt/airflow/logs
+      - ${DPF_WEBSERVER_PROXY_FILE:-./proxys.txt}:/opt/airflow/proxys.txt:ro
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 2G
     memswap_limit: 2G
     cpu_shares: 1024
@@ -210,6 +235,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 8G
     memswap_limit: 9G
     cpu_shares: 2048

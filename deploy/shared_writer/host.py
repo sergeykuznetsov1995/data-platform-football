@@ -62,9 +62,24 @@ ROLLBACK;
 """.replace("__WORK_SQL__", WORK_SQL)
 
 
+def _dir_exists_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _default_shared_root() -> Path:
+    current = Path("/opt/data-platform/current")
+    base_tree = Path("/opt/data-platform/base-tree")
+    if _dir_exists_safe(current) and _dir_exists_safe(base_tree):
+        return base_tree
+    return Path("/root/dpf-whoscored-merge")
+
+
 class Host:
-    def __init__(self, root: Path = Path("/root/dpf-whoscored-merge"), *, import_error_policy: str = "none") -> None:
-        self.root = Path(root).absolute()
+    def __init__(self, root: Path | None = None, *, import_error_policy: str = "none") -> None:
+        self.root = Path(_default_shared_root() if root is None else root).absolute()
         if import_error_policy not in legacy_errors.POLICIES:
             raise RuntimeError("unknown import-error policy")
         self.import_error_policy = import_error_policy

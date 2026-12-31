@@ -47,6 +47,6 @@ def test_all_watchdog_python_files_compile(tmp_path: Path) -> None:
 
 def test_all_watchdog_shell_scripts_pass_bash_n() -> None:
     sh_files = sorted(WATCHDOG_DIR.glob("*.sh"))
-    assert len(sh_files) == 14
+    assert len(sh_files) == 15
     for path in sh_files:
         subprocess.run(["bash", "-n", str(path)], check=True)

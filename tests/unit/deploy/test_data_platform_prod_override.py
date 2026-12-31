@@ -90,8 +90,39 @@ def test_registry_compose_is_self_contained_and_localhost_bound() -> None:
     svc = cfg["services"]["whoscored-release-registry"]
     assert svc["ports"] == ["127.0.0.1:5000:5000"]
     assert svc["deploy"]["resources"]["limits"]["memory"] == "512M"
+    assert svc["deploy"]["resources"]["limits"]["pids"] == 4096
+    assert "pids_limit" not in svc
     assert svc["memswap_limit"] == "512M"
     assert svc["cpu_shares"] == 1024
+
+
+def test_prod_override_pids_limits_and_parameterized_volumes() -> None:
+    cfg = _load_yaml(OVERRIDE)
+    svcs = cfg["services"]
+    for name, svc in svcs.items():
+        assert "pids_limit" not in svc, f"use deploy.resources.limits.pids on {name}"
+        want_pids = 8192 if name in ("trino", "flaresolverr") else 4096
+        assert svc["deploy"]["resources"]["limits"]["pids"] == want_pids, name
+
+    assert "${DPF_GATEWAY_LOGS_HOST_DIR:-./logs}:/opt/airflow/logs" in svcs["proxy_filter"]["volumes"]
+    assert "${DPF_GATEWAY_LOGS_HOST_DIR:-./logs}:/opt/airflow/logs" in svcs["fbref_proxy_filter"]["volumes"]
+    assert "${DPF_GATEWAY_LOGS_HOST_DIR:-./logs}:/opt/airflow/logs" in svcs["airflow-webserver"]["volumes"]
+    assert any(
+        "DPF_WEBSERVER_PROXY_FILE:-./proxys.txt" in v and v.endswith(":/opt/airflow/proxys.txt:ro")
+        for v in svcs["airflow-webserver"]["volumes"]
+    )
+
+
+def test_verify_live_parity_layout_and_services_filter(tmp_path: Path) -> None:
+    mod = _load_parity_module()
+    assert mod.select_layout(Path("/root/dpf-whoscored-merge"), "auto") == "legacy"
+    assert mod.select_layout(Path("/opt/data-platform/base-tree"), "auto") == "target"
+    assert mod.select_layout(tmp_path, "target") == "target"
+    assert mod.select_layout(tmp_path, "legacy") == "legacy"
+    assert mod.parse_services_arg(None) == mod.TARGET_SERVICES
+    assert mod.parse_services_arg("caddy, trino") == ("caddy", "trino")
+    with pytest.raises(ValueError, match="unknown service"):
+        mod.parse_services_arg("caddy,bogus")
 
 
 def test_compare_service_detects_drift_and_ignores_cpu_shares() -> None:
