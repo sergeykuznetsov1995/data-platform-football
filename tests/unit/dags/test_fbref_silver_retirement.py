@@ -9,7 +9,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 PARENTS = (
     "dags/utils/fbref_current_dag_factory.py",
-    "dags/dag_backfill_fbref.py",
     "dags/dag_fbref_history_controller.py",
     "dags/dag_replay_fbref.py",
 )
@@ -64,10 +63,7 @@ def test_ci_dagbag_counts_match_bronze_parents_and_charter8_silver():
         '"dag_ingest_fbref": (root / "dags/dag_ingest_fbref.py", 16)'
         in workflow
     )
-    assert (
-        '"dag_backfill_fbref": (root / "dags/dag_backfill_fbref.py", 17)'
-        in workflow
-    )
+    assert "dag_backfill_fbref" not in workflow
     assert '"dag_replay_fbref": (root / "dags/dag_replay_fbref.py", 9)' in workflow
     assert '"dag_fbref_history_controller": (root / "dags/dag_fbref_history_controller.py", 18)' in workflow
     assert (
