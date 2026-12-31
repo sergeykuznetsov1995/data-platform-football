@@ -12,11 +12,20 @@ import scripts.compact_whoscored_bronze_bloat as tool
 class _FakeBudget:
     def __init__(self) -> None:
         self.keys: list[list[str]] = []
+        self._active: set[str] = set()
 
     @contextmanager
     def statement(self, keys, *, rejected=None):
-        self.keys.append(list(keys))
-        yield
+        key_list = list(keys)
+        for key in key_list:
+            if key in self._active:
+                raise AssertionError(f"nested budget reservation deadlock: {key}")
+        self.keys.append(key_list)
+        self._active.update(key_list)
+        try:
+            yield
+        finally:
+            self._active.difference_update(key_list)
 
 
 class _FakeRepo:
@@ -223,3 +232,30 @@ def test_execute_rolls_back_snapshot_on_fingerprint_mismatch_or_leftover_deletes
             in sql
             for sql in trino.executed
         )
+
+
+def test_commit_write_bypasses_whoscored_trino_double_budget_on_delete(monkeypatch):
+    from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.whoscored.trino import WhoScoredTrinoManager
+
+    calls: list[tuple[str, bool]] = []
+
+    def _fake_base_execute(self, sql, fetch=False, params=None, *, replay_safe=True):
+        calls.append((sql, replay_safe))
+        return None
+
+    monkeypatch.setattr(TrinoTableManager, "_execute", _fake_base_execute)
+    mgr = WhoScoredTrinoManager.__new__(WhoScoredTrinoManager)
+    mgr.catalog = "iceberg"
+    mgr.budget = _FakeBudget()
+    sql = "DELETE FROM iceberg.bronze.whoscored_competitions WHERE 1=0"
+
+    tool._commit_write(
+        mgr,
+        "whoscored_competitions",
+        sql,
+        rejected=lambda _exc: False,
+    )
+
+    assert mgr.budget.keys == [["commit:iceberg.bronze.whoscored_competitions"]]
+    assert calls == [(sql, False)]
