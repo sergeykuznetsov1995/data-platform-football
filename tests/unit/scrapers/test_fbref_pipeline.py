@@ -18551,3 +18551,202 @@ def test_wave2_record_manifests_uses_batch_unless_single_method_overridden(tmp_p
     _record_manifests_batch_or_loop(c2, entries)
     assert c2.batches == []
     assert c2.singles == entries
+
+
+def test_source_partition_cohort_releases_batch_guard_before_cross_target_discovery(
+    tmp_path,
+):
+    """Wave 1 self-deadlock regression: stateful discovery must not run under guard_latest_contents."""
+    schedule_url = "https://fbref.com/en/comps/12/2026-2027/schedule/2026-2027-La-Liga-Scores-and-Fixtures"
+    shooting_url = "https://fbref.com/en/comps/12/2026-2027/shooting/2026-2027-La-Liga-Stats"
+    schedule_target_id = "fbref:schedule:12:2026-2027"
+    shooting_target_id = "fbref:season_stats:12:2026-2027:shooting"
+
+    schedule_html = f"""
+    <html>
+      <head><link rel="canonical" href="{schedule_url}" /></head>
+      <body>
+        <div id="content">
+        <div id="meta"><h1>2026-2027 La Liga Scores &amp; Fixtures</h1></div>
+        <a href="/en/comps/12/2026-2027/shooting/2026-2027-La-Liga-Stats">Shooting</a>
+        <table id="sched_2026-2027_12_1">
+          <thead><tr>
+            <th data-stat="gameweek">Wk</th>
+            <th data-stat="date">Date</th>
+            <th data-stat="home_team">Home</th>
+            <th data-stat="score">Score</th>
+            <th data-stat="away_team">Away</th>
+            <th data-stat="match_report">Match Report</th>
+          </tr></thead>
+          <tbody><tr>
+            <td data-stat="gameweek">1</td>
+            <td data-stat="date"><a href="/en/matches/2026-08-15">2026-08-15</a></td>
+            <td data-stat="home_team"><a href="/en/squads/206d90db/Barcelona-Stats">Barcelona</a></td>
+            <td data-stat="score"><a href="/en/matches/1234abcd/Barcelona-Real-Madrid">2–1</a></td>
+            <td data-stat="away_team"><a href="/en/squads/53a2f082/Real-Madrid-Stats">Real Madrid</a></td>
+            <td data-stat="match_report"><a href="/en/matches/1234abcd/Barcelona-Real-Madrid">Match Report</a></td>
+          </tr></tbody>
+        </table>
+        </div>
+      </body>
+    </html>
+    """
+    shooting_html = f"""
+    <html>
+      <head><link rel="canonical" href="{shooting_url}" /></head>
+      <body>
+        <div id="meta"><h1>2026-2027 La Liga Shooting Stats</h1></div>
+        <table id="stats_squads_shooting_for">
+          <thead><tr>
+            <th data-stat="team">Squad</th>
+            <th data-stat="players_used"># Pl</th>
+            <th data-stat="goals">Gls</th>
+            <th data-stat="shots">Sh</th>
+          </tr></thead>
+          <tbody><tr>
+            <th data-stat="team"><a href="/en/squads/206d90db/Barcelona-Stats">Barcelona</a></th>
+            <td data-stat="players_used">20</td>
+            <td data-stat="goals">12</td>
+            <td data-stat="shots">60</td>
+          </tr></tbody>
+        </table>
+      </body>
+    </html>
+    """
+
+    class DeadlockCheckingControl(FakeControl):
+        def __init__(self, raw_store):
+            super().__init__(raw_store)
+            self.active_guarded_targets = set()
+            self.discovery_batches = []
+
+        @contextmanager
+        def guard_latest_content(self, target_id, content_hash, logical_refresh_id):
+            self.active_guarded_targets.add(str(target_id))
+            try:
+                with super().guard_latest_content(
+                    target_id, content_hash, logical_refresh_id
+                ) as verdict:
+                    yield verdict
+            finally:
+                self.active_guarded_targets.discard(str(target_id))
+
+        def _assert_not_self_deadlocked(self, target_ids):
+            overlap = self.active_guarded_targets.intersection(
+                str(tid) for tid in target_ids
+            )
+            if overlap:
+                raise AssertionError(
+                    f"self-deadlock on guarded sibling target(s): {sorted(overlap)}"
+                )
+
+        def upsert_frontier_target(self, target):
+            self._assert_not_self_deadlocked([target.target_id])
+            return super().upsert_frontier_target(target)
+
+        def upsert_frontier_discovery_batch(self, *, targets, provenance):
+            self._assert_not_self_deadlocked([target.target_id for target in targets])
+            self.discovery_batches.append([target.target_id for target in targets])
+            return super().upsert_frontier_discovery_batch(
+                targets=targets, provenance=provenance
+            )
+
+    class BatchSourcePartitionTypedWriter(FakeTypedWriter):
+        def __init__(self, control):
+            super().__init__()
+            self.control = control
+            self.source_partition_batches = []
+
+        def persist_source_partition_batch(self, items):
+            materialized = tuple(items)
+            self.source_partition_batches.append(len(materialized))
+            assert self.control.active_guarded_targets == {
+                schedule_target_id,
+                shooting_target_id,
+            }
+            return [
+                {item.table: 1}
+                for item in materialized
+            ]
+
+    raw = _raw_store(tmp_path)
+    control = DeadlockCheckingControl(raw)
+    control.registry["12"] = {
+        "competition_id": "12",
+        "canonical_url": "https://fbref.com/en/comps/12/history/La-Liga-Seasons",
+        "name": "La Liga",
+        "gender": "male",
+        "classification": "league:club",
+        "metadata": {},
+    }
+    targets = [
+        (
+            PageTarget(
+                source="fbref",
+                target_id=schedule_target_id,
+                canonical_url=schedule_url,
+                page_kind="schedule",
+                source_ids={"competition_id": "12", "season_id": "2026-2027"},
+            ),
+            schedule_html,
+        ),
+        (
+            PageTarget(
+                source="fbref",
+                target_id=shooting_target_id,
+                canonical_url=shooting_url,
+                page_kind="season_stats",
+                source_ids={
+                    "competition_id": "12",
+                    "season_id": "2026-2027",
+                    "stat_route": "shooting",
+                },
+            ),
+            shooting_html,
+        ),
+    ]
+    control.fetches = []
+    for idx, (target, html) in enumerate(targets):
+        refresh, record = _commit_for_parse(raw, target, html)
+        control.frontier[target.target_id] = {
+            "target_id": target.target_id,
+            "state": "fetched",
+            "refresh_policy": "six_hourly" if target.page_kind == "schedule" else "weekly",
+            "last_content_hash": record.content_hash,
+            "last_logical_refresh_id": refresh,
+        }
+        control.fetches.append(
+            {
+                "run_id": str(uuid.UUID(int=20 + idx)),
+                "source_run_type": "current",
+                "target_id": target.target_id,
+                "page_kind": target.page_kind,
+                "logical_refresh_id": refresh,
+                "content_hash": record.content_hash,
+            }
+        )
+
+    typed_writer = BatchSourcePartitionTypedWriter(control)
+    pipeline = FBrefPipeline(
+        control,
+        raw,
+        generic_writer=FakeWriter(),
+        typed_adapter=FakeTypedAdapter(typed_writer),
+    )
+    pipeline.batch_persist_enabled = True
+    pipeline._process_prepared_observations = (
+        lambda items, process_batch, **_kwargs: process_batch(items)
+    )
+
+    result = pipeline.recover_unprocessed_wave(
+        str(uuid.uuid4()),
+        page_kinds=["schedule", "season_stats"],
+        settings=_settings("current"),
+    )
+
+    assert result.failures == []
+    assert result.parsed == 2
+    assert result.typed_promoted == 2
+    assert typed_writer.source_partition_batches == [3]
+    assert control.active_guarded_targets == set()
+    assert any(shooting_target_id in batch for batch in control.discovery_batches)

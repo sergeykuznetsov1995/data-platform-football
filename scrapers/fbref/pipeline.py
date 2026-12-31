@@ -7627,6 +7627,110 @@ class FBrefPipeline:
             )
         return [outcomes[item.record.logical_refresh_id] for item in items]
 
+    def _complete_post_typed_cohort_items(
+        self,
+        *,
+        guarded_items: Sequence[_ClaimedGenericObservation],
+        verdicts: Mapping[str, Optional[bool]],
+        historical_by_refresh: Mapping[str, bool],
+        parse_failures: Mapping[str, tuple[Optional[Mapping[str, object]], Exception]],
+        typed_status_by_refresh: Mapping[str, str],
+        typed_progress_by_refresh: Mapping[str, dict[str, int]],
+        outcomes: dict[str, _ProcessedObservation],
+        finish_failures: list[
+            tuple[_ClaimedGenericObservation, Exception, dict[str, int]]
+        ],
+    ) -> None:
+        """Run stateful discovery after releasing the multi-target content guard."""
+        failed_refreshes = {
+            failed_item.record.logical_refresh_id
+            for failed_item, _exc, _prog in finish_failures
+        }
+        for item in guarded_items:
+            refresh_id = item.record.logical_refresh_id
+            if refresh_id in failed_refreshes:
+                continue
+            verdict = verdicts[item.record.target_id]
+            if verdict is None:
+                finish_failures.append(
+                    (
+                        item,
+                        TypedPromotionDeferred(
+                            "Stateful promotion deferred for active target "
+                            f"{item.record.target_id}"
+                        ),
+                        {},
+                    )
+                )
+                continue
+            if refresh_id in parse_failures:
+                finish_failures.append((item, parse_failures[refresh_id][1], {}))
+                continue
+            progress = typed_progress_by_refresh.get(refresh_id, {})
+            item_started = self.stage_clock()
+            try:
+                if item.record.page_kind == "schedule":
+                    self._record_schedule_report_observations(
+                        item.html, item.record
+                    )
+                if verdict:
+                    with self.control.guard_latest_content(
+                        item.record.target_id,
+                        item.record.content_hash,
+                        item.record.logical_refresh_id,
+                    ) as still_latest:
+                        if still_latest is None:
+                            raise TypedPromotionDeferred(
+                                "Stateful promotion deferred for active target "
+                                f"{item.record.target_id}"
+                            )
+                        if still_latest:
+                            seeded, skipped = self._apply_stateful_effects(
+                                item.stateful_run_id,
+                                item.html,
+                                item.record,
+                                run_type=item.stateful_run_type,
+                                historical=historical_by_refresh[refresh_id],
+                            )
+                            stateful_status = "succeeded"
+                        else:
+                            seeded, skipped = 0, 0
+                            stateful_status = "skipped"
+                    typed_promoted = progress.get("typed_promoted", 0)
+                    stale = 0
+                else:
+                    seeded, skipped = 0, 0
+                    typed_promoted = 0
+                    stale = progress.get("stale_typed_observations_skipped", 0)
+                    stateful_status = "skipped"
+                self._record_page_completion(item.record, item.page, succeeded=True)
+                self.control.complete_observation_processing(
+                    item.observation_lease,
+                    typed_status=typed_status_by_refresh[refresh_id],
+                    stateful_status=stateful_status,
+                    processing_work_ms=(
+                        None
+                        if item.processing_work_seconds is None
+                        else math.ceil(
+                            (
+                                item.processing_work_seconds
+                                + self.stage_clock()
+                                - item_started
+                            )
+                            * 1000
+                        )
+                    ),
+                )
+                outcomes[refresh_id] = _ProcessedObservation(
+                    parsed=1,
+                    typed_promoted=typed_promoted,
+                    stale_typed_observations_skipped=stale,
+                    seeded=seeded,
+                    skipped_ineligible=skipped,
+                )
+            except Exception as exc:
+                finish_failures.append((item, exc, progress))
+
     def _persist_and_finish_source_partition_cohort(
         self,
         *,
@@ -7637,6 +7741,14 @@ class FBrefPipeline:
             tuple[_ClaimedGenericObservation, Exception, dict[str, int]]
         ] = []
         lock_errors: list[Exception] = []
+        historical_by_refresh: dict[str, bool] = {}
+        typed_status_by_refresh: dict[str, str] = {}
+        typed_progress_by_refresh: dict[str, dict[str, int]] = {}
+        parse_failures: dict[
+            str, tuple[Optional[Mapping[str, object]], Exception]
+        ] = {}
+        guarded_items: list[_ClaimedGenericObservation] = []
+        verdicts: Mapping[str, Optional[bool]] = {}
         work_started = self.stage_clock()
         with _captured_exit_stack(lock_errors) as stack:
             verdicts = stack.enter_context(
@@ -7657,15 +7769,19 @@ class FBrefPipeline:
                 if verdicts[item.record.target_id] is True
             ]
             parsed_by_refresh: dict[str, Mapping[str, object]] = {}
-            parse_failures: dict[
-                str, tuple[Optional[Mapping[str, object]], Exception]
-            ] = {}
             persist_items: list[TypedSourcePartitionPersistItem] = []
             dataset_slices: list[tuple[str, int, int, list[str]]] = []
 
             for item in eligible:
                 refresh_id = item.record.logical_refresh_id
                 try:
+                    historical = self._target_is_historical(
+                        item.record, run_type=item.stateful_run_type
+                    )
+                    historical_by_refresh[refresh_id] = historical
+                    self._validate_pre_promotion_contract(
+                        item.html, item.record, historical=historical
+                    )
                     context = self._typed_context(item.record)
                     if context is None:
                         raise TypedBronzeError(
@@ -7805,16 +7921,6 @@ class FBrefPipeline:
                 refresh_id = item.record.logical_refresh_id
                 verdict = verdicts[item.record.target_id]
                 if verdict is None:
-                    finish_failures.append(
-                        (
-                            item,
-                            TypedPromotionDeferred(
-                                "Stateful promotion deferred for active target "
-                                f"{item.record.target_id}"
-                            ),
-                            {},
-                        )
-                    )
                     continue
                 if refresh_id in parse_failures:
                     parsed_obj, parse_exc = parse_failures[refresh_id]
@@ -7827,36 +7933,55 @@ class FBrefPipeline:
                                 error=parse_exc,
                             )
                         except Exception as rec_exc:
-                            parse_exc = rec_exc
-                    finish_failures.append((item, parse_exc, {}))
+                            parse_failures[refresh_id] = (parsed_obj, rec_exc)
                     continue
                 progress: dict[str, int] = {}
-                try:
-                    typed_counts = (
-                        None
-                        if batch_error is not None
-                        else counts_by_refresh.get(refresh_id)
-                    )
-                    outcomes[refresh_id] = self._finish_claimed_observation(
-                        run_id=item.run_id,
-                        html=item.html,
-                        record=item.record,
-                        observation_lease=item.observation_lease,
-                        page=item.page,
-                        typed_match=None,
-                        typed_context=None,
-                        match_id=None,
-                        is_latest=verdict,
-                        stateful_run_id=item.stateful_run_id,
-                        stateful_run_type=item.stateful_run_type,
-                        typed_preparsed=parsed_by_refresh.get(refresh_id),
-                        typed_batch_counts=typed_counts,
-                        progress=progress,
-                        processing_work_seconds=item.processing_work_seconds,
-                    )
-                except Exception as exc:
-                    finish_failures.append((item, exc, progress))
+                typed_progress_by_refresh[refresh_id] = progress
+                typed_page = _has_typed_output(
+                    item.record.page_kind, item.record.canonical_url
+                )
+                if not verdict:
+                    typed_status_by_refresh[refresh_id] = "skipped"
+                    if typed_page:
+                        try:
+                            self._record_stale_typed_observation(item.record)
+                            progress["stale_typed_observations_skipped"] = 1
+                        except Exception as exc:
+                            finish_failures.append((item, exc, progress))
+                    continue
+                if typed_page:
+                    try:
+                        if batch_error is None:
+                            self._record_typed_results(
+                                item.record,
+                                parsed_by_refresh[refresh_id],
+                                persisted=counts_by_refresh[refresh_id],
+                            )
+                            self._record_typed_completion(
+                                item.record, has_score=False
+                            )
+                        else:
+                            self._persist_typed(
+                                item.run_id, item.html, item.record
+                            )
+                        progress["typed_promoted"] = 1
+                        typed_status_by_refresh[refresh_id] = "succeeded"
+                    except Exception as exc:
+                        finish_failures.append((item, exc, progress))
+                else:
+                    typed_status_by_refresh[refresh_id] = "skipped"
 
+        if not lock_errors:
+            self._complete_post_typed_cohort_items(
+                guarded_items=guarded_items,
+                verdicts=verdicts,
+                historical_by_refresh=historical_by_refresh,
+                parse_failures=parse_failures,
+                typed_status_by_refresh=typed_status_by_refresh,
+                typed_progress_by_refresh=typed_progress_by_refresh,
+                outcomes=outcomes,
+                finish_failures=finish_failures,
+            )
         self._finalize_guarded_batch_outcomes(
             items=cohort_items,
             active_items=cohort_items,
@@ -7875,6 +8000,14 @@ class FBrefPipeline:
             tuple[_ClaimedGenericObservation, Exception, dict[str, int]]
         ] = []
         lock_errors: list[Exception] = []
+        historical_by_refresh: dict[str, bool] = {}
+        typed_status_by_refresh: dict[str, str] = {}
+        typed_progress_by_refresh: dict[str, dict[str, int]] = {}
+        parse_failures: dict[
+            str, tuple[Optional[Mapping[str, object]], Exception]
+        ] = {}
+        guarded_items: list[_ClaimedGenericObservation] = []
+        verdicts: Mapping[str, Optional[bool]] = {}
         work_started = self.stage_clock()
         with _captured_exit_stack(lock_errors) as stack:
             verdicts = stack.enter_context(
@@ -7895,12 +8028,18 @@ class FBrefPipeline:
                 if verdicts[item.record.target_id] is True
             ]
             parsed_rosters: dict[str, Mapping[str, object]] = {}
-            parse_failures: dict[str, tuple[Optional[Mapping[str, object]], Exception]] = {}
             persist_items: list[TypedSquadRosterPersistItem] = []
             valid_eligible: list[_ClaimedGenericObservation] = []
             for item in eligible:
                 refresh_id = item.record.logical_refresh_id
                 try:
+                    historical = self._target_is_historical(
+                        item.record, run_type=item.stateful_run_type
+                    )
+                    historical_by_refresh[refresh_id] = historical
+                    self._validate_pre_promotion_contract(
+                        item.html, item.record, historical=historical
+                    )
                     roster, season_id = parse_squad_roster_html(
                         item.html,
                         canonical_url=item.record.canonical_url,
@@ -7953,14 +8092,6 @@ class FBrefPipeline:
                 refresh_id = item.record.logical_refresh_id
                 verdict = verdicts[item.record.target_id]
                 if verdict is None:
-                    finish_failures.append((
-                        item,
-                        TypedPromotionDeferred(
-                            "Stateful promotion deferred for active target "
-                            f"{item.record.target_id}"
-                        ),
-                        {},
-                    ))
                     continue
                 if refresh_id in parse_failures:
                     parsed_obj, parse_exc = parse_failures[refresh_id]
@@ -7973,36 +8104,55 @@ class FBrefPipeline:
                                 error=parse_exc,
                             )
                         except Exception as rec_exc:
-                            parse_exc = rec_exc
-                    finish_failures.append((item, parse_exc, {}))
+                            parse_failures[refresh_id] = (parsed_obj, rec_exc)
                     continue
                 progress: dict[str, int] = {}
-                try:
-                    typed_counts = (
-                        None
-                        if batch_error is not None
-                        else counts_by_refresh.get(refresh_id)
-                    )
-                    outcomes[refresh_id] = self._finish_claimed_observation(
-                        run_id=item.run_id,
-                        html=item.html,
-                        record=item.record,
-                        observation_lease=item.observation_lease,
-                        page=item.page,
-                        typed_match=None,
-                        typed_context=None,
-                        match_id=None,
-                        is_latest=verdict,
-                        stateful_run_id=item.stateful_run_id,
-                        stateful_run_type=item.stateful_run_type,
-                        typed_preparsed=parsed_rosters.get(refresh_id),
-                        typed_batch_counts=typed_counts,
-                        progress=progress,
-                        processing_work_seconds=item.processing_work_seconds,
-                    )
-                except Exception as exc:
-                    finish_failures.append((item, exc, progress))
+                typed_progress_by_refresh[refresh_id] = progress
+                typed_page = _has_typed_output(
+                    item.record.page_kind, item.record.canonical_url
+                )
+                if not verdict:
+                    typed_status_by_refresh[refresh_id] = "skipped"
+                    if typed_page:
+                        try:
+                            self._record_stale_typed_observation(item.record)
+                            progress["stale_typed_observations_skipped"] = 1
+                        except Exception as exc:
+                            finish_failures.append((item, exc, progress))
+                    continue
+                if typed_page:
+                    try:
+                        if batch_error is None:
+                            self._record_typed_results(
+                                item.record,
+                                parsed_rosters[refresh_id],
+                                persisted=counts_by_refresh[refresh_id],
+                            )
+                            self._record_typed_completion(
+                                item.record, has_score=False
+                            )
+                        else:
+                            self._persist_typed(
+                                item.run_id, item.html, item.record
+                            )
+                        progress["typed_promoted"] = 1
+                        typed_status_by_refresh[refresh_id] = "succeeded"
+                    except Exception as exc:
+                        finish_failures.append((item, exc, progress))
+                else:
+                    typed_status_by_refresh[refresh_id] = "skipped"
 
+        if not lock_errors:
+            self._complete_post_typed_cohort_items(
+                guarded_items=guarded_items,
+                verdicts=verdicts,
+                historical_by_refresh=historical_by_refresh,
+                parse_failures=parse_failures,
+                typed_status_by_refresh=typed_status_by_refresh,
+                typed_progress_by_refresh=typed_progress_by_refresh,
+                outcomes=outcomes,
+                finish_failures=finish_failures,
+            )
         self._finalize_guarded_batch_outcomes(
             items=squad_batch_items,
             active_items=squad_batch_items,
