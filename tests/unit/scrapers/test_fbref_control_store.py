@@ -3454,3 +3454,254 @@ def test_summary_scope_cte_used_when_summary_is_complete_and_list_run_fetches_40
     assert store.list_run_fetches(run_id, limit=400) == []
     with pytest.raises(ValueError, match="between 1 and 400"):
         store.list_run_fetches(run_id, limit=401)
+
+
+def test_wave2_reuse_connection_and_close_discard_on_rollback_error(monkeypatch):
+    class TrackingConn:
+        def __init__(self, idx, fail_rollback=False):
+            self.idx = idx
+            self.fail_rollback = fail_rollback
+            self.closed = 0
+            self.commits = 0
+            self.rollbacks = 0
+
+        def cursor(self, **_kwargs):
+            return FakeCursor(lambda *_args: ([], 0))
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            self.rollbacks += 1
+            if self.fail_rollback:
+                raise RuntimeError("broken socket")
+
+        def close(self):
+            self.closed += 1
+
+    created = []
+
+    def fake_connect(self):
+        conn = TrackingConn(len(created), fail_rollback=(len(created) == 0))
+        created.append(conn)
+        return conn
+
+    store = ControlStore("postgresql://test/db")
+    monkeypatch.setattr(store, "_connect", lambda: fake_connect(store))
+
+    with store.reuse_connection():
+        with store._transaction() as cur:
+            cur.execute("SELECT 1")
+        with store._transaction() as cur:
+            cur.execute("SELECT 2")
+        assert len(created) == 1
+        assert created[0].commits == 2
+        assert created[0].closed == 0
+
+        with pytest.raises(RuntimeError, match="tx fail"):
+            with store._transaction():
+                raise RuntimeError("tx fail")
+        # Rollback failed, so the broken connection must be discarded.
+        assert created[0].rollbacks == 1
+        assert created[0].closed == 1
+
+        with store._transaction() as cur:
+            cur.execute("SELECT 3")
+        assert len(created) == 2
+        assert created[1].commits == 1
+        assert created[1].closed == 0
+
+    assert created[1].closed == 1
+    store.close()
+
+
+def test_wave2_record_dataset_manifest_batch_locks_and_checks_immutability():
+    seen = []
+
+    def handler(sql, params):
+        seen.append((sql, params))
+        if "FROM fbref_control.dataset_manifest" in sql and "FOR UPDATE" in sql:
+            return [
+                {
+                    "target_id": "fbref:match:1",
+                    "content_hash": "h1",
+                    "parser_version": "v1",
+                    "dataset": "typed:lineups",
+                    "availability": "available",
+                    "parse_status": "succeeded",
+                    "persistence_status": "succeeded",
+                    "validation_status": "succeeded",
+                    "row_count": 22,
+                    "manifest_key": None,
+                }
+            ], 1
+        return [], 1
+
+    factory = FakeFactory(handler)
+    store = ControlStore("postgresql://test/db", connection_factory=factory)
+    store.record_dataset_manifest_batch([])
+    assert factory.connections == []
+
+    # Invalid entry fails before opening any connection.
+    with pytest.raises(ValueError, match="Unknown availability"):
+        store.record_dataset_manifest_batch(
+            [
+                {
+                    "target_id": "fbref:match:1",
+                    "content_hash": "h1",
+                    "parser_version": "v1",
+                    "dataset": "typed:lineups",
+                    "availability": "bogus",
+                    "parse_status": "succeeded",
+                    "persistence_status": "succeeded",
+                    "validation_status": "succeeded",
+                }
+            ]
+        )
+    assert factory.connections == []
+
+    # Identical completed row is skipped while new row is upserted in one tx.
+    store.record_dataset_manifest_batch(
+        [
+            {
+                "target_id": "fbref:match:1",
+                "content_hash": "h1",
+                "parser_version": "v1",
+                "dataset": "typed:lineups",
+                "availability": "available",
+                "parse_status": "succeeded",
+                "persistence_status": "succeeded",
+                "validation_status": "succeeded",
+                "row_count": 22,
+            },
+            {
+                "target_id": "fbref:match:1",
+                "content_hash": "h1",
+                "parser_version": "v1",
+                "dataset": "typed:match_events",
+                "availability": "available",
+                "parse_status": "succeeded",
+                "persistence_status": "succeeded",
+                "validation_status": "succeeded",
+                "row_count": 5,
+            },
+        ]
+    )
+    assert len(factory.connections) == 1
+    assert len(seen) == 2
+    assert "FROM unnest" in seen[1][0]
+    assert seen[1][1][3] == ["typed:match_events"]
+
+    # Mutating a completed row fails closed with StateConflict.
+    with pytest.raises(StateConflict, match="immutable"):
+        store.record_dataset_manifest_batch(
+            [
+                {
+                    "target_id": "fbref:match:1",
+                    "content_hash": "h1",
+                    "parser_version": "v1",
+                    "dataset": "typed:lineups",
+                    "availability": "available",
+                    "parse_status": "succeeded",
+                    "persistence_status": "succeeded",
+                    "validation_status": "succeeded",
+                    "row_count": 99,
+                }
+            ]
+        )
+
+
+def test_wave2_summary_rollup_fast_path_skips_frontier_provenance(monkeypatch):
+    from scrapers.fbref.history import HistoryCampaign
+
+    run_id = str(uuid.uuid4())
+    seen = []
+
+    def handler(sql, params):
+        seen.append((sql, params))
+        if "SELECT status, metadata FROM fbref_control.crawl_run" in sql:
+            return [
+                {
+                    "status": "running",
+                    "metadata": {
+                        "history_campaign": "adult-men-2026-v1",
+                        "history_seasons": [
+                            {"competition_id": "9", "season_id": "2023-2024"}
+                        ],
+                    },
+                }
+            ], 1
+        if "AS summary_scope_ready" in sql:
+            return [{"summary_scope_ready": True, "summary_rollup_ready": True}], 1
+        if "SELECT COALESCE(max(ordinal)" in sql:
+            return [{"next_ordinal": 0}], 1
+        return [], 0
+
+    store = ControlStore("postgresql://test/db", connection_factory=FakeFactory(handler))
+    monkeypatch.setattr(store, "_summary_rollup_ready", lambda *_args, **_kwargs: True)
+
+    store.reconcile_frontier_scope()
+    store.reconcile_frontier_scope(target_ids=["fbref:match:1"])
+    store.normalize_current_enrichment()
+    HistoryCampaign(store).reconcile()
+    HistoryCampaign(store).reconcile(only_in_progress=True)
+    store.create_due_run_cohort(run_id, page_kinds=("match",), refresh_policies=("historical_once",), limit=5)
+    store.claim_targets(run_id, "worker-1", page_kinds=("match",), refresh_policies=("historical_once",), limit=5)
+
+    canonical_joins = [sql for sql, _ in seen if "LEFT JOIN canonical_scope" in sql]
+    assert len(canonical_joins) == 2
+    for sql in canonical_joins:
+        assert "WITH canonical_scope AS (" in sql
+        assert "scope_frontier.source" in sql
+    for sql, _params in seen:
+        assert "frontier_provenance" not in sql
+    assert any("page_scope_summary AS summary" in sql for sql, _ in seen)
+    assert any("candidate_summary.scopes @> jsonb_build_array" in sql for sql, _ in seen)
+    assert any("desired_filter" in sql for sql, _ in seen)
+
+
+def test_wave2_replay_control_store_batches_manifest_with_translated_target():
+    from scrapers.fbref.control.store import (
+        _CursorBoundReplayControlStore,
+        make_replay_control_target_id,
+    )
+
+    seen = []
+    base = ControlStore("postgresql://test/db", connection_factory=FakeFactory(lambda *_: ([], 0)))
+    cursor = FakeCursor(lambda sql, params: (seen.append((sql, params)), ([], 0))[1])
+    replay_run_id = str(uuid.uuid4())
+    replay_store = _CursorBoundReplayControlStore(
+        base=base,
+        cursor=cursor,
+        replay_run_id=replay_run_id,
+        source_run_id=str(uuid.uuid4()),
+        mode="full",
+        targets=[
+            {
+                "target_id": "fbref:match:abc",
+                "logical_refresh_id": str(uuid.uuid4()),
+                "content_hash": "h1",
+                "parser_version": "v1",
+                "typed_parser_version": "v1",
+                "stateful_parser_version": "v1",
+            }
+        ],
+    )
+    replay_store.record_dataset_manifest_batch(
+        [
+            {
+                "target_id": "fbref:match:abc",
+                "content_hash": "h1",
+                "parser_version": "v1",
+                "dataset": "typed:match_meta",
+                "availability": "available",
+                "parse_status": "succeeded",
+                "persistence_status": "succeeded",
+                "validation_status": "succeeded",
+                "row_count": 1,
+            }
+        ]
+    )
+    expected_replay_target = make_replay_control_target_id(replay_run_id, "fbref:match:abc")
+    assert seen[0][1][0] == [expected_replay_target]
+    assert seen[1][1][0] == [expected_replay_target]

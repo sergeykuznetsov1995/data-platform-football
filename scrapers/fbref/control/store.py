@@ -13,6 +13,7 @@ import inspect
 import json
 import math
 import os
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -189,6 +190,98 @@ _FRONTIER_SUMMARY_SCOPE_CTE = (
     + "    canonical_scope AS ("
     + _FRONTIER_SCOPE_CTE_TEMPLATE.split("    canonical_scope AS (", 1)[1]
 )
+
+_SUMMARY_SCOPE_ROLLUP_SELECT_BODY = """        SELECT summary.target_id,
+               jsonb_array_length(summary.scopes) AS scope_count,
+               summary.competition_missing,
+               summary.has_female,
+               summary.has_unknown,
+               summary.has_current_ownership,
+               summary.inactive_competition,
+               summary.invalid_season,
+               CASE
+                   WHEN scope_frontier.page_kind <> 'competition'
+                    AND NOT COALESCE(summary.competition_missing, true)
+                    AND NOT COALESCE(summary.inactive_competition, true)
+                    AND scope_frontier.refresh_policy <> 'historical_once'
+                     THEN COALESCE(summary.has_current_ownership, false)
+                   ELSE EXISTS (
+                       SELECT 1
+                       FROM jsonb_to_recordset(summary.scopes)
+                           AS sc(competition_id text, season_id text)
+                       JOIN fbref_control.season_registry AS sr
+                         ON sr.source = scope_frontier.source
+                        AND sr.competition_id = sc.competition_id
+                        AND sr.season_id = sc.season_id
+                       WHERE sc.season_id IS NOT NULL
+                         AND sr.lifecycle_state = 'present'
+                         AND sr.present
+                         AND sr.is_current
+                   )
+               END AS has_current_season,
+               (summary.scopes @> '[{"season_id": null}]'::jsonb)
+                   AS has_competition_scope"""
+
+_FULL_SUMMARY_SCOPE_ROLLUP_CTE = (
+    "    WITH canonical_scope AS (\n"
+    "        SELECT summary.target_id,\n"
+    "               scope_frontier.source,\n"
+    "               sc.competition_id,\n"
+    "               sc.season_id\n"
+    "        FROM fbref_control.page_scope_summary AS summary\n"
+    "        JOIN fbref_control.page_frontier AS scope_frontier\n"
+    "          ON scope_frontier.target_id = summary.target_id\n"
+    "        CROSS JOIN LATERAL jsonb_to_recordset(summary.scopes)\n"
+    "            AS sc(competition_id text, season_id text)\n"
+    "    ),\n"
+    "    scope_rollup AS (\n"
+    + _SUMMARY_SCOPE_ROLLUP_SELECT_BODY
+    + "\n        FROM fbref_control.page_scope_summary AS summary"
+    + "\n        JOIN fbref_control.page_frontier AS scope_frontier"
+    + "\n          ON scope_frontier.target_id = summary.target_id"
+    + "\n        WHERE jsonb_array_length(summary.scopes) > 0\n    )\n"
+)
+
+
+def _summary_scope_cte_for_candidates(
+    candidate_sql: str,
+    *,
+    include_canonical_scope: bool = False,
+) -> str:
+    """Return precomputed page_scope_summary rollup narrowed to candidates."""
+    if "{" in candidate_sql or "}" in candidate_sql:
+        raise ValueError("candidate_sql must not contain format placeholders")
+    canonical_sql = ""
+    if include_canonical_scope:
+        canonical_sql = (
+            "    canonical_scope AS (\n"
+            "        SELECT summary.target_id,\n"
+            "               scope_frontier.source,\n"
+            "               sc.competition_id,\n"
+            "               sc.season_id\n"
+            "        FROM scope_candidates AS candidate\n"
+            "        JOIN fbref_control.page_scope_summary AS summary\n"
+            "          ON summary.target_id = candidate.target_id\n"
+            "        JOIN fbref_control.page_frontier AS scope_frontier\n"
+            "          ON scope_frontier.target_id = summary.target_id\n"
+            "        CROSS JOIN LATERAL jsonb_to_recordset(summary.scopes)\n"
+            "            AS sc(competition_id text, season_id text)\n"
+            "    ),\n"
+        )
+    return (
+        "WITH scope_candidates AS MATERIALIZED (\n"
+        f"{candidate_sql}\n"
+        "    ),\n"
+        + canonical_sql
+        + "    scope_rollup AS (\n"
+        + _SUMMARY_SCOPE_ROLLUP_SELECT_BODY
+        + "\n        FROM scope_candidates AS candidate"
+        + "\n        JOIN fbref_control.page_scope_summary AS summary"
+        + "\n          ON summary.target_id = candidate.target_id"
+        + "\n        JOIN fbref_control.page_frontier AS scope_frontier"
+        + "\n          ON scope_frontier.target_id = summary.target_id"
+        + "\n        WHERE jsonb_array_length(summary.scopes) > 0\n    )\n"
+    )
 
 
 def _frontier_scope_cte_for_candidates(candidate_sql: str) -> str:
@@ -1103,6 +1196,42 @@ class ControlStore:
     ) -> None:
         self.db_uri = _postgres_dsn(db_uri)
         self._connection_factory = connection_factory
+        self._thread_local = threading.local()
+
+    def close(self) -> None:
+        """Close any thread-local reused PostgreSQL connection."""
+        conn = getattr(self._thread_local, "reused_conn", None)
+        self._thread_local.reused_conn = None
+        self._thread_local.reuse_depth = 0
+        self._thread_local.in_tx = False
+        if conn is not None and not getattr(conn, "closed", 0):
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 - best-effort teardown
+                pass
+
+    @contextmanager
+    def reuse_connection(self):
+        """Reuse one committed PostgreSQL connection across sequential txs."""
+        if self._connection_factory is not None:
+            yield
+            return
+        depth = getattr(self._thread_local, "reuse_depth", 0)
+        self._thread_local.reuse_depth = depth + 1
+        try:
+            yield
+        finally:
+            new_depth = max(0, getattr(self._thread_local, "reuse_depth", 1) - 1)
+            self._thread_local.reuse_depth = new_depth
+            if new_depth == 0:
+                conn = getattr(self._thread_local, "reused_conn", None)
+                self._thread_local.reused_conn = None
+                self._thread_local.in_tx = False
+                if conn is not None and not getattr(conn, "closed", 0):
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001 - best-effort teardown
+                        pass
 
     @classmethod
     def from_env(
@@ -1155,17 +1284,52 @@ class ControlStore:
         if existing_cursor is not None:
             yield existing_cursor
             return
-        connection = self._connect()
+        can_reuse = (
+            self._connection_factory is None
+            and getattr(self._thread_local, "reuse_depth", 0) > 0
+            and not getattr(self._thread_local, "in_tx", False)
+        )
+        if not can_reuse:
+            connection = self._connect()
+            cursor = self._cursor(connection)
+            try:
+                yield cursor
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+            finally:
+                cursor.close()
+                connection.close()
+            return
+        connection = getattr(self._thread_local, "reused_conn", None)
+        if connection is None or getattr(connection, "closed", 1):
+            connection = self._connect()
+            self._thread_local.reused_conn = connection
+        self._thread_local.in_tx = True
         cursor = self._cursor(connection)
         try:
             yield cursor
             connection.commit()
         except BaseException:
-            connection.rollback()
+            discard = False
+            try:
+                connection.rollback()
+            except Exception:  # noqa: BLE001 - drop broken connection
+                discard = True
+            if discard or getattr(connection, "closed", 1):
+                self._thread_local.reused_conn = None
+                try:
+                    connection.close()
+                except Exception:  # noqa: BLE001 - best-effort teardown
+                    pass
             raise
         finally:
-            cursor.close()
-            connection.close()
+            try:
+                cursor.close()
+            except Exception:  # noqa: BLE001 - best-effort teardown
+                pass
+            self._thread_local.in_tx = False
 
     @staticmethod
     def _lock_scope_targets(cursor: Any, target_ids: Sequence[str],
@@ -6435,6 +6599,49 @@ class ControlStore:
             )
             return _fetchall(cursor)
 
+    def _summary_rollup_ready(
+        self,
+        cursor: Any,
+        *,
+        candidate_subquery_sql: Optional[str] = None,
+        candidate_params: tuple = (),
+    ) -> bool:
+        """True iff precomputed page_scope_summary columns are fresh."""
+        if candidate_subquery_sql is not None:
+            cursor.execute(
+                "SELECT target_id FROM fbref_control.page_scope_summary "
+                "WHERE is_complete AND NOT pending "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM fbref_control.page_scope_registry_dirty) "
+                "AND NOT EXISTS ("
+                f"SELECT 1 FROM ({candidate_subquery_sql}) AS ready_candidate "
+                "LEFT JOIN fbref_control.page_scope_summary AS candidate_summary "
+                "ON candidate_summary.target_id = ready_candidate.target_id "
+                "WHERE NOT COALESCE(candidate_summary.is_complete, false) "
+                "OR COALESCE(candidate_summary.pending, true)) "
+                "LIMIT 1",
+                candidate_params,
+            )
+        else:
+            cursor.execute(
+                "SELECT target_id FROM fbref_control.page_scope_summary "
+                "WHERE is_complete AND NOT pending "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM fbref_control.page_scope_registry_dirty) "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM fbref_control.page_scope_summary AS incomplete_summary "
+                "WHERE NOT incomplete_summary.is_complete OR incomplete_summary.pending) "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM fbref_control.page_scope_backfill AS backfill "
+                "JOIN fbref_control.page_frontier AS backfill_frontier "
+                "ON backfill_frontier.target_id > backfill.after_target_id "
+                "LEFT JOIN fbref_control.page_scope_summary AS backfill_summary "
+                "ON backfill_summary.target_id = backfill_frontier.target_id "
+                "WHERE backfill.singleton AND backfill_summary.target_id IS NULL) "
+                "LIMIT 1"
+            )
+        return _fetchone(cursor) is not None
+
     def _full_frontier_scope_cte(self, cursor: Any) -> str:
         """Use complete page_scope_summary instead of scanning frontier_provenance."""
         cursor.execute(
@@ -6449,11 +6656,20 @@ class ControlStore:
                 )
                 AND EXISTS (
                     SELECT 1 FROM fbref_control.page_scope_summary
-                ) AS summary_scope_ready
+                ) AS summary_scope_ready,
+                NOT EXISTS (
+                    SELECT 1 FROM fbref_control.page_scope_registry_dirty
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM fbref_control.page_scope_summary AS pending_summary
+                    WHERE pending_summary.pending
+                ) AS summary_rollup_ready
             """
         )
         row = _fetchone(cursor)
         if row and bool(row.get("summary_scope_ready")):
+            if bool(row.get("summary_rollup_ready")):
+                return _FULL_SUMMARY_SCOPE_ROLLUP_CTE
             return _FRONTIER_SUMMARY_SCOPE_CTE
         return _FRONTIER_SCOPE_CTE
 
@@ -6474,7 +6690,7 @@ class ControlStore:
         empty sequence changes nothing and runs no SQL.
         """
         normalized_source = _text(source, "source")
-        cte_sql: Optional[str] = None
+        normalized_targets: Optional[list[str]] = None
         target_filter_sql = ""
         params: tuple[object, ...] = (normalized_source,)
         if target_ids is not None:
@@ -6483,10 +6699,6 @@ class ControlStore:
             )
             if not normalized_targets:
                 return {"reopened": 0, "quarantined": 0, "total": 0}
-            cte_sql = _frontier_scope_cte_for_candidates(
-                "SELECT DISTINCT target_id FROM unnest(%s::text[])"
-                " AS target(target_id)"
-            )
             # The candidate joins narrow scope_rollup only: without this
             # filter every other frontier row would read as unresolved_scope.
             target_filter_sql = (
@@ -6494,8 +6706,25 @@ class ControlStore:
             )
             params = (normalized_targets, normalized_source, normalized_targets)
         with self._transaction() as cursor:
-            if cte_sql is None:
+            if normalized_targets is None:
                 cte_sql = self._full_frontier_scope_cte(cursor)
+            else:
+                target_candidate_sql = (
+                    "SELECT DISTINCT target_id FROM unnest(%s::text[])"
+                    " AS target(target_id)"
+                )
+                if self._summary_rollup_ready(
+                    cursor,
+                    candidate_subquery_sql=target_candidate_sql,
+                    candidate_params=(normalized_targets,),
+                ):
+                    cte_sql = _summary_scope_cte_for_candidates(
+                        target_candidate_sql
+                    )
+                else:
+                    cte_sql = _frontier_scope_cte_for_candidates(
+                        target_candidate_sql
+                    )
             cursor.execute(
                 cte_sql
                 + f"""
@@ -7591,12 +7820,17 @@ class ControlStore:
             f"('{kind}', '{policy}', {priority}, {hours})"
             for kind, (policy, priority, hours) in CURRENT_ENRICHMENT.items()
         )
-        scope_sql = _frontier_scope_cte_for_candidates("""
+        candidate_sql = f"""
             SELECT f.target_id FROM fbref_control.page_frontier f
-            WHERE f.page_kind IN ('season', 'season_stats', 'squad')
+            JOIN (VALUES {values}) AS desired_filter(page_kind, policy, priority, hours)
+              ON desired_filter.page_kind = f.page_kind
+            WHERE f.source = 'fbref'
+              AND f.page_kind IN ('season', 'season_stats', 'squad')
               AND f.refresh_policy <> 'historical_once'
               AND f.state IN ('queued', 'retry', 'fetched')
-        """) + f", desired(page_kind, policy, priority, hours) AS (VALUES {values}) "
+              AND (f.refresh_policy, f.priority)
+                IS DISTINCT FROM (desired_filter.policy, desired_filter.priority)
+        """
         predicate = """
                 WHERE frontier.target_id = scope.target_id
                   AND frontier.source = 'fbref'
@@ -7622,6 +7856,19 @@ class ControlStore:
                     IS DISTINCT FROM (desired.policy, desired.priority)
         """
         with self._transaction() as cursor:
+            if self._summary_rollup_ready(cursor):
+                scope_sql = _summary_scope_cte_for_candidates(
+                    candidate_sql, include_canonical_scope=True
+                ) + f", desired(page_kind, policy, priority, hours) AS (VALUES {values}) "
+            else:
+                scope_sql = _frontier_scope_cte_for_candidates(
+                    """
+            SELECT f.target_id FROM fbref_control.page_frontier f
+            WHERE f.page_kind IN ('season', 'season_stats', 'squad')
+              AND f.refresh_policy <> 'historical_once'
+              AND f.state IN ('queued', 'retry', 'fetched')
+        """
+                ) + f", desired(page_kind, policy, priority, hours) AS (VALUES {values}) "
             cursor.execute(
                 scope_sql + """
                 SELECT frontier.target_id FROM fbref_control.page_frontier AS frontier,
@@ -7712,6 +7959,7 @@ class ControlStore:
           AND (%s::text[] IS NULL
                OR candidate_frontier.refresh_policy = ANY(%s::text[]))"""
             candidate_params: tuple = ()
+            use_summary: Optional[bool] = None
             metadata = crawl_run.get("metadata")
             if isinstance(metadata, Mapping) and "history_campaign" in metadata:
                 # A history campaign pins whole seasons, and its per-row
@@ -7731,26 +7979,63 @@ class ControlStore:
                 if not pinned_seasons:
                     # No pinned season means no target can satisfy the fence.
                     return []
-                cursor.execute(
-                    "SELECT competition_id, alias FROM fbref_control.season_alias "
-                    "WHERE source = 'fbref' "
-                    "AND (competition_id, season_id) IN "
-                    "(SELECT * FROM unnest(%s::text[], %s::text[]))",
-                    (
+                use_summary = self._summary_rollup_ready(cursor)
+                if use_summary:
+                    candidate_sql = """        SELECT candidate_frontier.target_id
+        FROM fbref_control.page_frontier AS candidate_frontier
+        JOIN fbref_control.page_scope_summary AS candidate_summary
+          ON candidate_summary.target_id = candidate_frontier.target_id
+        WHERE (
+                candidate_frontier.state IN ('queued', 'retry')
+                OR (
+                    candidate_frontier.state = 'fetched'
+                    AND candidate_frontier.next_fetch_at IS NOT NULL
+                    AND candidate_frontier.next_fetch_at <= clock_timestamp()
+                )
+            )
+          AND (candidate_frontier.next_fetch_at IS NULL
+               OR candidate_frontier.next_fetch_at <= clock_timestamp())
+          AND (candidate_frontier.retry_after IS NULL
+               OR candidate_frontier.retry_after <= clock_timestamp())
+          AND (%s::text[] IS NULL
+               OR candidate_frontier.page_kind = ANY(%s::text[]))
+          AND (%s::text[] IS NULL
+               OR candidate_frontier.refresh_policy = ANY(%s::text[]))
+          AND EXISTS (
+              SELECT 1
+              FROM unnest(%s::text[], %s::text[]) AS pin(competition_id, season_id)
+              WHERE candidate_summary.scopes @> jsonb_build_array(
+                  jsonb_build_object(
+                      'competition_id', pin.competition_id,
+                      'season_id', pin.season_id
+                  )
+              )
+          )"""
+                    candidate_params = (
                         [competition_id for competition_id, _ in pinned_seasons],
                         [season_id for _, season_id in pinned_seasons],
-                    ),
-                )
-                key_pairs = sorted(
-                    set(pinned_seasons)
-                    | {
-                        (str(row["competition_id"]), str(row["alias"]))
-                        for row in _fetchall(cursor)
-                    }
-                )
-                key_cids = [competition_id for competition_id, _ in key_pairs]
-                key_sids = [season_id for _, season_id in key_pairs]
-                candidate_sql = """        SELECT DISTINCT candidate_frontier.target_id
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT competition_id, alias FROM fbref_control.season_alias "
+                        "WHERE source = 'fbref' "
+                        "AND (competition_id, season_id) IN "
+                        "(SELECT * FROM unnest(%s::text[], %s::text[]))",
+                        (
+                            [competition_id for competition_id, _ in pinned_seasons],
+                            [season_id for _, season_id in pinned_seasons],
+                        ),
+                    )
+                    key_pairs = sorted(
+                        set(pinned_seasons)
+                        | {
+                            (str(row["competition_id"]), str(row["alias"]))
+                            for row in _fetchall(cursor)
+                        }
+                    )
+                    key_cids = [competition_id for competition_id, _ in key_pairs]
+                    key_sids = [season_id for _, season_id in key_pairs]
+                    candidate_sql = """        SELECT DISTINCT candidate_frontier.target_id
         FROM (
             SELECT f.target_id
             FROM fbref_control.page_frontier AS f
@@ -7783,9 +8068,22 @@ class ControlStore:
                OR candidate_frontier.page_kind = ANY(%s::text[]))
           AND (%s::text[] IS NULL
                OR candidate_frontier.refresh_policy = ANY(%s::text[]))"""
-                candidate_params = (key_cids, key_sids, key_cids, key_sids)
+                    candidate_params = (key_cids, key_sids, key_cids, key_sids)
+            if use_summary is None:
+                use_summary = self._summary_rollup_ready(cursor)
+            if use_summary:
+                scope_cte_sql = _summary_scope_cte_for_candidates(
+                    candidate_sql, include_canonical_scope=True
+                )
+                if isinstance(metadata, Mapping) and "history_campaign" in metadata:
+                    filter_params = (kinds, kinds, policies, policies, *candidate_params)
+                else:
+                    filter_params = (kinds, kinds, policies, policies)
+            else:
+                scope_cte_sql = _frontier_scope_cte_for_candidates(candidate_sql)
+                filter_params = (*candidate_params, kinds, kinds, policies, policies)
             cursor.execute(
-                _frontier_scope_cte_for_candidates(candidate_sql)
+                scope_cte_sql
                 + f"""
                 , sla(page_kind, sla_seconds) AS (
                     VALUES {_PAGE_KIND_SLA_VALUES}
@@ -7923,11 +8221,7 @@ class ControlStore:
                 FOR UPDATE OF frontier SKIP LOCKED
                 """,
                 (
-                    *candidate_params,
-                    kinds,
-                    kinds,
-                    policies,
-                    policies,
+                    *filter_params,
                     [kind for kind in DISCOVERY_SPINE_PAGE_KINDS if kind != "season"],
                     [kind for kind in DISCOVERY_SPINE_PAGE_KINDS if kind != "season"],
                     list(OTHER_PUBLICATION_CRITICAL_PAGE_KINDS),
@@ -11285,8 +11579,18 @@ class ControlStore:
             # A resumed enrichment cohort cannot hide newly due match/schedule
             # work outside it. Hand back unleased enrichment before admission;
             # retry/backoff and the frontier identity remain untouched.
-            cursor.execute(
-                _frontier_scope_cte_for_candidates("""
+            run_candidate_sql = (
+                "        SELECT candidate_target.target_id\n"
+                "        FROM fbref_control.run_target AS candidate_target\n"
+                "        WHERE candidate_target.run_id = %s\n"
+                "          AND candidate_target.status IN ('pending', 'retry')"
+            )
+            use_run_summary = self._summary_rollup_ready(
+                cursor,
+                candidate_subquery_sql=run_candidate_sql,
+                candidate_params=(run,),
+            )
+            urgent_candidate_sql = """
                   SELECT f.target_id FROM fbref_control.page_frontier f
                   WHERE f.page_kind IN ('match', 'schedule')
                     AND f.refresh_policy <> 'historical_once'
@@ -11294,7 +11598,33 @@ class ControlStore:
                          (f.state = 'fetched' AND f.next_fetch_at IS NOT NULL))
                     AND (f.next_fetch_at IS NULL OR f.next_fetch_at <= clock_timestamp())
                     AND (f.retry_after IS NULL OR f.retry_after <= clock_timestamp())
-                """) + """
+                """
+            run_handback = True
+            if use_run_summary:
+                if frozen_acceptance:
+                    run_handback = False
+                else:
+                    cursor.execute(
+                        "SELECT target_id FROM fbref_control.page_scope_summary "
+                        "WHERE target_id IN ("
+                        "SELECT t.target_id FROM fbref_control.run_target AS t "
+                        "JOIN fbref_control.page_frontier AS p USING (target_id) "
+                        "WHERE t.run_id = %s AND t.status IN ('pending', 'retry') "
+                        "AND p.state IN ('queued', 'retry') "
+                        "AND p.page_kind IN ('season', 'season_stats', 'squad') "
+                        "AND p.refresh_policy <> 'historical_once'"
+                        ") LIMIT 1",
+                        (run,),
+                    )
+                    run_handback = _fetchone(cursor) is not None
+            if run_handback:
+                handback_cte = (
+                    _summary_scope_cte_for_candidates(urgent_candidate_sql)
+                    if use_run_summary and self._summary_rollup_ready(cursor)
+                    else _frontier_scope_cte_for_candidates(urgent_candidate_sql)
+                )
+                cursor.execute(
+                    handback_cte + """
                 UPDATE fbref_control.run_target AS target
                 SET status = 'skipped', updated_at = clock_timestamp()
                 FROM fbref_control.page_frontier AS page
@@ -11324,14 +11654,14 @@ class ControlStore:
                       )
                   )
                 """, (run, frozen_acceptance, run),
+                )
+            claim_scope_cte = (
+                _summary_scope_cte_for_candidates(run_candidate_sql)
+                if use_run_summary
+                else _frontier_scope_cte_for_candidates(run_candidate_sql)
             )
             cursor.execute(
-                _frontier_scope_cte_for_candidates(
-                    """        SELECT candidate_target.target_id
-        FROM fbref_control.run_target AS candidate_target
-        WHERE candidate_target.run_id = %s
-          AND candidate_target.status IN ('pending', 'retry')"""
-                )
+                claim_scope_cte
                 + f"""
                 , claim_order AS (
                   SELECT member.target_id,
@@ -12079,6 +12409,202 @@ class ControlStore:
             session_version=session_version,
         )
 
+    @staticmethod
+    def _normalize_dataset_manifest_entry(
+        entry: Mapping[str, Any],
+    ) -> tuple[
+        tuple[str, str, str, str],
+        str,
+        tuple[str, str, str],
+        int,
+        Optional[str],
+        Optional[str],
+        Optional[str],
+        bool,
+    ]:
+        identity = (
+            _text(entry["target_id"], "target_id"),
+            _text(entry["content_hash"], "content_hash"),
+            _text(entry["parser_version"], "parser_version"),
+            _text(entry["dataset"], "dataset"),
+        )
+        normalized_availability = str(entry["availability"]).strip().lower()
+        statuses = (
+            str(entry["parse_status"]).strip().lower(),
+            str(entry["persistence_status"]).strip().lower(),
+            str(entry["validation_status"]).strip().lower(),
+        )
+        if normalized_availability not in _AVAILABILITY_STATES:
+            raise ValueError(f"Unknown availability state: {entry['availability']}")
+        if any(status not in _DATASET_STATES for status in statuses):
+            raise ValueError("Unknown dataset completion state")
+        rows = _non_negative(entry.get("row_count", 0), "row_count")
+        completed = all(status in {"succeeded", "skipped"} for status in statuses)
+        return (
+            identity,
+            normalized_availability,
+            statuses,
+            rows,
+            entry.get("manifest_key"),
+            entry.get("error_class"),
+            entry.get("error_message"),
+            completed,
+        )
+
+    def record_dataset_manifest_batch(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Upsert multiple dataset manifests in one sorted transaction."""
+        if not entries:
+            return
+        normalized = [
+            self._normalize_dataset_manifest_entry(entry) for entry in entries
+        ]
+        sorted_keys = sorted({item[0] for item in normalized})
+        with self._transaction() as cursor:
+            cursor.execute(
+                """
+                SELECT target_id, content_hash, parser_version, dataset,
+                       availability, parse_status, persistence_status,
+                       validation_status, row_count, manifest_key
+                FROM fbref_control.dataset_manifest
+                WHERE (target_id, content_hash, parser_version, dataset) IN (
+                    SELECT * FROM unnest(
+                        %s::text[], %s::text[], %s::text[], %s::text[]
+                    )
+                )
+                ORDER BY target_id, content_hash, parser_version, dataset
+                FOR UPDATE
+                """,
+                (
+                    [key[0] for key in sorted_keys],
+                    [key[1] for key in sorted_keys],
+                    [key[2] for key in sorted_keys],
+                    [key[3] for key in sorted_keys],
+                ),
+            )
+            existing_by_key = {
+                (
+                    str(row["target_id"]),
+                    str(row["content_hash"]),
+                    str(row["parser_version"]),
+                    str(row["dataset"]),
+                ): row
+                for row in _fetchall(cursor)
+            }
+            pending_upserts: dict[tuple[str, str, str, str], tuple] = {}
+            for item in normalized:
+                (
+                    identity,
+                    normalized_availability,
+                    statuses,
+                    rows,
+                    manifest_key,
+                    error_class,
+                    error_message,
+                    completed,
+                ) = item
+                existing = existing_by_key.get(identity)
+                if existing is not None and all(
+                    existing[name] in {"succeeded", "skipped"}
+                    for name in (
+                        "parse_status",
+                        "persistence_status",
+                        "validation_status",
+                    )
+                ):
+                    requested = (
+                        normalized_availability,
+                        *statuses,
+                        rows,
+                        manifest_key,
+                    )
+                    installed = (
+                        existing["availability"],
+                        existing["parse_status"],
+                        existing["persistence_status"],
+                        existing["validation_status"],
+                        int(existing["row_count"]),
+                        existing["manifest_key"],
+                    )
+                    if requested != installed:
+                        raise StateConflict(
+                            "A completed dataset manifest is immutable: "
+                            f"{identity[3]} of {identity[0]} "
+                            f"({identity[2]}) installed={installed!r} "
+                            f"requested={requested!r}"
+                        )
+                    continue
+                pending_upserts[identity] = item
+                if completed:
+                    existing_by_key[identity] = {
+                        "availability": normalized_availability,
+                        "parse_status": statuses[0],
+                        "persistence_status": statuses[1],
+                        "validation_status": statuses[2],
+                        "row_count": rows,
+                        "manifest_key": manifest_key,
+                    }
+            if not pending_upserts:
+                return
+            ordered = [pending_upserts[key] for key in sorted(pending_upserts)]
+            cursor.execute(
+                """
+                INSERT INTO fbref_control.dataset_manifest (
+                    target_id, content_hash, parser_version, dataset,
+                    availability, parse_status, persistence_status,
+                    validation_status, row_count, manifest_key,
+                    error_class, error_message, completed_at
+                )
+                SELECT item.target_id, item.content_hash, item.parser_version,
+                       item.dataset, item.availability, item.parse_status,
+                       item.persistence_status, item.validation_status,
+                       item.row_count, item.manifest_key,
+                       item.error_class, item.error_message,
+                       CASE WHEN item.completed THEN clock_timestamp() ELSE NULL END
+                FROM unnest(
+                    %s::text[], %s::text[], %s::text[], %s::text[],
+                    %s::text[], %s::text[], %s::text[], %s::text[],
+                    %s::bigint[], %s::text[], %s::text[], %s::text[],
+                    %s::boolean[]
+                ) AS item(
+                    target_id, content_hash, parser_version, dataset,
+                    availability, parse_status, persistence_status,
+                    validation_status, row_count, manifest_key,
+                    error_class, error_message, completed
+                )
+                ON CONFLICT (
+                    target_id, content_hash, parser_version, dataset
+                ) DO UPDATE SET
+                    availability = EXCLUDED.availability,
+                    parse_status = EXCLUDED.parse_status,
+                    persistence_status = EXCLUDED.persistence_status,
+                    validation_status = EXCLUDED.validation_status,
+                    row_count = EXCLUDED.row_count,
+                    manifest_key = EXCLUDED.manifest_key,
+                    error_class = EXCLUDED.error_class,
+                    error_message = EXCLUDED.error_message,
+                    completed_at = EXCLUDED.completed_at,
+                    updated_at = clock_timestamp()
+                """,
+                (
+                    [item[0][0] for item in ordered],
+                    [item[0][1] for item in ordered],
+                    [item[0][2] for item in ordered],
+                    [item[0][3] for item in ordered],
+                    [item[1] for item in ordered],
+                    [item[2][0] for item in ordered],
+                    [item[2][1] for item in ordered],
+                    [item[2][2] for item in ordered],
+                    [item[3] for item in ordered],
+                    [item[4] for item in ordered],
+                    [item[5] for item in ordered],
+                    [item[6] for item in ordered],
+                    [item[7] for item in ordered],
+                ),
+            )
+
     def record_dataset_manifest(
         self,
         *,
@@ -12096,27 +12622,31 @@ class ControlStore:
         error_message: Optional[str] = None,
     ) -> None:
         """Upsert the independent parse/persist/validation state for a dataset."""
-        identity = (
-            _text(target_id, "target_id"),
-            _text(content_hash, "content_hash"),
-            _text(parser_version, "parser_version"),
-            _text(dataset, "dataset"),
+        (
+            identity,
+            normalized_availability,
+            statuses,
+            rows,
+            manifest_key,
+            error_class,
+            error_message,
+            completed,
+        ) = self._normalize_dataset_manifest_entry(
+            {
+                "target_id": target_id,
+                "content_hash": content_hash,
+                "parser_version": parser_version,
+                "dataset": dataset,
+                "availability": availability,
+                "parse_status": parse_status,
+                "persistence_status": persistence_status,
+                "validation_status": validation_status,
+                "row_count": row_count,
+                "manifest_key": manifest_key,
+                "error_class": error_class,
+                "error_message": error_message,
+            }
         )
-        normalized_availability = str(availability).strip().lower()
-        statuses = tuple(
-            str(value).strip().lower()
-            for value in (
-                parse_status,
-                persistence_status,
-                validation_status,
-            )
-        )
-        if normalized_availability not in _AVAILABILITY_STATES:
-            raise ValueError(f"Unknown availability state: {availability}")
-        if any(status not in _DATASET_STATES for status in statuses):
-            raise ValueError("Unknown dataset completion state")
-        rows = _non_negative(row_count, "row_count")
-        completed = all(status in {"succeeded", "skipped"} for status in statuses)
         with self._transaction() as cursor:
             cursor.execute(
                 """
@@ -13352,6 +13882,20 @@ class _CursorBoundReplayControlStore(ControlStore):
             "replay control maps identities per target; use guard_latest_content"
         )
         yield  # pragma: no cover
+
+    def record_dataset_manifest_batch(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+    ) -> None:
+        if not entries:
+            return
+        translated = []
+        for entry in entries:
+            source_target = self._source_target(entry["target_id"])
+            item = dict(entry)
+            item["target_id"] = self._replay_target_by_source[source_target]
+            translated.append(item)
+        super().record_dataset_manifest_batch(translated)
 
     def record_dataset_manifest(
         self,
