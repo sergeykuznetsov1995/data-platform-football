@@ -35,6 +35,8 @@ LEGACY_SOCCERDATA="${LEGACY_SOCCERDATA:-/root/soccerdata}"
 LEGACY_WS_RUNTIME="${LEGACY_WS_RUNTIME:-/root/whoscored-1017-runtime}"
 LEGACY_WS_DELIVERIES="${LEGACY_WS_DELIVERIES:-/root/whoscored-deliveries}"
 LEGACY_WS_SCRIPT="${LEGACY_WS_SCRIPT:-/root/whoscored-auto-deliver.sh}"
+WS_PROXY_HOST_FILE="${WS_PROXY_HOST_FILE:-/etc/data-platform/platform-proxys.txt}"
+LEGACY_SHARED_PROXY_FILE="${LEGACY_SHARED_PROXY_FILE:-/root/dpf-whoscored-merge/proxys.txt}"
 
 NEW_FBREF_BACKFILL="$VARLIB_DPF/fbref/history-backfill"
 NEW_WS_BACKFILL="$VARLIB_DPF/whoscored/history-backfill-legacy"
@@ -116,6 +118,8 @@ check_mode() {
   echo "WHOSCORED_OFF=$([ -e "$STATE_DIR/whoscored-auto-deliver.off" ] && echo present || echo absent)"
   echo "WHOSCORED_SRC_MOUNT=$(read_ws_mount /opt/whoscored-src)"
   echo "WHOSCORED_LOGS_MOUNT=$(read_ws_mount /opt/airflow/logs)"
+  echo "WHOSCORED_PROXY_MOUNT=$(read_ws_mount /opt/airflow/proxys.txt)"
+  echo "WS_PROXY_HOST_FILE=$([ -f "$WS_PROXY_HOST_FILE" ] && echo present || echo absent)"
   echo "OPT_WHOSCORED_CURRENT=$(readlink "$WHOSCORED_CODE_DIR/releases/current" 2>/dev/null || echo absent)"
   echo "LEGACY_WS_RUNTIME=$([ -d "$LEGACY_WS_RUNTIME" ] && echo present || echo absent)"
   echo "LEGACY_WS_DELIVERIES=$([ -d "$LEGACY_WS_DELIVERIES" ] && echo present || echo absent)"
@@ -293,10 +297,21 @@ apply_whoscored_mode() {
   atomic_install "$REPO/deploy/whoscored/safe_auto_deliver_guard.py" "$LIBEXEC_DIR/whoscored/safe_auto_deliver_guard.py" 0755
   render_logrotate | atomic_write "$LOGROTATE_FILE" 0644
 
-  WHOSCORED_CODE_DIR="$WHOSCORED_CODE_DIR" WHOSCORED_STATE_DIR="$WHOSCORED_STATE_DIR" \
-    docker compose -p whoscored-airflow --project-directory "$REPO" \
-    -f "$REPO/deploy/whoscored/airflow.compose.yaml" \
-    up -d --no-deps --force-recreate airflow-scheduler
+  if [ ! -f "$WS_PROXY_HOST_FILE" ] && [ -f "$LEGACY_SHARED_PROXY_FILE" ]; then
+    atomic_install "$LEGACY_SHARED_PROXY_FILE" "$WS_PROXY_HOST_FILE" 0640
+  fi
+  if [ -f "$WS_PROXY_HOST_FILE" ]; then
+    WHOSCORED_CODE_DIR="$WHOSCORED_CODE_DIR" WHOSCORED_STATE_DIR="$WHOSCORED_STATE_DIR" \
+      WHOSCORED_PROXY_HOST_FILE="$WS_PROXY_HOST_FILE" \
+      docker compose -p whoscored-airflow --project-directory "$REPO" \
+      -f "$REPO/deploy/whoscored/airflow.compose.yaml" \
+      up -d --no-deps --force-recreate airflow-scheduler
+  else
+    WHOSCORED_CODE_DIR="$WHOSCORED_CODE_DIR" WHOSCORED_STATE_DIR="$WHOSCORED_STATE_DIR" \
+      docker compose -p whoscored-airflow --project-directory "$REPO" \
+      -f "$REPO/deploy/whoscored/airflow.compose.yaml" \
+      up -d --no-deps --force-recreate airflow-scheduler
+  fi
 
   if [ -x "$WATCHDOG_DIR/pin_cpus.sh" ]; then
     bash "$WATCHDOG_DIR/pin_cpus.sh"

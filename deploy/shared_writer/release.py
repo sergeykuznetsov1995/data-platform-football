@@ -24,7 +24,15 @@ def _dir_exists_safe(path: Path) -> bool:
         return False
 
 
-ROOT = Path("/root/dpf-whoscored-merge")
+def _resolve_shared_root() -> Path:
+    current = Path("/opt/data-platform/current")
+    base_tree = Path("/opt/data-platform/base-tree")
+    if _dir_exists_safe(current) and _dir_exists_safe(base_tree):
+        return base_tree
+    return Path("/root/dpf-whoscored-merge")
+
+
+ROOT = _resolve_shared_root()
 STATE = Path("/root/watchdog/state")
 _NEW_SOFASCORE_STATE = Path("/var/lib/dpf/sofascore/auto-deliver")
 SOFASCORE_STATE = (

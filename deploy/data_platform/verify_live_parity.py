@@ -233,12 +233,54 @@ NON_SECRET_DEFAULTS: dict[str, str] = {
     "WHOSCORED_SCHEDULED_PAID_POINTER_HOST_DIR": "/root/whoscored-954-runtime/scheduled-pointers",
 }
 
+TARGET_NON_SECRET_DEFAULTS: dict[str, str] = {
+    "PUBLIC_IP": "127.0.0.1",
+    "ICEBERG_WAREHOUSE": "football",
+    "PROXY_FILTER_DAILY_BUDGET_MB": "400",
+    "PROXY_FILTER_TRANSFERMARKT_DAGRUN_BUDGET_BYTES": "352321536",
+    "PROXY_FILTER_MAX_ACTIVE_LEASES": "128",
+    "AIRFLOW_LOGS_HOST_DIR": "/root/data-platform-football/logs",
+    "DPF_GATEWAY_LOGS_HOST_DIR": "/var/lib/dpf/data-platform/logs",
+    "DPF_WEBSERVER_PROXY_FILE": "/etc/data-platform/platform-proxys.txt",
+    "FBREF_PROXY_POOL_FILE": "/etc/data-platform/platform-proxys.txt",
+    "PLATFORM_PROXY_FILE_HOST_PATH": "/etc/data-platform/fbref-949-proxys.txt",
+    "SEAWEEDFS_DATA_VOLUME_NAME": "seaweedfs_data",
+    "FBREF_CAMOUFOX_GEOIP_DATABASE_HOST_PATH": "/var/lib/dpf/data-platform/geoip/GeoLite2-City.mmdb",
+    "WHOSCORED_GEOIP_DB_PATH": "/var/lib/dpf/data-platform/geoip/GeoLite2-City.mmdb",
+    "FOTMOB_SHARED_ADMISSION_HOST_DIR": "/var/lib/dpf/data-platform/fotmob-admission",
+    "SOFASCORE_PROXY_BUDGET_ARTIFACT_HOST": "/var/lib/dpf/sofascore/artifacts/bf2ea6c81e17ace5e13e95427f25c27a1e67c38217dfbf3ed02c92dc14e8f3fe/proxy_budget_canary.json",
+    "DPF_SOFASCORE_BUDGET_CANARY_JSON": "/var/lib/dpf/sofascore/artifacts/bf2ea6c81e17ace5e13e95427f25c27a1e67c38217dfbf3ed02c92dc14e8f3fe/proxy_budget_canary.json",
+    "WHOSCORED_PROXY_APPROVAL_HOST_DIR": "/var/lib/dpf/data-platform/whoscored-proxy-approvals",
+    "WHOSCORED_PROXY_FILTER_STATE_HOST_DIR": "/var/lib/dpf/data-platform/whoscored-proxy-filter-state",
+    "WHOSCORED_SCHEDULED_PAID_POINTER_HOST_DIR": "/var/lib/dpf/data-platform/whoscored-scheduled-pointers",
+}
+
 _REQUIRED_VAR_RE = re.compile(r"\$\{([A-Z0-9_]+):\?")
 
 
-def _render_env(base_compose: Path, override_compose: Path) -> dict[str, str]:
+def select_layout(base_dir: Path, layout: str) -> str:
+    if layout in ("legacy", "target"):
+        return layout
+    resolved = str(base_dir.resolve())
+    return "target" if resolved.startswith("/opt/") else "legacy"
+
+
+def parse_services_arg(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return TARGET_SERVICES
+    requested = tuple(part.strip() for part in raw.split(",") if part.strip())
+    if not requested:
+        raise ValueError("--services cannot be empty")
+    unknown = sorted(set(requested) - set(TARGET_SERVICES))
+    if unknown:
+        raise ValueError(f"unknown service(s): {', '.join(unknown)}")
+    return requested
+
+
+def _render_env(base_compose: Path, override_compose: Path, *, layout: str = "legacy") -> dict[str, str]:
     env = dict(os.environ)
-    for k, v in NON_SECRET_DEFAULTS.items():
+    defaults = TARGET_NON_SECRET_DEFAULTS if layout == "target" else NON_SECRET_DEFAULTS
+    for k, v in defaults.items():
         env.setdefault(k, v)
     for path in (base_compose, override_compose):
         text = path.read_text(encoding="utf-8")
@@ -252,7 +294,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-dir", type=Path, required=True)
     parser.add_argument("--override", type=Path, required=True)
     parser.add_argument("--project", default="data-platform")
+    parser.add_argument("--layout", choices=("auto", "legacy", "target"), default="auto")
+    parser.add_argument("--services", help="Optional comma-separated subset of services to check")
     args = parser.parse_args(argv)
+
+    try:
+        target_services = parse_services_arg(args.services)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     base_compose = args.base_dir / "compose.yaml"
     if not base_compose.is_file():
@@ -262,6 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: override compose not found: {args.override}", file=sys.stderr)
         return 2
 
+    layout = select_layout(args.base_dir, args.layout)
     cmd = [
         "docker",
         "compose",
@@ -279,7 +330,13 @@ def main(argv: list[str] | None = None) -> int:
         "--format",
         "json",
     ]
-    rendered = subprocess.run(cmd, env=_render_env(base_compose, args.override), capture_output=True, text=True, check=False)
+    rendered = subprocess.run(
+        cmd,
+        env=_render_env(base_compose, args.override, layout=layout),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if rendered.returncode != 0:
         print(f"ERROR: docker compose config failed (rc={rendered.returncode}): {rendered.stderr.strip()}", file=sys.stderr)
         return 2
@@ -287,14 +344,14 @@ def main(argv: list[str] | None = None) -> int:
     svcs = cfg.get("services") or {}
     nets = cfg.get("networks") or {}
 
-    insp = subprocess.run(["docker", "inspect", *TARGET_SERVICES], capture_output=True, text=True, check=False)
+    insp = subprocess.run(["docker", "inspect", *target_services], capture_output=True, text=True, check=False)
     if insp.returncode != 0:
         print(f"ERROR: docker inspect failed (rc={insp.returncode}): {insp.stderr.strip()}", file=sys.stderr)
         return 2
     live_map = {obj["Name"].lstrip("/"): obj for obj in json.loads(insp.stdout)}
 
     total_diffs = 0
-    for name in TARGET_SERVICES:
+    for name in target_services:
         if name not in svcs:
             print(f"DRIFT {name}: missing from rendered compose")
             total_diffs += 1
@@ -312,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"OK {name}")
 
-    print(f"SUMMARY: services={len(TARGET_SERVICES)} diffs={total_diffs}")
+    print(f"SUMMARY: services={len(target_services)} diffs={total_diffs}")
     return 0 if total_diffs == 0 else 1
 
 

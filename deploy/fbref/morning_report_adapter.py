@@ -5,8 +5,23 @@ from pathlib import Path
 import subprocess
 
 
+def _dir_exists_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _default_fbref_report_root() -> str:
+    current = Path("/opt/data-platform/current")
+    base_tree = Path("/opt/data-platform/base-tree")
+    if _dir_exists_safe(current) and _dir_exists_safe(base_tree):
+        return str(base_tree)
+    return "/root/dpf-whoscored-merge"
+
+
 def fbref_daily_report() -> list[str]:
-    root = Path(os.environ.get("FBREF_DAILY_REPORT_ROOT", "/root/dpf-whoscored-merge"))
+    root = Path(os.environ.get("FBREF_DAILY_REPORT_ROOT", _default_fbref_report_root()))
     output = Path("/root/data-platform-football/.local/reports/fbref/daily")
     script = root / "scripts/report_fbref_daily.py"
     if not script.is_file():

@@ -91,6 +91,7 @@ KEEP_MARKER = ".janitor-keep"
 PROTECTED = {
     "data-platform-football",    # канонический клон — владелец .git всех worktree
     "dpf-whoscored-merge",       # главный прод-стек (airflow/superset/trino/keycloak)
+    "base-tree",                 # целевое дерево data-platform (#2882 /opt/data-platform/base-tree)
     "dpf-fotmob-930-runtime",    # правка дерева = мгновенный деплой FotMob
     "b6-runtime",                # целевое дерево FotMob (#2882 /opt/fotmob/b6-runtime)
     "dpf-whoscored-engine29",    # working_dir общего flaresolverr

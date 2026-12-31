@@ -123,8 +123,16 @@ def _resolve_fotmob_logs(default: Path) -> Path:
     return preferred if _dir_exists_safe(preferred) else default
 
 
+def _resolve_fbref_gw_state() -> Path:
+    active = Path("/var/lib/dpf/data-platform/active")
+    preferred = Path("/var/lib/dpf/data-platform/logs/fbref/proxy_filter")
+    if _file_exists_safe(active) and _dir_exists_safe(preferred):
+        return preferred
+    return Path("/root/dpf-whoscored-merge/logs/fbref/proxy_filter")
+
+
 PROXY_GATEWAYS: tuple[tuple[str, str, str, Path], ...] = (
-    ("fbref", "FBref", "fbref_proxy_filter", Path("/root/dpf-whoscored-merge/logs/fbref/proxy_filter")),
+    ("fbref", "FBref", "fbref_proxy_filter", _resolve_fbref_gw_state()),
     ("sofascore_refresh", "SofaScore refresh", "sofascore_gw_951", _resolve_sofascore_gw_state("gateway-state")),
     ("sofascore_history", "SofaScore history", "sofascore_gw_history", _resolve_sofascore_gw_state("gateway-state-history")),
     ("sofascore_players", "SofaScore players", "sofascore_gw_players", _resolve_sofascore_gw_state("gateway-state-players")),

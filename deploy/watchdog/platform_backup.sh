@@ -360,8 +360,14 @@ else
     if compgen -G "/etc/systemd/system/dpf-*.timer" >/dev/null; then
         cp -a /etc/systemd/system/dpf-*.timer "$cfg_stage/systemd/" 2>/dev/null || true
     fi
-    if [ -d /root/dpf-whoscored-merge/configs/trino ]; then
-        tar -cf - -C /root/dpf-whoscored-merge/configs/trino \
+    trino_cfg_dir=""
+    if [ -e /opt/data-platform/current ] && [ -d /opt/data-platform/base-tree/configs/trino ]; then
+        trino_cfg_dir="/opt/data-platform/base-tree/configs/trino"
+    elif [ -d /root/dpf-whoscored-merge/configs/trino ]; then
+        trino_cfg_dir="/root/dpf-whoscored-merge/configs/trino"
+    fi
+    if [ -n "$trino_cfg_dir" ]; then
+        tar -cf - -C "$trino_cfg_dir" \
             --exclude='certs' \
             --exclude='password.db*' \
             --exclude='*.key' \
