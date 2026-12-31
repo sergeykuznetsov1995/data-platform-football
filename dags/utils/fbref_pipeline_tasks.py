@@ -1632,7 +1632,10 @@ def capture_fbref_raw_baseline(
     )
     path = _fbref_raw_baseline_path(control_run_id)
     control = _control_store()
-    if _fbref_full_bucket_raw_audit() or dag_id == "dag_replay_fbref":
+    if _fbref_full_bucket_raw_audit() or dag_id in {
+        "dag_replay_fbref",
+        "dag_replay_fbref_bronze",
+    }:
         reuse_inventory = None
         if not (path.exists() or path.is_symlink()):
             reuse_inventory = open_authenticated_raw_inventory_cache(
