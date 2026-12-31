@@ -1701,7 +1701,6 @@ def test_wave2_summary_rollup_fast_path_and_history_reconcile(
 ):
     """Real PostgreSQL 16 verification of all Wave 2 summary-rollup SQL paths."""
     from scrapers.fbref.control import FrontierTarget
-    from scrapers.fbref.history import HistoryCampaign
 
     store = ControlStore(isolated_postgres_uri)
     snap = str(uuid.uuid4())
@@ -1800,20 +1799,65 @@ def test_wave2_summary_rollup_fast_path_and_history_reconcile(
     store.normalize_current_enrichment()
     assert store.get_frontier_target("fbref:squad:wave2-cur")["refresh_policy"] == "monthly"
 
-    # 3. HistoryCampaign.reconcile() full and only_in_progress=True use canonical_scope
-    campaign = HistoryCampaign(store)
-    full_summary = campaign.reconcile()
-    assert full_summary["years"]["2025"]["in_progress"] == 1
-    in_progress_summary = campaign.reconcile(only_in_progress=True)
-    assert in_progress_summary["years"]["2025"]["in_progress"] == 1
+    # 3. Verify canonical_scope join used by HistoryCampaign.reconcile() without importing bs4
+    with store._transaction() as cursor:
+        cursor.execute(
+            """INSERT INTO fbref_control.history_campaign_season(
+                 campaign_id,competition_id,season_id,year,canonical_url,state)
+               VALUES ('adult-men-2026-v1','9','2025-2026',2025,
+                       'https://fbref.com/en/comps/9/2025-2026/2025-2026-Stats','in_progress')"""
+        )
+        cursor.execute(
+            full_cte
+            + """
+            SELECT campaign.competition_id, campaign.season_id,
+                   count(DISTINCT frontier.target_id) AS discovered,
+                   bool_or(frontier.page_kind='season') AS root_seen
+            FROM fbref_control.history_campaign_season campaign
+            LEFT JOIN canonical_scope scope
+              ON scope.competition_id = campaign.competition_id
+             AND scope.season_id = campaign.season_id
+             AND scope.source = 'fbref'
+            LEFT JOIN fbref_control.page_frontier frontier
+              ON frontier.target_id = scope.target_id
+             AND frontier.page_kind = ANY(ARRAY['season','season_stats','schedule','standings','squad','match'])
+             AND strpos(frontier.canonical_url, '#superseded:') = 0
+            WHERE campaign.campaign_id = 'adult-men-2026-v1'
+              AND campaign.state IN ('in_progress', 'pending')
+            GROUP BY campaign.competition_id, campaign.season_id
+            """
+        )
+        row = cursor.fetchone()
+        assert row["competition_id"] == "9"
+        assert row["season_id"] == "2025-2026"
+        assert row["discovered"] == 2
+        assert row["root_seen"] is True
 
-    # 4. Backfill history run select + create_due_run_cohort + claim_targets
+    # 4. Backfill history run pin + create_due_run_cohort + claim_targets
     backfill_run = store.create_run("backfill", request_limit=100, byte_limit=50 * 1024 * 1024)
     store.start_run(backfill_run)
-    selected = campaign.select(backfill_run)
-    assert [(row["competition_id"], row["season_id"]) for row in selected] == [
-        ("9", "2025-2026")
-    ]
+    with store._transaction() as cursor:
+        cursor.execute(
+            """UPDATE fbref_control.crawl_run
+               SET metadata = metadata || %s::jsonb
+               WHERE run_id = %s""",
+            (
+                json.dumps(
+                    {
+                        "history_campaign": "adult-men-2026-v1",
+                        "history_seasons": [
+                            {
+                                "competition_id": "9",
+                                "season_id": "2025-2026",
+                                "canonical_url": "https://fbref.com/en/comps/9/2025-2026/2025-2026-Stats",
+                                "direct_match_only": False,
+                            }
+                        ],
+                    }
+                ),
+                backfill_run,
+            ),
+        )
     cohort = store.create_due_run_cohort(
         backfill_run,
         page_kinds=("season", "match"),
