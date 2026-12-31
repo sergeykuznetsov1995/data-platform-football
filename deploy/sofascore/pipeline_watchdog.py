@@ -330,6 +330,16 @@ def publish(state, publisher, checkpoint):
     return errors
 
 
+def _default_runtime_dir() -> Path:
+    preferred = Path("/var/lib/dpf/sofascore/all-men")
+    try:
+        if preferred.is_dir():
+            return preferred
+    except OSError:
+        pass
+    return Path("/root/sofascore-runtime/all-men")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -341,7 +351,7 @@ def main(argv=None):
     parser.add_argument("--now")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--publish-issues", action="store_true")
-    parser.add_argument("--runtime", type=Path, default=Path("/root/sofascore-runtime/all-men"))
+    parser.add_argument("--runtime", type=Path, default=_default_runtime_dir())
     parser.add_argument("--coverage-daily", type=Path, default=Path("/root/watchdog/state/sofascore_veha1/daily.jsonl"))
     args = parser.parse_args(argv)
     if args.publish_issues and (args.replay or args.snapshot or args.now or args.dry_run):

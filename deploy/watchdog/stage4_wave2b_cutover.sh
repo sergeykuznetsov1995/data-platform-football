@@ -123,7 +123,10 @@ render_logrotate() {
 /var/lib/dpf/whoscored/deliveries/*.log
 /var/lib/dpf/transfermarkt/deploy.log
 /var/lib/dpf/transfermarkt/rotate_state.log
-/var/lib/dpf/transfermarkt/auto-deliver/*.log {
+/var/lib/dpf/transfermarkt/auto-deliver/*.log
+/var/lib/dpf/sofascore/all-men/deploy.log
+/var/lib/dpf/sofascore/auto-deliver/*.log
+/var/lib/dpf/fotmob/history-backfill/logs/*.log {
     daily
     rotate 7
     maxsize 50M

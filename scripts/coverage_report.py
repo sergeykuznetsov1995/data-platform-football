@@ -38,8 +38,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+def _resolve_sofascore_snapshot() -> Path:
+    preferred = Path("/var/lib/dpf/sofascore/all-men/snapshot.json")
+    try:
+        if preferred.is_file():
+            return preferred
+    except OSError:
+        pass
+    return Path("/root/sofascore-runtime/all-men/snapshot.json")
+
+
 TRINO_RO = "/root/.claude/bin/trino-ro.sh"
-SOFASCORE_SNAPSHOT = Path("/root/sofascore-runtime/all-men/snapshot.json")
+SOFASCORE_SNAPSHOT = _resolve_sofascore_snapshot()
 USD_PER_GIB = 4.0  # same estimate as /root/watchdog/status_page.py
 MARK_DATA = "coverage_data"
 MARK_END = "coverage_end"

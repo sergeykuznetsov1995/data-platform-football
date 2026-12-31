@@ -88,6 +88,7 @@ x-sofascore-gw-common: &sofascore-gw-common
       # `docker update`.
       limits:
         memory: 1G
+        pids: 4096
       reservations:
         memory: 256M
   memswap_limit: 1G

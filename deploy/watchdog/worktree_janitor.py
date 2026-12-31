@@ -92,6 +92,7 @@ PROTECTED = {
     "data-platform-football",    # канонический клон — владелец .git всех worktree
     "dpf-whoscored-merge",       # главный прод-стек (airflow/superset/trino/keycloak)
     "dpf-fotmob-930-runtime",    # правка дерева = мгновенный деплой FotMob
+    "b6-runtime",                # целевое дерево FotMob (#2882 /opt/fotmob/b6-runtime)
     "dpf-whoscored-engine29",    # working_dir общего flaresolverr
     "runtime-91639",             # sofascore_proxy_filter
     "dpf-release-0dff30f3",      # контур SofaScore

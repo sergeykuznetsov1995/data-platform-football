@@ -32,7 +32,11 @@ DB_USER=airflow
 DB_NAME=airflow
 KEEP_DAYS=14                      # 14 × ~19 МиБ ≈ 270 МБ
 MIN_DUMP_BYTES=$((1024 * 1024))   # дамп 80-МБ базы меньше 1 МиБ = обрыв, а не бэкап
-STATE_DIRS=(root/fotmob_history_backfill/state root/watchdog/state)
+CAMPAIGN_STATE_REL="root/fotmob_history_backfill/state"
+if [ -d "/var/lib/dpf/fotmob/history-backfill/state" ]; then
+    CAMPAIGN_STATE_REL="var/lib/dpf/fotmob/history-backfill/state"
+fi
+STATE_DIRS=("$CAMPAIGN_STATE_REL" root/watchdog/state)
 
 DRY_RUN=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
@@ -170,12 +174,12 @@ log "счётчики после: $counts_after"
 # state/attempts.log — живой счётчик попыток кампании, без него копия бессмысленна.
 tmp_tar="$run_stage/${TAR_NAME}.tmp"
 if [ "$DRY_RUN" = 1 ]; then
-    say "tar -czf $tmp_tar -C / --exclude='root/fotmob_history_backfill/state/driver.log' --exclude='*.lock' --warning=no-file-changed ${STATE_DIRS[*]}"
+    say "tar -czf $tmp_tar -C / --exclude='${CAMPAIGN_STATE_REL}/driver.log' --exclude='*.lock' --warning=no-file-changed ${STATE_DIRS[*]}"
     say "mv $tmp_tar $DEST/$TAR_NAME"
     state_ok=true; state_bytes=0
 else
     tar -czf "$tmp_tar" -C / \
-        --exclude='root/fotmob_history_backfill/state/driver.log' \
+        --exclude="${CAMPAIGN_STATE_REL}/driver.log" \
         --exclude='*.lock' \
         --warning=no-file-changed "${STATE_DIRS[@]}" 2>>"$LOG"
     tar_rc=$?

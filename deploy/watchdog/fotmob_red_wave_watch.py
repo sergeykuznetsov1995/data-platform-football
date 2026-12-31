@@ -145,15 +145,27 @@ def rollback_sha():
     return m.group(1) if m else "<см. ROLLBACK_SHA в /root/fotmob-auto-deliver.sh>"
 
 
+def _dir_exists_safe(path):
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
 def rollback_hint():
     """Откат руками — тем же порядком, что у автомата (rescue_diff, урок 123): стоп-пара,
     ни одного писателя, патч `git diff --binary HEAD` (staged + бинарники), и только при
     удачном патче — checkout, затем проверка HEAD. Выключатель .off уже бегущий автомат не
     останавливает — сначала убедиться, что его нет в процессах."""
-    tree = "/root/dpf-fotmob-930-runtime"
+    tree = "/opt/fotmob/b6-runtime" if _dir_exists_safe("/opt/fotmob/b6-runtime") else "/root/dpf-fotmob-930-runtime"
+    campaign_stop = (
+        "/var/lib/dpf/fotmob/history-backfill/state/STOP"
+        if _dir_exists_safe("/var/lib/dpf/fotmob/history-backfill/state")
+        else "/root/fotmob_history_backfill/state/STOP"
+    )
     return ("Перед откатом руками проверить /root/watchdog/state/fotmob-wave-* и хвост "
             "/root/watchdog/fotmob_auto_deliver.log: если автомат уже откатывает — не "
-            "вмешиваться. Откат руками: (1) touch /root/fotmob_history_backfill/state/STOP и "
+            f"вмешиваться. Откат руками: (1) touch {campaign_stop} и "
             "/root/watchdog/state/fotmob-auto-deliver.off; (2) дождаться, пока пусты "
             "pgrep -f fotmob-auto-deliver.sh, pgrep -f driver.sh и pgrep -f run_fotmob_scraper.py; "
             "если STOP исчез (его снял автомат, шедший в этот момент) — повторить (1) и (2); "

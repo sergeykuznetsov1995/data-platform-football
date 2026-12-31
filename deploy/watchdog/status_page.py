@@ -79,31 +79,55 @@ PROXY_CONTAINERS = (
     "clubelo-gw-clubelo_proxy_filter-1",
 )
 
+def _dir_exists_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _file_exists_safe(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _resolve_whoscored_logs() -> Path:
     preferred = Path("/var/lib/dpf/whoscored/logs")
-    return preferred if preferred.is_dir() else Path("/root/whoscored-1017-runtime/logs")
+    return preferred if _dir_exists_safe(preferred) else Path("/root/whoscored-1017-runtime/logs")
 
 
 def _resolve_clubelo_gw_state() -> Path:
     preferred = Path("/var/lib/dpf/clubelo/gateway-state")
-    return preferred if preferred.is_dir() else Path("/root/clubelo-runtime/gateway/state")
+    return preferred if _dir_exists_safe(preferred) else Path("/root/clubelo-runtime/gateway/state")
 
 
 def _resolve_transfermarkt_logs() -> Path:
     preferred = Path("/var/lib/dpf/transfermarkt/logs")
-    return preferred if preferred.is_dir() else Path("/root/transfermarkt-runtime/logs")
+    return preferred if _dir_exists_safe(preferred) else Path("/root/transfermarkt-runtime/logs")
 
 
 def _resolve_transfermarkt_gw_state() -> Path:
     preferred = Path("/var/lib/dpf/transfermarkt/gateway-state")
-    return preferred if preferred.is_dir() else Path("/root/transfermarkt-runtime/gateway-state")
+    return preferred if _dir_exists_safe(preferred) else Path("/root/transfermarkt-runtime/gateway-state")
+
+
+def _resolve_sofascore_gw_state(sub: str) -> Path:
+    preferred = Path("/var/lib/dpf/sofascore") / sub
+    return preferred if _dir_exists_safe(preferred) else Path("/root/sofascore-runtime") / sub
+
+
+def _resolve_fotmob_logs(default: Path) -> Path:
+    preferred = Path("/opt/fotmob/b6-runtime/logs")
+    return preferred if _dir_exists_safe(preferred) else default
 
 
 PROXY_GATEWAYS: tuple[tuple[str, str, str, Path], ...] = (
     ("fbref", "FBref", "fbref_proxy_filter", Path("/root/dpf-whoscored-merge/logs/fbref/proxy_filter")),
-    ("sofascore_refresh", "SofaScore refresh", "sofascore_gw_951", Path("/root/sofascore-runtime/gateway-state")),
-    ("sofascore_history", "SofaScore history", "sofascore_gw_history", Path("/root/sofascore-runtime/gateway-state-history")),
-    ("sofascore_players", "SofaScore players", "sofascore_gw_players", Path("/root/sofascore-runtime/gateway-state-players")),
+    ("sofascore_refresh", "SofaScore refresh", "sofascore_gw_951", _resolve_sofascore_gw_state("gateway-state")),
+    ("sofascore_history", "SofaScore history", "sofascore_gw_history", _resolve_sofascore_gw_state("gateway-state-history")),
+    ("sofascore_players", "SofaScore players", "sofascore_gw_players", _resolve_sofascore_gw_state("gateway-state-players")),
     ("transfermarkt", "Transfermarkt", "transfermarkt_gw", _resolve_transfermarkt_gw_state()),
     ("clubelo", "ClubElo", "clubelo-gw-clubelo_proxy_filter-1", _resolve_clubelo_gw_state()),
 )
@@ -782,6 +806,8 @@ def evaluate_standard_site(
     extra_meta_fn=None,
     green_lie_task_filter: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
+    if site_id == "fotmob":
+        log_root = _resolve_fotmob_logs(log_root)
     bad_conts = []
     for cname in required_containers:
         cinfo = all_containers.get(cname)
@@ -961,8 +987,9 @@ def evaluate_standard_site(
 
 def _sofascore_extra() -> tuple[list[str], str, str]:
     meta: list[str] = []
-    hc = Path("/root/sofascore-runtime/all-men/history-controller.json")
-    if hc.is_file():
+    hc_new = Path("/var/lib/dpf/sofascore/all-men/history-controller.json")
+    hc = hc_new if _file_exists_safe(hc_new) else Path("/root/sofascore-runtime/all-men/history-controller.json")
+    if _file_exists_safe(hc):
         try:
             data = json.loads(hc.read_text(errors="replace"))
             completed = len(data.get("completed_scopes") or data.get("completed") or [])
@@ -1172,7 +1199,9 @@ def resolve_source_prod_sha(site_id: str, meta: dict[str, str]) -> str:
                     if val:
                         return val[:8]
         elif site_id == "fotmob":
-            rc, out, _ = run_cmd(["git", "-C", "/root/dpf-fotmob-930-runtime", "--no-optional-locks", "rev-parse", "--short=8", "HEAD"], timeout=5)
+            fm_new = Path("/opt/fotmob/b6-runtime")
+            fm_root = fm_new if _dir_exists_safe(fm_new) else Path("/root/dpf-fotmob-930-runtime")
+            rc, out, _ = run_cmd(["git", "-C", str(fm_root), "--no-optional-locks", "rev-parse", "--short=8", "HEAD"], timeout=5)
             if rc == 0 and out.strip():
                 return out.strip()[:8]
         elif site_id == "whoscored":
