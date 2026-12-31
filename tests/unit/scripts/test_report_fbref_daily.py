@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def marked_csv(query, payload=""):
-    widths = {"fbref_table_inventory": 2, "fbref_schedule": 9,
+    widths = {"fbref_standings": 1, "fbref_table_inventory": 2, "fbref_schedule": 9,
               "fotmob_competition_seasons": 4, "fotmob_ingest_manifest": 4,
               "fotmob_matches_current": 9}
     width = next(width for table, width in widths.items() if table in query)

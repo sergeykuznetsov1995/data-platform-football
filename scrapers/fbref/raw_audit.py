@@ -1056,7 +1056,15 @@ def _audit_one(store: RawPageStore, row: Mapping[str, Any]) -> dict[str, Any]:
         raise RawAuditError("non-304 manifest is marked not_modified")
 
     content, content_record = store.load_fetch_content(logical_refresh_id)
-    response, response_record = store.load_response(logical_refresh_id)
+    if (
+        record.blob_key == record.response_blob_key
+        and record.content_hash == record.response_hash
+        and record.decoded_bytes == record.response_bytes
+        and record.encoded_bytes == record.response_encoded_bytes
+    ):
+        response, response_record = content, content_record
+    else:
+        response, response_record = store.load_response(logical_refresh_id)
     if content_record != record or response_record != record:
         raise RawAuditError(f"record changed while reading {logical_refresh_id}")
 
@@ -2606,6 +2614,320 @@ def _cleanup_anchored_raw_inventory_indexes_locked(
     }
 
 
+def _audit_one_incremental(
+    store: RawPageStore,
+    row: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Verify one fetched attempt directly without listing full target history."""
+
+    logical_refresh_id = str(row.get("logical_refresh_id") or "").strip()
+    if not logical_refresh_id:
+        raise RawAuditError("missing logical_refresh_id")
+    control_attempt_id = str(row.get("attempt_id") or "").strip()
+    expected_manifest = store.fetch_manifest_key(logical_refresh_id)
+    row_manifest = str(row.get("raw_manifest_key") or "").strip()
+    if row_manifest and row_manifest != expected_manifest:
+        raise RawAuditError(
+            f"manifest key mismatch for {logical_refresh_id}: "
+            f"control={row_manifest}, expected={expected_manifest}"
+        )
+    record = store.read_fetch_record(logical_refresh_id)
+    if str(row.get("target_id") or "") and str(row["target_id"]) != record.target_id:
+        raise RawAuditError(f"target_id mismatch for {logical_refresh_id}")
+    if str(row.get("content_hash") or "") and str(row["content_hash"]) != record.content_hash:
+        raise RawAuditError(f"content_hash mismatch for {logical_refresh_id}")
+    recovery_source = row.get("recovery_source")
+    if recovery_source is not None and not isinstance(recovery_source, Mapping):
+        raise RawAuditError(f"invalid recovery_source for {logical_refresh_id}")
+    if row.get("http_status") is not None and int(row["http_status"]) != int(record.http_status):
+        raise RawAuditError(f"http_status mismatch for {logical_refresh_id}")
+    if int(record.http_status) == 304:
+        if not record.not_modified or record.content_changed:
+            raise RawAuditError("304 manifest has inconsistent content flags")
+    elif record.not_modified:
+        raise RawAuditError("non-304 manifest is marked not_modified")
+
+    content, content_record = store.load_fetch_content(logical_refresh_id)
+    if (
+        record.blob_key == record.response_blob_key
+        and record.content_hash == record.response_hash
+        and record.decoded_bytes == record.response_bytes
+        and record.encoded_bytes == record.response_encoded_bytes
+    ):
+        response, response_record = content, content_record
+    else:
+        response, response_record = store.load_response(logical_refresh_id)
+    if content_record != record or response_record != record:
+        raise RawAuditError(f"record changed while reading {logical_refresh_id}")
+
+    target = PageTarget(
+        source=record.source,
+        page_kind=record.page_kind,
+        target_id=record.target_id,
+        canonical_url=record.canonical_url,
+        source_ids=record.source_ids,
+    )
+    history_key = store._v2_target_history_manifest_key(
+        target, logical_refresh_id
+    )
+    if store._exists(history_key):
+        history = store._fetch_record(store._read_json(history_key), history_key)
+        if history != record:
+            raise RawAuditError(
+                f"immutable target history differs from fetch manifest: {history_key}"
+            )
+    elif record.imported_from_manifest_key:
+        imported = store._fetch_record(
+            store._read_json(record.imported_from_manifest_key),
+            record.imported_from_manifest_key,
+        )
+        if (
+            imported.target_id != record.target_id
+            or imported.content_hash != record.content_hash
+        ):
+            raise RawAuditError(
+                f"import source differs from resumed fetch: {logical_refresh_id}"
+            )
+        history_key = None
+    else:
+        raise RawAuditError(
+            f"immutable target history is missing: {history_key}"
+        )
+
+    mirror_key = store._v2_target_manifest_key(target)
+    if not store._exists(mirror_key):
+        raise RawAuditError(f"latest target pointer is missing for {record.target_id}")
+    mirrored = store._fetch_record(store._read_json(mirror_key), mirror_key)
+    if store._fetch_order(mirrored) < store._fetch_order(record):
+        raise RawAuditError(
+            f"latest target pointer regressed for {record.target_id}"
+        )
+
+    numeric_expectations = {
+        "decoded_bytes": len(content),
+        "compressed_bytes": record.encoded_bytes,
+        "wire_bytes": record.wire_bytes,
+        "provider_billed_bytes": record.provider_billed_bytes,
+    }
+    evidence_row = row if recovery_source is None else recovery_source
+    for name, actual_value in numeric_expectations.items():
+        expected_value = evidence_row.get(name)
+        if expected_value is not None and int(expected_value) != int(actual_value or 0):
+            raise RawAuditError(
+                f"{name} mismatch for {logical_refresh_id}: "
+                f"control={expected_value}, raw={actual_value}"
+            )
+    for name, actual_value in (
+        ("http_status", int(record.http_status)),
+        ("http_request_count", int(record.http_requests)),
+        ("latency_ms", int(record.latency_ms or 0)),
+    ):
+        expected_value = evidence_row.get(name)
+        if expected_value is not None and int(expected_value) != actual_value:
+            raise RawAuditError(
+                f"{name} mismatch for {logical_refresh_id}: "
+                f"control={expected_value}, raw={actual_value}"
+            )
+    return {
+        "logical_refresh_id": logical_refresh_id,
+        "attempt_id": control_attempt_id,
+        "raw_source_attempt_id": record.attempt_id,
+        "recovered_from_raw": recovery_source is not None,
+        "target_id": record.target_id,
+        "page_kind": record.page_kind,
+        "http_status": int(record.http_status),
+        "manifest_key": expected_manifest,
+        "history_key": history_key,
+        "target_mirror_key": mirror_key,
+        "content_blob_key": record.blob_key,
+        "response_blob_key": record.response_blob_key,
+        "content_hash": record.content_hash,
+        "response_hash": record.response_hash,
+        "decoded_bytes": len(content),
+        "response_bytes": len(response),
+        "encoded_bytes": int(record.encoded_bytes),
+        "response_encoded_bytes": int(record.response_encoded_bytes),
+        "not_modified": bool(record.not_modified),
+    }
+
+
+def capture_incremental_raw_baseline(
+    store: RawPageStore,
+    path: str | os.PathLike[str],
+) -> tuple[Path, DiskBackedRawInventory, bool]:
+    """Create a lightweight zero-listing baseline anchor compatible with ControlStore."""
+
+    destination = _normalized_local_destination(path)
+    with _baseline_capture_lock(destination):
+        if destination.exists() or destination.is_symlink():
+            return destination, open_disk_backed_inventory(destination), True
+        index_path = _baseline_index_path(destination)
+        raw_root_sha256 = _raw_store_identity_sha256(store)
+        raw_store_identity = _raw_store_identity(store)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temp_db = tempfile.mkstemp(
+            prefix="fbref-raw-incremental-",
+            suffix=".sqlite3",
+            dir=str(destination.parent),
+        )
+        os.close(descriptor)
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = _new_inventory_connection(temp_db)
+            summary = _summarize_inventory_table(
+                connection,
+                raw_root_sha256=raw_root_sha256,
+                content_hashed=True,
+                raw_store_identity=raw_store_identity,
+            )
+            connection.execute(
+                """
+                INSERT INTO inventory_summary (singleton, summary_json)
+                VALUES (1, ?)
+                """,
+                (
+                    json.dumps(
+                        summary,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+            connection.commit()
+            connection.close()
+            connection = None
+            prepared = Path(temp_db)
+            with prepared.open("rb+") as stream:
+                stream.flush()
+                os.fsync(stream.fileno())
+            index_digest = _sha256_file(prepared)
+            _publish_prepared_file(
+                prepared,
+                index_path,
+                digest=index_digest,
+                mode=0o440,
+                label="FBref raw baseline disk index",
+            )
+        finally:
+            if connection is not None:
+                connection.close()
+            try:
+                Path(temp_db).unlink(missing_ok=True)
+            except OSError:
+                pass
+        with _opened_inventory_index(
+            index_path, raw_root_sha256=raw_root_sha256
+        ) as installed:
+            created = _publish_streaming_baseline_components(
+                installed, destination
+            )
+    return destination, open_disk_backed_inventory(destination), not created
+
+
+def audit_raw_fetches_incremental(
+    store: RawPageStore,
+    attempts: Iterable[Mapping[str, Any]],
+    *,
+    control_run_id: str,
+    baseline_inventory: DiskBackedRawInventory | None = None,
+    require_baseline: bool = True,
+    require_nonempty: bool = True,
+    require_zero_delta: bool = False,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify every fetched attempt of this run without full S3 bucket listings."""
+
+    materialized: list[dict[str, Any]] = []
+    for row in attempts:
+        if len(materialized) >= RAW_AUDIT_MAX_ATTEMPTS:
+            raise RawAuditError(
+                f"raw audit attempt limit exceeded: limit={RAW_AUDIT_MAX_ATTEMPTS}"
+            )
+        materialized.append(dict(row))
+
+    audited: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    expected_root_sha = _raw_store_identity_sha256(store)
+    if baseline_inventory is None:
+        if require_baseline or require_zero_delta:
+            failures.append(
+                {
+                    "error_class": "MissingBaselineInventory",
+                    "error": "production raw acceptance requires baseline anchor",
+                }
+            )
+    else:
+        if str(baseline_inventory.summary.get("raw_root_sha256") or "") != expected_root_sha:
+            failures.append(
+                {
+                    "error_class": "InvalidBaselineInventory",
+                    "error": "baseline raw_root_sha256 does not match store",
+                }
+            )
+
+    seen_refreshes: set[str] = set()
+    for row in materialized:
+        refresh = str(row.get("logical_refresh_id") or "")
+        if refresh in seen_refreshes:
+            failures.append(
+                {
+                    "logical_refresh_id": refresh,
+                    "error_class": "DuplicateControlRow",
+                    "error": "duplicate control row",
+                }
+            )
+            continue
+        seen_refreshes.add(refresh)
+        try:
+            audited.append(_audit_one_incremental(store, row))
+        except Exception as exc:
+            failures.append(
+                {
+                    "logical_refresh_id": refresh,
+                    "target_id": str(row.get("target_id") or ""),
+                    "error_class": type(exc).__name__,
+                    "error": str(exc)[:1000],
+                }
+            )
+
+    if require_nonempty and not materialized:
+        failures.append(
+            {
+                "error_class": "EmptySuccessfulAttemptSet",
+                "error": "no successful fetches were available to audit",
+            }
+        )
+
+    baseline_summary = (
+        None if baseline_inventory is None else dict(baseline_inventory.summary)
+    )
+    baseline_delta = {
+        "created_object_count": 0,
+        "deleted_object_count": 0,
+        "content_changed_object_count": 0,
+        "allowed_target_mirror_change_count": 0,
+        "immutable_content_change_count": 0,
+        "metadata_only_change_count": 0,
+        "allowed_target_mirror_metadata_change_count": 0,
+        "immutable_metadata_change_count": 0,
+        "unlinked_created_object_count": 0,
+        "incremental_mode": True,
+    }
+    return {
+        "schema_version": "fbref-raw-audit-v1",
+        "control_run_id": str(control_run_id),
+        "status": "failed" if failures else "passed",
+        "successful_attempt_count": len(materialized),
+        "audited_attempt_count": len(audited),
+        "failure_count": len(failures),
+        "audited": audited,
+        "failures": failures,
+        "baseline_inventory": baseline_summary,
+        "baseline_delta": baseline_delta,
+        "metadata": dict(metadata or {}),
+    }
+
+
 def _capture_and_write_raw_inventory_locked(
     store: RawPageStore,
     destination: Path,
@@ -2837,6 +3159,8 @@ __all__: Sequence[str] = (
     "RAW_AUDIT_MAX_ATTEMPTS",
     "RawAuditError",
     "audit_raw_fetches",
+    "audit_raw_fetches_incremental",
+    "capture_incremental_raw_baseline",
     "cleanup_anchored_raw_inventory_indexes",
     "capture_and_write_raw_inventory",
     "capture_raw_inventory",

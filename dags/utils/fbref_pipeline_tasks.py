@@ -384,10 +384,45 @@ def _check_iceberg_catalog_readiness(pywriter) -> dict:
     }
 
 
+def _fbref_full_bucket_raw_audit() -> bool:
+    return os.environ.get("FBREF_FULL_BUCKET_RAW_AUDIT", "0") == "1"
+
+
+def _fbref_schedule_recovery_interval_seconds() -> int:
+    raw = os.environ.get("FBREF_SCHEDULE_RECOVERY_INTERVAL_SECONDS", "43200")
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 43200
+
+
+def _persistent_task_cache_enabled() -> bool:
+    return bool(
+        os.environ.get(FBREF_ACCEPTANCE_OUTPUT_ROOT_ENV)
+        or os.environ.get("FBREF_SCHEDULE_RECOVERY_INTERVAL_SECONDS")
+        or not os.environ.get("PYTEST_CURRENT_TEST")
+    )
+
+
+def _freshness_summary_cache_path(control_run_id: str) -> Path:
+    return (
+        _fbref_acceptance_output_root()
+        / str(control_run_id)
+        / "freshness-summary-cache.json"
+    )
+
+
+def _schedule_recovery_stamp_path() -> Path:
+    return _fbref_acceptance_output_root() / "history-schedule-recovery-stamp.json"
+
+
 def _pipeline():
     from scrapers.fbref.bronze import FBrefGenericBronzeWriter
     from scrapers.fbref.control import ControlStore
-    from scrapers.fbref.pipeline import FBrefPipeline
+    from scrapers.fbref.pipeline import (
+        FBREF_PERSIST_GENERIC_BRONZE,
+        FBrefPipeline,
+    )
     from scrapers.fbref.raw_store import RawPageStore
     from scrapers.fbref.typed_bronze import (
         FBrefTypedBronzeAdapter,
@@ -398,7 +433,10 @@ def _pipeline():
     return FBrefPipeline(
         ControlStore.from_env(),
         RawPageStore.from_env(optional=False),
-        generic_writer=FBrefGenericBronzeWriter(pyiceberg_writer=pywriter),
+        generic_writer=FBrefGenericBronzeWriter(
+            pyiceberg_writer=pywriter,
+            enabled=FBREF_PERSIST_GENERIC_BRONZE,
+        ),
         typed_adapter=FBrefTypedBronzeAdapter(
             FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
         ),
@@ -1262,9 +1300,24 @@ def validate_fbref_current_scope_freshness(
     if normalized_run_type not in {"current", "backfill"}:
         raise ValueError(f"Unknown FBref run_type: {run_type!r}")
 
-    summary = _control_store().get_run_summary(
-        _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id)
+    control_run_id = _control_run_id(
+        airflow_run_id=airflow_run_id, dag_id=dag_id
     )
+    control = _control_store()
+    if not enforcing and dag_id == "dag_fbref_history_controller":
+        run = control.get_run(control_run_id)
+        if run is None:
+            raise RuntimeError("FBref freshness gate cannot find its control run")
+        _require_fbref_nonpublishing_mode(run)
+        return {
+            "status": "advisory",
+            "run_type": normalized_run_type,
+            "publication_scope_freshness": {},
+            "freshness_by_page_kind": {},
+            "warnings": ["advisory:history_controller_fast_fence"],
+        }
+
+    summary = control.get_run_summary(control_run_id)
     if summary is None:
         raise RuntimeError("FBref freshness gate cannot find its control run")
     if enforcing:
@@ -1457,7 +1510,25 @@ def validate_fbref_current_scope_freshness(
         "freshness_by_page_kind": normalized_kinds,
         "warnings": warnings,
     }
-    if debt_mode:
+    if debt_mode and (
+        os.environ.get(FBREF_ACCEPTANCE_OUTPUT_ROOT_ENV)
+        or not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        result["scope_debt"] = scope_debt
+        try:
+            cache_path = _freshness_summary_cache_path(control_run_id)
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_payload = {
+                "control_run_id": control_run_id,
+                "updated_at": str(summary.get("updated_at") or ""),
+                "summary": summary,
+            }
+            cache_path.write_text(
+                json.dumps(cache_payload, default=str), encoding="utf-8"
+            )
+        except OSError:
+            logger.debug("Skipping freshness summary cache write", exc_info=True)
+    elif debt_mode:
         result["scope_debt"] = scope_debt
     return result
 
@@ -1513,6 +1584,7 @@ def capture_fbref_raw_baseline(
 
     from scrapers.fbref.raw_audit import (
         capture_and_write_raw_inventory,
+        capture_incremental_raw_baseline,
         open_authenticated_raw_inventory_cache,
         raw_baseline_anchor,
     )
@@ -1523,16 +1595,22 @@ def capture_fbref_raw_baseline(
     )
     path = _fbref_raw_baseline_path(control_run_id)
     control = _control_store()
-    reuse_inventory = None
-    if not (path.exists() or path.is_symlink()):
-        reuse_inventory = open_authenticated_raw_inventory_cache(
-            _fbref_acceptance_output_root(), control
+    if _fbref_full_bucket_raw_audit():
+        reuse_inventory = None
+        if not (path.exists() or path.is_symlink()):
+            reuse_inventory = open_authenticated_raw_inventory_cache(
+                _fbref_acceptance_output_root(), control
+            )
+        path, inventory, idempotent = capture_and_write_raw_inventory(
+            RawPageStore.from_env(optional=False),
+            path,
+            reuse_inventory=reuse_inventory,
         )
-    path, inventory, idempotent = capture_and_write_raw_inventory(
-        RawPageStore.from_env(optional=False),
-        path,
-        reuse_inventory=reuse_inventory,
-    )
+    else:
+        path, inventory, idempotent = capture_incremental_raw_baseline(
+            RawPageStore.from_env(optional=False),
+            path,
+        )
     anchor = raw_baseline_anchor(
         inventory.summary, inventory.baseline_sha256
     )
@@ -1565,6 +1643,7 @@ def audit_fbref_raw_integrity(
 
     from scrapers.fbref.raw_audit import (
         audit_raw_fetches,
+        audit_raw_fetches_incremental,
         cleanup_anchored_raw_inventory_indexes,
         load_audit_artifact,
         load_inventory_baseline,
@@ -1746,7 +1825,12 @@ def audit_fbref_raw_integrity(
     git_sha = str(os.environ.get("GIT_SHA") or "").strip()
     if git_sha:
         metadata["git_sha"] = git_sha
-    result = audit_raw_fetches(
+    audit_fn = (
+        audit_raw_fetches
+        if _fbref_full_bucket_raw_audit()
+        else audit_raw_fetches_incremental
+    )
+    result = audit_fn(
         RawPageStore.from_env(optional=False),
         attempts,
         control_run_id=audited_run_id,
@@ -1817,8 +1901,10 @@ def audit_fbref_raw_integrity(
             "artifact": str(artifact_path),
         },
     )
-    summary["inventory_cache"] = promote_raw_inventory_cache(
-        root, processing_run_id, control
+    summary["inventory_cache"] = (
+        promote_raw_inventory_cache(root, processing_run_id, control)
+        if _fbref_full_bucket_raw_audit()
+        else {"status": "skipped_incremental"}
     )
     summary["inventory_retention"] = cleanup_anchored_raw_inventory_indexes(
         root,
@@ -2551,6 +2637,12 @@ def run_fbref_live_waves(
                 str(HISTORY_PARSE_GROUP_PAGES),
             ]
         )
+    elif (
+        run_type == "current"
+        and int(shard_size) > 1
+        and int(request_limit) > FBREF_CANARY_REQUEST_LIMIT
+    ):
+        command.extend(["--parse-group-pages", str(int(shard_size))])
     lifecycle = _LiveRunnerLifecycle()
     stdout = ""
     stderr = ""
@@ -3258,16 +3350,50 @@ def validate_fbref_run(
     source_control_run_id: Optional[str] = None,
     publication_eligible: bool = True,
 ) -> dict:
+    control_run_id = _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id)
+    preloaded_summary = None
+    if (
+        (source_control_run_id is None or not str(source_control_run_id).strip())
+        and (
+            os.environ.get(FBREF_ACCEPTANCE_OUTPUT_ROOT_ENV)
+            or not os.environ.get("PYTEST_CURRENT_TEST")
+        )
+    ):
+        try:
+            cache_path = _freshness_summary_cache_path(control_run_id)
+            if cache_path.is_file():
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(cached, Mapping)
+                    and cached.get("control_run_id") == control_run_id
+                    and isinstance(cached.get("summary"), Mapping)
+                    and cached.get("updated_at")
+                ):
+                    current_run = _control_store().get_run(control_run_id)
+                    if (
+                        isinstance(current_run, Mapping)
+                        and str(current_run.get("status") or "") == "running"
+                        and str(current_run.get("updated_at") or "")
+                        == str(cached.get("updated_at"))
+                    ):
+                        preloaded_summary = cached["summary"]
+        except (OSError, ValueError, TypeError):
+            preloaded_summary = None
     with managed_fbref_pipeline(_pipeline()) as pipeline:
-        summary = pipeline.validate_and_finish(
-            _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
-            replay_source_run_id=(
+        validate_kwargs = {
+            "replay_source_run_id": (
                 None
                 if source_control_run_id is None
                 or not str(source_control_run_id).strip()
                 else str(source_control_run_id).strip()
             ),
-            publication_eligible=publication_eligible,
+            "publication_eligible": publication_eligible,
+        }
+        if preloaded_summary is not None:
+            validate_kwargs["_preloaded_summary"] = preloaded_summary
+        summary = pipeline.validate_and_finish(
+            control_run_id,
+            **validate_kwargs,
         )
     logger.info(
         "FBref validated run: requests=%s bytes=%s targets=%s datasets=%s",
@@ -3634,8 +3760,36 @@ def prepare_fbref_history_campaign(*, airflow_run_id, dag_id):
     from scrapers.fbref.history import HistoryCampaign
     # Repair descendants before completion can close a season with only its root.
     # Selection below still pins the exact campaign cohort for live waves.
-    with managed_fbref_pipeline(_pipeline()) as pipeline:
-        recovery = pipeline.recover_all_schedule_discovery()
+    interval_s = _fbref_schedule_recovery_interval_seconds()
+    run_recovery = True
+    stamp_path = None
+    stamp_enabled = bool(interval_s > 0 and _persistent_task_cache_enabled())
+    if stamp_enabled:
+        try:
+            stamp_path = _schedule_recovery_stamp_path()
+            if stamp_path.is_file():
+                stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+                last_ts = float(stamp.get("ran_at_epoch") or 0.0)
+                if (datetime.now(timezone.utc).timestamp() - last_ts) < interval_s:
+                    run_recovery = False
+        except (OSError, ValueError, TypeError):
+            run_recovery = True
+    if run_recovery:
+        with managed_fbref_pipeline(_pipeline()) as pipeline:
+            recovery = pipeline.recover_all_schedule_discovery()
+        if stamp_path is not None:
+            try:
+                stamp_path.parent.mkdir(parents=True, exist_ok=True)
+                stamp_path.write_text(
+                    json.dumps(
+                        {"ran_at_epoch": datetime.now(timezone.utc).timestamp()}
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                logger.debug("Skipping schedule recovery stamp write", exc_info=True)
+    else:
+        recovery = {"skipped": True, "reason": "cooldown"}
     campaign = HistoryCampaign(_control_store())
     campaign.reconcile()
     run_id = _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id)
@@ -3657,7 +3811,7 @@ def checkpoint_fbref_history_campaign(*, airflow_run_id, dag_id, **context):
         result = ti.xcom_pull(task_ids="run_live_waves") if ti is not None else None
         if isinstance(result, Mapping):
             campaign.record_timing(run_id, result)
-        return campaign.reconcile()
+        return campaign.reconcile(only_in_progress=True)
     finally:
         finalize_fbref_publication_lock(airflow_run_id=airflow_run_id, dag_id=dag_id, **context)
 

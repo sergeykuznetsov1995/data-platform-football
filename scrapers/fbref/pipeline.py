@@ -118,9 +118,11 @@ from scrapers.fbref.settings import (
 )
 from scrapers.fbref.typed_bronze import (
     TYPED_BRONZE_PARSER_VERSION,
+    SEASON_DATASET_TABLES,
     FBrefTypedBronzeAdapter,
     FBrefTypedBronzeWriter,
     TypedMatchPersistItem,
+    TypedSourcePartitionPersistItem,
     TypedSquadRosterPersistItem,
     TypedBronzeError,
     TypedSourceContext,
@@ -435,6 +437,9 @@ def _normalize_live_batch_count(value: object) -> int:
 
 
 FBREF_BATCH_PERSIST = os.environ.get("FBREF_BATCH_PERSIST", "0") == "1"
+FBREF_PERSIST_GENERIC_BRONZE = (
+    os.environ.get("FBREF_PERSIST_GENERIC_BRONZE", "0") == "1"
+)
 FBREF_BATCH_PERSIST_MATCHES = _bounded_int(
     "FBREF_BATCH_PERSIST_MATCHES", default=8, lower=2, upper=25
 )
@@ -2810,6 +2815,8 @@ class FBrefPipeline:
         # never consumes a deterministic test's scripted deadline ticks.
         self.stage_clock: Callable[[], float] = time.perf_counter
         self._stage_ms: Optional[dict] = None
+        self._wave_eligible_competitions_cache: Optional[dict[str, dict]] = None
+        self._cache_eligible_competitions_in_wave: bool = False
 
     @classmethod
     def from_env(cls) -> "FBrefPipeline":
@@ -2819,7 +2826,9 @@ class FBrefPipeline:
         return cls(
             ControlStore.from_env(),
             RawPageStore.from_env(optional=False),
-            generic_writer=FBrefGenericBronzeWriter(manager),
+            generic_writer=FBrefGenericBronzeWriter(
+                manager, enabled=FBREF_PERSIST_GENERIC_BRONZE
+            ),
             typed_adapter=FBrefTypedBronzeAdapter(
                 FBrefTypedBronzeWriter(manager)
             ),
@@ -5185,10 +5194,15 @@ class FBrefPipeline:
             )
 
     def _eligible_competitions(self) -> dict[str, dict]:
-        return {
+        if self._wave_eligible_competitions_cache is not None:
+            return self._wave_eligible_competitions_cache
+        resolved = {
             str(row["competition_id"]): row
             for row in self.control.eligible_competitions()
         }
+        if self._cache_eligible_competitions_in_wave:
+            self._wave_eligible_competitions_cache = resolved
+        return resolved
 
     def _seed_links(
         self,
@@ -5929,7 +5943,7 @@ class FBrefPipeline:
                     else "historical_once"
                 ),
             ))
-        return self._seed_link_candidates(
+        seeded = self._seed_link_candidates(
             candidates,
             parent_record=record,
             eligible_competitions=registry,
@@ -5938,6 +5952,8 @@ class FBrefPipeline:
             },
             provenance_install_id=snapshot_identity,
         )
+        self._wave_eligible_competitions_cache = None
+        return seeded
 
     @staticmethod
     def _season_ref(record: RawFetchRecord) -> SeasonRef:
@@ -6031,6 +6047,8 @@ class FBrefPipeline:
             html,
             parent_source_ids=record.source_ids,
             parent_url=record.canonical_url,
+            unwrap_comments=(record.page_kind != "match"),
+            exclude_page_kinds=frozenset((*SEED_EXCLUDED_PAGE_KINDS, "match")),
         )
         # A match inherits competition/season identity only from a parsed
         # schedule row.  Generic navigation links on player or other pages are
@@ -7487,7 +7505,7 @@ class FBrefPipeline:
             if item.record.page_kind == "squad"
             and _has_typed_output(item.record.page_kind, item.record.canonical_url)
         ]
-        if len(squad_batch_items) > 1 and callable(
+        if len(squad_batch_items) >= 1 and callable(
             getattr(self.typed_adapter.writer, "persist_squad_rosters", None)
         ):
             self._persist_and_finish_squad_cohort(
@@ -7495,9 +7513,35 @@ class FBrefPipeline:
                 outcomes=outcomes,
             )
             squad_ids = {id(item) for item in squad_batch_items}
-            other_items = [item for item in active_items if id(item) not in squad_ids]
+            remaining_items = [
+                item for item in active_items if id(item) not in squad_ids
+            ]
         else:
-            other_items = active_items
+            remaining_items = active_items
+
+        source_partition_items = [
+            item
+            for item in remaining_items
+            if item.record.page_kind
+            in {"schedule", "season", "season_stats", "standings"}
+        ]
+        if len(source_partition_items) > 1 and callable(
+            getattr(
+                self.typed_adapter.writer,
+                "persist_source_partition_batch",
+                None,
+            )
+        ):
+            self._persist_and_finish_source_partition_cohort(
+                cohort_items=source_partition_items,
+                outcomes=outcomes,
+            )
+            source_ids = {id(item) for item in source_partition_items}
+            other_items = [
+                item for item in remaining_items if id(item) not in source_ids
+            ]
+        else:
+            other_items = remaining_items
 
         for item in other_items:
             outcomes[item.record.logical_refresh_id] = (
@@ -7506,6 +7550,244 @@ class FBrefPipeline:
                 )
             )
         return [outcomes[item.record.logical_refresh_id] for item in items]
+
+    def _persist_and_finish_source_partition_cohort(
+        self,
+        *,
+        cohort_items: Sequence[_ClaimedGenericObservation],
+        outcomes: dict[str, _ProcessedObservation],
+    ) -> None:
+        finish_failures: list[
+            tuple[_ClaimedGenericObservation, Exception, dict[str, int]]
+        ] = []
+        lock_errors: list[Exception] = []
+        work_started = self.stage_clock()
+        with _captured_exit_stack(lock_errors) as stack:
+            verdicts = stack.enter_context(
+                self.control.guard_latest_contents(
+                    [
+                        (
+                            item.record.target_id,
+                            item.record.content_hash,
+                            item.record.logical_refresh_id,
+                        )
+                        for item in cohort_items
+                    ]
+                )
+            )
+            eligible = [
+                item
+                for item in cohort_items
+                if verdicts[item.record.target_id] is True
+            ]
+            parsed_by_refresh: dict[str, Mapping[str, object]] = {}
+            parse_failures: dict[
+                str, tuple[Optional[Mapping[str, object]], Exception]
+            ] = {}
+            persist_items: list[TypedSourcePartitionPersistItem] = []
+            dataset_slices: list[tuple[str, int, int, list[str]]] = []
+
+            for item in eligible:
+                refresh_id = item.record.logical_refresh_id
+                try:
+                    context = self._typed_context(item.record)
+                    if context is None:
+                        raise TypedBronzeError(
+                            "Typed page requires source competition_id and season_id"
+                        )
+                    if item.record.page_kind == "schedule":
+                        schedule = parse_typed_schedule_html(
+                            item.html, context=context
+                        )
+                        parsed: Mapping[str, object] = {"schedule": schedule}
+                        if schedule.status.value == "error":
+                            parse_failures[refresh_id] = (
+                                parsed,
+                                TypedBronzeError(
+                                    schedule.error_message
+                                    or schedule.reason
+                                    or "schedule parse"
+                                ),
+                            )
+                            continue
+                        start = len(persist_items)
+                        persist_items.append(
+                            TypedSourcePartitionPersistItem(
+                                dataset="schedule",
+                                table="fbref_schedule",
+                                result=schedule,
+                                context=context,
+                                run_id=item.run_id,
+                                source_target_id=item.record.target_id,
+                            )
+                        )
+                        dataset_slices.append(
+                            (refresh_id, start, len(persist_items), ["schedule"])
+                        )
+                    elif item.record.page_kind == "standings":
+                        parsed = {
+                            "standings": parse_standings_html(
+                                item.html,
+                                canonical_url=item.record.canonical_url,
+                                competition_id=context.source_competition_id,
+                                season_id=context.source_season_id,
+                            )
+                        }
+                        if any(
+                            ds.status.value == "error" for ds in parsed.values()
+                        ):
+                            parse_failures[refresh_id] = (
+                                parsed,
+                                TypedBronzeError("Typed season parser failed"),
+                            )
+                            continue
+                        start = len(persist_items)
+                        persist_items.append(
+                            TypedSourcePartitionPersistItem(
+                                dataset="standings",
+                                table=SEASON_DATASET_TABLES["standings"],
+                                result=parsed["standings"],
+                                context=context,
+                                run_id=item.run_id,
+                                source_target_id=item.record.target_id,
+                            )
+                        )
+                        dataset_slices.append(
+                            (refresh_id, start, len(persist_items), ["standings"])
+                        )
+                    else:
+                        parsed = parse_typed_season_stats_html(
+                            item.html,
+                            context=context,
+                            stat_route=(
+                                "standard"
+                                if item.record.page_kind == "season"
+                                else str(
+                                    item.record.source_ids.get("stat_route") or ""
+                                )
+                            ),
+                            canonical_url=item.record.canonical_url,
+                            include_standings=(item.record.page_kind == "season"),
+                        )
+                        if any(
+                            ds.status.value == "error" for ds in parsed.values()
+                        ):
+                            parse_failures[refresh_id] = (
+                                parsed,
+                                TypedBronzeError("Typed season parser failed"),
+                            )
+                            continue
+                        start = len(persist_items)
+                        ds_names: list[str] = []
+                        for ds_name, ds_result in parsed.items():
+                            if ds_name not in SEASON_DATASET_TABLES:
+                                continue
+                            persist_items.append(
+                                TypedSourcePartitionPersistItem(
+                                    dataset=ds_name,
+                                    table=SEASON_DATASET_TABLES[ds_name],
+                                    result=ds_result,
+                                    context=context,
+                                    run_id=item.run_id,
+                                    source_target_id=item.record.target_id,
+                                )
+                            )
+                            ds_names.append(ds_name)
+                        dataset_slices.append(
+                            (refresh_id, start, len(persist_items), ds_names)
+                        )
+                except Exception as exc:
+                    parse_failures[refresh_id] = (None, exc)
+                    continue
+                parsed_by_refresh[refresh_id] = parsed
+
+            counts_by_refresh: dict[str, dict[str, int]] = {}
+            batch_error: Optional[Exception] = None
+            if persist_items:
+                try:
+                    batch_counts = (
+                        self.typed_adapter.writer.persist_source_partition_batch(
+                            persist_items
+                        )
+                    )
+                    if len(batch_counts) != len(persist_items):
+                        raise TypedBronzeError(
+                            "Source partition batch returned misaligned item counts"
+                        )
+                    for refresh_id, start, end, _ds_names in dataset_slices:
+                        merged_counts: dict[str, int] = {}
+                        for count_map in batch_counts[start:end]:
+                            merged_counts.update(count_map)
+                        counts_by_refresh[refresh_id] = merged_counts
+                except Exception as exc:
+                    batch_error = exc
+
+            guarded_items = self._add_shared_processing_work(
+                cohort_items, work_started
+            )
+            for item in guarded_items:
+                refresh_id = item.record.logical_refresh_id
+                verdict = verdicts[item.record.target_id]
+                if verdict is None:
+                    finish_failures.append(
+                        (
+                            item,
+                            TypedPromotionDeferred(
+                                "Stateful promotion deferred for active target "
+                                f"{item.record.target_id}"
+                            ),
+                            {},
+                        )
+                    )
+                    continue
+                if refresh_id in parse_failures:
+                    parsed_obj, parse_exc = parse_failures[refresh_id]
+                    if parsed_obj is not None:
+                        try:
+                            self._record_typed_results(
+                                item.record,
+                                parsed_obj,
+                                persisted=None,
+                                error=parse_exc,
+                            )
+                        except Exception as rec_exc:
+                            parse_exc = rec_exc
+                    finish_failures.append((item, parse_exc, {}))
+                    continue
+                progress: dict[str, int] = {}
+                try:
+                    typed_counts = (
+                        None
+                        if batch_error is not None
+                        else counts_by_refresh.get(refresh_id)
+                    )
+                    outcomes[refresh_id] = self._finish_claimed_observation(
+                        run_id=item.run_id,
+                        html=item.html,
+                        record=item.record,
+                        observation_lease=item.observation_lease,
+                        page=item.page,
+                        typed_match=None,
+                        typed_context=None,
+                        match_id=None,
+                        is_latest=verdict,
+                        stateful_run_id=item.stateful_run_id,
+                        stateful_run_type=item.stateful_run_type,
+                        typed_preparsed=parsed_by_refresh.get(refresh_id),
+                        typed_batch_counts=typed_counts,
+                        progress=progress,
+                        processing_work_seconds=item.processing_work_seconds,
+                    )
+                except Exception as exc:
+                    finish_failures.append((item, exc, progress))
+
+        self._finalize_guarded_batch_outcomes(
+            items=cohort_items,
+            active_items=cohort_items,
+            outcomes=outcomes,
+            finish_failures=finish_failures,
+            lock_errors=lock_errors,
+        )
 
     def _persist_and_finish_squad_cohort(
         self,
@@ -8330,20 +8612,27 @@ class FBrefPipeline:
 
         with self.control.guard_publication_lock(run_id, source="fbref"), \
                 self._deferred_scope_reconcile():
-            return self._parse_wave_under_publication_guard(
-                run_id,
-                page_kinds=page_kinds,
-                settings=settings,
-                source_run_id=source_run_id,
-                acceptance_replay=acceptance_replay,
-                _recover_cross_run=_recover_cross_run,
-                _reparse_lag=_reparse_lag,
-                _deadline=_deadline,
-                _batch_limit=_batch_limit,
-                _group_pages=_group_pages,
-                _sample_timing=_sample_timing,
-                _include_version_lag=_include_version_lag,
-            )
+            prev_cache = self._wave_eligible_competitions_cache
+            self._wave_eligible_competitions_cache = None
+            self._cache_eligible_competitions_in_wave = True
+            try:
+                return self._parse_wave_under_publication_guard(
+                    run_id,
+                    page_kinds=page_kinds,
+                    settings=settings,
+                    source_run_id=source_run_id,
+                    acceptance_replay=acceptance_replay,
+                    _recover_cross_run=_recover_cross_run,
+                    _reparse_lag=_reparse_lag,
+                    _deadline=_deadline,
+                    _batch_limit=_batch_limit,
+                    _group_pages=_group_pages,
+                    _sample_timing=_sample_timing,
+                    _include_version_lag=_include_version_lag,
+                )
+            finally:
+                self._wave_eligible_competitions_cache = prev_cache
+                self._cache_eligible_competitions_in_wave = False
 
     def _parse_wave_under_publication_guard(
         self,
@@ -8539,7 +8828,11 @@ class FBrefPipeline:
                     group_pages=group_pages,
                     max_cells=effective_max_cells,
                 ),
-                sample_timing=not timing_sampled and self.batch_persist_matches > 1,
+                sample_timing=(
+                    not timing_sampled
+                    and not group_pages
+                    and self.batch_persist_matches > 1
+                ),
             )
             if len(prepared) > 1:
                 timing_sampled = True
@@ -8775,6 +9068,7 @@ class FBrefPipeline:
         publication_eligible: bool = True,
         acceptance: bool = False,
         acceptance_replay: bool = False,
+        _preloaded_summary: Optional[Mapping[str, Any]] = None,
     ) -> dict:
         live_acceptance = bool(acceptance and not acceptance_replay)
         isolated_acceptance = bool(acceptance or acceptance_replay)
@@ -8786,11 +9080,15 @@ class FBrefPipeline:
             # Acceptance is physically nonpublishing regardless of a caller's
             # generic default.  Durable run metadata is checked below too.
             publication_eligible = False
-        summary = self.control.get_run_summary(
-            run_id,
-            parser_version=PAGE_DOCUMENT_VERSION,
-            typed_parser_version=TYPED_BRONZE_PARSER_VERSION,
-            stateful_parser_version=DISCOVERY_PARSER_VERSION,
+        summary = (
+            dict(_preloaded_summary)
+            if _preloaded_summary is not None
+            else self.control.get_run_summary(
+                run_id,
+                parser_version=PAGE_DOCUMENT_VERSION,
+                typed_parser_version=TYPED_BRONZE_PARSER_VERSION,
+                stateful_parser_version=DISCOVERY_PARSER_VERSION,
+            )
         )
         if summary is None:
             raise RunValidationError(f"Unknown run {run_id}")

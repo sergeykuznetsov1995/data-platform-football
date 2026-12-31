@@ -142,12 +142,24 @@ SELECT CASE WHEN coalesce((SELECT bool_or(NOT coalesce(scope_summary_ready,false
      CASE WHEN f.page_kind='season' AND f.reason IS NULL THEN
        CASE WHEN EXISTS (SELECT 1 FROM jsonb_to_recordset({standings_inventory}::jsonb)
            AS i(target_id text,content_hash text)
-           WHERE i.target_id=f.target_id AND i.content_hash=f.last_content_hash) THEN
+           WHERE i.target_id=f.target_id
+             AND (i.content_hash IS NULL OR i.content_hash=f.last_content_hash)) THEN
          EXISTS (SELECT 1 FROM fbref_control.dataset_manifest m
            WHERE m.target_id=f.target_id AND m.content_hash=f.last_content_hash
              AND m.dataset='__page__' AND m.parse_status='succeeded'
              AND m.persistence_status='succeeded' AND m.validation_status='succeeded'
              AND m.completed_at <= '{cutoff}'::timestamptz)
+         AND (
+           EXISTS (SELECT 1 FROM jsonb_to_recordset({standings_inventory}::jsonb)
+             AS i(target_id text,content_hash text)
+             WHERE i.target_id=f.target_id AND i.content_hash=f.last_content_hash)
+           OR EXISTS (SELECT 1 FROM fbref_control.dataset_manifest sm
+             WHERE sm.target_id=f.target_id AND sm.content_hash=f.last_content_hash
+               AND (sm.dataset='typed:standings' OR sm.dataset ~ '^table:results.*_overall$')
+               AND sm.parse_status='succeeded' AND sm.persistence_status='succeeded'
+               AND sm.validation_status='succeeded'
+               AND sm.completed_at <= '{cutoff}'::timestamptz)
+         )
        ELSE false END ELSE false END)
  )::text END
 """
@@ -156,13 +168,18 @@ SELECT CASE WHEN coalesce((SELECT bool_or(NOT coalesce(scope_summary_ready,false
 def page_ages_query(snapshot: dict, as_of: datetime) -> str:
     """Pass the existing Python scope rules as escaped JSON SQL literals."""
     active, pairs = page_age_scope(snapshot)
-    inventory = sorted({(r["target_id"], r["content_hash"])
-                        for r in snapshot.get("standings_inventory", [])}, key=lambda pair: tuple(map(str, pair)))
+    inventory = sorted(
+        {(r["target_id"], r.get("content_hash")) for r in snapshot.get("standings_inventory", [])},
+        key=lambda pair: tuple("" if part is None else str(part) for part in pair),
+    )
     values = {
         "active_competitions": sorted(active),
         "current_pairs": [{"competition_id": cid, "season_id": sid} for cid, sid in sorted(pairs)],
         "page_kinds": sorted(PUBLICATION_FRESHNESS_PAGE_KINDS),
-        "standings_inventory": [{"target_id": target, "content_hash": digest} for target, digest in inventory],
+        "standings_inventory": [
+            ({"target_id": target, "content_hash": digest} if digest is not None else {"target_id": target})
+            for target, digest in inventory
+        ],
     }
     # Replace placeholders in one pass: source values cannot introduce another placeholder.
     literals = {key: "E'" + json.dumps(value).replace("\\", "\\\\").replace("'", "''") + "'"
@@ -217,10 +234,10 @@ def collect_snapshot(pg: Callable, trino: Callable, *, day: date,
     snapshot["observations"] = read("fbref_observations", pg, OBSERVATIONS_SQL.format(cutoff=cutoff), [])
     snapshot["readiness"] = read("fbref_readiness", pg, READINESS_SQL.format(cutoff=cutoff), [])
     snapshot["standings_inventory"] = read("fbref_standings_inventory", trino, f"""
-        SELECT DISTINCT target_id,content_hash
-        FROM iceberg.bronze.fbref_table_inventory
-        WHERE page_kind='season' AND regexp_like(table_id, '^results.*_overall$')
-          AND persisted_at <= CAST(from_iso8601_timestamp('{cutoff}') AT TIME ZONE 'UTC' AS timestamp)
+        SELECT DISTINCT source_target_id AS target_id
+        FROM iceberg.bronze.fbref_standings
+        WHERE regexp_like(source_table_id, '^results.*_overall$')
+          AND _ingested_at <= CAST(from_iso8601_timestamp('{cutoff}') AT TIME ZONE 'UTC' AS timestamp)
     """, [])
     snapshot["page_ages"] = read("fbref_page_ages", pg, page_ages_query(snapshot, as_of), [])
     if isinstance(snapshot["page_ages"], dict) and snapshot["page_ages"].get("error") == "scope_summary_incomplete":

@@ -6,7 +6,7 @@ import subprocess
 
 
 def fbref_daily_report() -> list[str]:
-    root = Path(os.environ.get("FBREF_DAILY_REPORT_ROOT", "/root/data-platform-football/.local/releases/fbref-1323"))
+    root = Path(os.environ.get("FBREF_DAILY_REPORT_ROOT", "/root/dpf-whoscored-merge"))
     output = Path("/root/data-platform-football/.local/reports/fbref/daily")
     script = root / "scripts/report_fbref_daily.py"
     if not script.is_file():

@@ -34,6 +34,7 @@ def host_trino(query: str):
     # The host wrapper greps CSV lines and exits 1 on an empty result. A
     # tagged row keeps successful empty SELECTs observable without hiding errors.
     columns = {
+        "fbref_standings": ["target_id"],
         "fbref_table_inventory": ["target_id", "content_hash"],
         "fbref_schedule": ["source_competition_id", "source_season_id", "date", "time", "home", "away", "score", "notes", "match_url"],
         "fotmob_competition_seasons": ["competition_id", "season_key", "fetched_at", "validated_at"],

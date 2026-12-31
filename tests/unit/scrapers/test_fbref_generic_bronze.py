@@ -747,3 +747,17 @@ def test_generic_merge_filters_all_four_observation_columns_and_rejects_null_sco
             keys=("page_kind", "target_id", "content_hash", "parser_version"),
             staging_token="tok",
         )
+
+
+def test_disabled_generic_writer_validates_without_writing():
+    class _ForbiddenWriter:
+        def __getattr__(self, name):
+            raise AssertionError(f"generic writer must not touch Iceberg: {name}")
+
+    writer = FBrefGenericBronzeWriter(pyiceberg_writer=_ForbiddenWriter(), enabled=False)
+    items = [_page_item("one"), _page_item("two")]
+    counts = writer.persist_pages(items)
+    assert len(counts) == 2
+    assert all(c["manifest"] == 1 for c in counts)
+    with pytest.raises(Exception, match="duplicate"):
+        writer.persist_pages([_page_item("dup"), _page_item("dup")])

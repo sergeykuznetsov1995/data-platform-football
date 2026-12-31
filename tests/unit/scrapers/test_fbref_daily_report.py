@@ -345,18 +345,18 @@ def test_1805_incomplete_summary_is_a_distinct_error_not_an_orphan():
 def test_1805_standings_accepts_unclassified_inventory_and_keeps_cutoff():
     data = snapshot()
     def trino(sql):
-        if "fbref_table_inventory" in sql:
+        if "fbref_standings" in sql:
             assert "availability" not in sql
-            assert "page_kind='season'" in sql and "^results.*_overall$" in sql
-            assert "persisted_at <=" in sql and AS_OF.isoformat() in sql
-            return [{"target_id": "season", "content_hash": "current"}]
+            assert "source_target_id AS target_id" in sql and "^results.*_overall$" in sql
+            assert "_ingested_at <=" in sql and AS_OF.isoformat() in sql
+            return [{"target_id": "season"}]
         return []
     def pg(sql):
         if "jsonb_build_object(\n 'competitions'" in sql:
             return {k: data[k] for k in ("competitions", "seasons")}
         return []
     result = collect_snapshot(pg, trino, day=DAY, as_of=AS_OF, mapping=MAP)
-    assert result["standings_inventory"] == [{"target_id": "season", "content_hash": "current"}]
+    assert result["standings_inventory"] == [{"target_id": "season"}]
     assert result["page_age_errors"] == []
 
 
@@ -714,16 +714,16 @@ def test_1805_reader_passes_compact_aggregate_and_deduplicated_inventory():
     inventory_read = False
     def trino(sql):
         nonlocal inventory_read
-        if "fbref_table_inventory" in sql:
+        if "fbref_standings" in sql:
             inventory_read = True
-            return [{"target_id": "season'\\{cutoff}", "content_hash": "hash"}] * 2
+            return [{"target_id": "season'\\{cutoff}"}] * 2
         return []
     def pg(sql):
         if "jsonb_build_object(\n 'competitions'" in sql:
             return {k: data[k] for k in ("competitions", "seasons", "schedule_health")}
         if "AS scope_summary_ready" in sql:
             assert inventory_read
-            assert sql.count("season''" + "\\" * 4 + "{cutoff}") == 1
+            assert sql.count("season''" + "\\" * 4 + "{cutoff}") == 2
             assert '"competition_id": "9", "season_id": "2026-2027"' in sql
             return deepcopy(aggregate)
         if "jsonb_object_agg(reason,n)" in sql:
@@ -777,7 +777,7 @@ def test_1805_inventory_failure_is_isolated_and_aggregate_still_read():
             return {k: data[k] for k in ("competitions", "seasons")}
         return aggregate if "AS scope_summary_ready" in sql else []
     def trino(sql):
-        if "fbref_table_inventory" in sql:
+        if "fbref_standings" in sql:
             raise RuntimeError("private credentials")
         return []
     collected = collect_snapshot(pg, trino, day=DAY, as_of=AS_OF, mapping=MAP)

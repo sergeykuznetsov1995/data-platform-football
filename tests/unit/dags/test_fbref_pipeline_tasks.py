@@ -737,6 +737,7 @@ def test_production_readiness_combines_alert_env_and_runtime_limits(monkeypatch)
 def test_raw_baseline_is_persistent_idempotent_and_never_overwritten(
     monkeypatch, tmp_path
 ):
+    monkeypatch.setenv("FBREF_FULL_BUCKET_RAW_AUDIT", "1")
     monkeypatch.setenv(
         fbref_pipeline_tasks.FBREF_ACCEPTANCE_OUTPUT_ROOT_ENV,
         str(tmp_path / "acceptance"),
@@ -795,6 +796,7 @@ def test_raw_baseline_is_persistent_idempotent_and_never_overwritten(
 def test_airflow_raw_audit_is_a_persisted_publication_gate(
     monkeypatch, tmp_path, run_type
 ):
+    monkeypatch.setenv("FBREF_FULL_BUCKET_RAW_AUDIT", "1")
     monkeypatch.setenv(
         fbref_pipeline_tasks.FBREF_ACCEPTANCE_OUTPUT_ROOT_ENV,
         str(tmp_path / "acceptance"),
@@ -5052,3 +5054,144 @@ def test_fbref_pipeline_close_and_task_wrappers_close_trino_managers(monkeypatch
             run_type="current",
         )
     assert closed["count"] == 1
+
+
+@pytest.mark.unit
+def test_history_controller_advisory_freshness_skips_heavy_get_run_summary(monkeypatch):
+    control = MagicMock()
+    control.get_run.return_value = {
+        "metadata": {
+            "execution_mode": "history_nonpublishing",
+            "publication_eligible": False,
+        }
+    }
+    control.get_run_summary.side_effect = AssertionError(
+        "advisory history check must not call get_run_summary"
+    )
+    monkeypatch.setattr(
+        fbref_pipeline_tasks, "_control_store", MagicMock(return_value=control)
+    )
+    res = fbref_pipeline_tasks.validate_fbref_current_scope_freshness(
+        airflow_run_id="scheduled__2026-12-30T14:30:00+00:00",
+        dag_id="dag_fbref_history_controller",
+        run_type="backfill",
+        enforce=False,
+    )
+    assert res["status"] == "advisory"
+    control.get_run_summary.assert_not_called()
+
+    control.get_run.return_value = {
+        "metadata": {"execution_mode": "backfill", "publication_eligible": True}
+    }
+    with pytest.raises(RuntimeError, match="refused for a publishing run"):
+        fbref_pipeline_tasks.validate_fbref_current_scope_freshness(
+            airflow_run_id="scheduled__2026-12-30T14:30:00+00:00",
+            dag_id="dag_fbref_history_controller",
+            run_type="backfill",
+            enforce=False,
+        )
+
+
+@pytest.mark.unit
+def test_current_live_waves_pass_parse_group_pages_matching_shard_size(monkeypatch):
+    captured = {}
+
+    class Process:
+        pid = 1234
+        returncode = 0
+
+        def communicate(self, *, timeout=None):
+            return (
+                'FBREF_LIVE_WAVES_RESULT:{"batches": 1, "frontier_closed": true}\n',
+                "",
+            )
+
+    monkeypatch.setattr(
+        fbref_pipeline_tasks.subprocess,
+        "Popen",
+        lambda command, **_kwargs: captured.update(command=command) or Process(),
+    )
+    monkeypatch.setattr(
+        fbref_pipeline_tasks,
+        "_process_group_exists",
+        lambda _pgid: False,
+    )
+    fbref_pipeline_tasks.run_fbref_live_waves(
+        airflow_run_id="manual__current_group",
+        dag_id="dag_ingest_fbref",
+        worker_id="current-live",
+        page_kinds=["match"],
+        run_type="current",
+        request_limit=4096,
+        byte_limit_mb=2048,
+        shard_size=25,
+        max_batches=4,
+    )
+    cmd = captured["command"]
+    assert cmd[cmd.index("--parse-group-pages") + 1] == "25"
+    assert "--parse-every-n-batches" not in cmd
+
+
+@pytest.mark.unit
+def test_freshness_summary_cache_reused_by_validate_fbref_run(monkeypatch, tmp_path):
+    monkeypatch.setenv(
+        fbref_pipeline_tasks.FBREF_ACCEPTANCE_OUTPUT_ROOT_ENV,
+        str(tmp_path / "acceptance"),
+    )
+    summary = _freshness_summary()
+    summary["updated_at"] = "2026-12-31T10:00:00+00:00"
+    summary["target_counts"] = {"succeeded": 5}
+    control = MagicMock()
+    control.get_run_summary.return_value = summary
+    control.get_run.return_value = {
+        "status": "running",
+        "updated_at": "2026-12-31T10:00:00+00:00",
+    }
+    monkeypatch.setattr(
+        fbref_pipeline_tasks, "_control_store", MagicMock(return_value=control)
+    )
+
+    fbref_pipeline_tasks.validate_fbref_current_scope_freshness(
+        airflow_run_id="manual__cache_reuse",
+        dag_id="dag_ingest_fbref",
+        run_type="current",
+    )
+    fake_pipeline = MagicMock()
+    fake_pipeline.validate_and_finish.return_value = {"status": "succeeded"}
+    monkeypatch.setattr(fbref_pipeline_tasks, "_pipeline", lambda: fake_pipeline)
+    fbref_pipeline_tasks.validate_fbref_run(
+        airflow_run_id="manual__cache_reuse",
+        dag_id="dag_ingest_fbref",
+    )
+    assert control.get_run_summary.call_count == 1
+    assert fake_pipeline.validate_and_finish.call_args.kwargs["_preloaded_summary"] == summary
+
+
+@pytest.mark.unit
+def test_prepare_history_campaign_skips_schedule_recovery_during_cooldown(
+    monkeypatch, tmp_path
+):
+    from scrapers.fbref.history import HistoryCampaign
+
+    monkeypatch.setenv(
+        fbref_pipeline_tasks.FBREF_ACCEPTANCE_OUTPUT_ROOT_ENV,
+        str(tmp_path / "acceptance"),
+    )
+    control = MagicMock()
+    pipeline = MagicMock()
+    pipeline.recover_all_schedule_discovery.return_value = {"results": []}
+    monkeypatch.setattr(fbref_pipeline_tasks, "_control_store", lambda: control)
+    monkeypatch.setattr(fbref_pipeline_tasks, "_pipeline", lambda: pipeline)
+    monkeypatch.setattr(HistoryCampaign, "reconcile", lambda self: {})
+    monkeypatch.setattr(HistoryCampaign, "select", lambda self, _run_id: [])
+    monkeypatch.setattr(HistoryCampaign, "summary", lambda self: {"campaign_id": "saved"})
+
+    first = fbref_pipeline_tasks.prepare_fbref_history_campaign(
+        airflow_run_id="manual__h1", dag_id="dag_fbref_history_controller"
+    )
+    second = fbref_pipeline_tasks.prepare_fbref_history_campaign(
+        airflow_run_id="manual__h2", dag_id="dag_fbref_history_controller"
+    )
+    assert pipeline.recover_all_schedule_discovery.call_count == 1
+    assert first["schedule_recovery"] == {"results": []}
+    assert second["schedule_recovery"] == {"skipped": True, "reason": "cooldown"}
