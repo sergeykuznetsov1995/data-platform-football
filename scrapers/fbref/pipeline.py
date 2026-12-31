@@ -3313,9 +3313,11 @@ class FBrefPipeline:
                     # Durable descendants, rather than a root refetch, advance this season.
                     continue
                 if existing and existing.get("state") == "quarantined" and (
-                    existing.get("last_error_class") == "RedirectUnresolved"
+                    existing.get("last_error_class")
+                    in {"RedirectUnresolved", "ParseContractQuarantined"}
                 ):
-                    # Parked on 301/308 until #1933: not crawlable, never a cohort root.
+                    # Parked on 301/308 (#1933) or terminal source-contract
+                    # retirement: not crawlable, never a cohort root.
                     continue
             base = frontier_target(target, historical=True)
             self.control.upsert_frontier_target(
