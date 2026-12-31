@@ -254,6 +254,37 @@ exit 0
     assert win.returncode != 0
     assert "daily window" in win.stderr
 
+    # 2b. --apply-sofascore allows inside 13:55-15:35 UTC when dag_ingest_sofascore is paused ('t').
+    _make_stub(
+        bin_dir / "docker",
+        """
+if [ "$1" = "inspect" ]; then
+  if [[ "$*" == *"PidsLimit"* ]]; then echo "4096"; exit 0; fi
+  if [[ "$*" == *"Health.Status"* ]]; then echo "healthy"; exit 0; fi
+  echo ""
+  exit 0
+fi
+if [ "$1" = "ps" ]; then echo ""; exit 0; fi
+if [ "$1" = "exec" ]; then
+  if [[ "$*" == *"is_paused"* ]]; then echo "t"; exit 0; fi
+  if [[ "$*" == *"psql"* ]]; then echo "0"; exit 0; fi
+  exit 0
+fi
+exit 0
+""",
+    )
+    inflight = legacy_ss / "auto-deliver" / "sofascore-inflight"
+    inflight.write_text("1\n", encoding="utf-8")
+    win_paused = subprocess.run(
+        ["bash", str(WAVE2C_SH), "--apply-sofascore"],
+        env={**base_env, "NOW_UTC_HHMM": "1430"},
+        capture_output=True, text=True,
+    )
+    assert win_paused.returncode != 0
+    assert "daily window" not in win_paused.stderr
+    assert "sofascore-inflight" in win_paused.stderr
+    inflight.unlink()
+
     # 3. --apply-sofascore refuses when sofascore-inflight exists.
     inflight = legacy_ss / "auto-deliver" / "sofascore-inflight"
     inflight.write_text("1\n", encoding="utf-8")
@@ -300,7 +331,18 @@ def test_stage4_wave2c_sofascore_and_fotmob_happy_paths_and_cleanup(tmp_path: Pa
         (legacy_ss / sub).mkdir(parents=True)
     (legacy_ss / "auto-deliver" / "sofascore-auto-deliver.off").write_text("1\n", encoding="utf-8")
     (legacy_ss / "all-men" / "snapshot.json").write_text("{}\n", encoding="utf-8")
+    (legacy_ss / "all-men" / "state.json.tmp-99").write_text("transient\n", encoding="utf-8")
+    (legacy_ss / "all-men" / "template.tmpl").write_text("keep-me\n", encoding="utf-8")
+    (legacy_ss / "artifacts" / sha8 / "workload_policy.json").write_text("{}\n", encoding="utf-8")
+    (new_ss / "artifacts" / sha8).mkdir(parents=True, exist_ok=True)
+    (new_ss / "artifacts" / sha8 / "workload_policy.json").write_text('{"keep":"existing"}\n', encoding="utf-8")
     (legacy_ss / "gateway-state" / "bytes.json").write_text("{}\n", encoding="utf-8")
+    (legacy_ss / "gateway-state-players" / "sofascore_allocations.json.tmp-7-abc").write_text("transient\n", encoding="utf-8")
+    (legacy_ss / "gateway-state-players" / "bytes.json").write_text('{"ok":1}\n', encoding="utf-8")
+    # Pre-seed stale file in new gateway-state to verify update_and_prune removes it.
+    (new_ss / "gateway-state").mkdir(parents=True, exist_ok=True)
+    (new_ss / "gateway-state" / "obsolete_compacted.wal").write_text("stale\n", encoding="utf-8")
+    (new_ss / "gateway-state" / "bytes.json.tmp-old").write_text("stale\n", encoding="utf-8")
     pool_src = legacy_ss / "pool.list"
     fb_src = legacy_ss / "fallback.list"
     tg_src = legacy_ss / "tg.cfg"
@@ -446,6 +488,13 @@ exit 0
     assert res_ss.returncode == 0, res_ss.stderr + "\n" + res_ss.stdout
     assert "APPLY_SOFASCORE_RESULT=OK" in res_ss.stdout
     assert (new_ss / "auto-deliver" / "sofascore-auto-deliver.off").exists()
+    assert not (new_ss / "gateway-state-players" / "sofascore_allocations.json.tmp-7-abc").exists()
+    assert not (new_ss / "all-men" / "state.json.tmp-99").exists()
+    assert (new_ss / "all-men" / "template.tmpl").read_text(encoding="utf-8") == "keep-me\n"
+    assert (new_ss / "artifacts" / sha8 / "workload_policy.json").read_text(encoding="utf-8") == '{"keep":"existing"}\n'
+    assert not (new_ss / "gateway-state" / "obsolete_compacted.wal").exists()
+    assert not (new_ss / "gateway-state" / "bytes.json.tmp-old").exists()
+    assert (new_ss / "gateway-state-players" / "bytes.json").read_text(encoding="utf-8") == '{"ok":1}\n'
     assert f"SOFASCORE_RUNTIME_DIR={new_ss}" in ss_cfg.read_text(encoding="utf-8")
     assert f"# SOFASCORE_DEPLOY_LOCK={new_ss}/deploy.lock" in ss_cfg.read_text(encoding="utf-8")
     assert (ss_releases / "current").readlink() == Path(f"release-{sha8}")
