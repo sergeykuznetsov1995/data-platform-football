@@ -371,6 +371,7 @@ sync_tree_live() {
   local src="$1" dst="$2" mode="$3"
   python3 - "$src" "$dst" "$mode" <<'PY'
 import os
+import re
 import shutil
 import stat
 import sys
@@ -381,10 +382,11 @@ if mode not in {"skip_existing", "update_changed", "update_and_prune"}:
 
 pid = os.getpid()
 seq = 0
+_TRANSIENT_RE = re.compile(r"\.tmp(?:[-._0-9]|$)")
 
 
 def is_transient(name: str) -> bool:
-    return ".tmp" in name or name.endswith("~") or name.startswith(".w2csync-")
+    return bool(_TRANSIENT_RE.search(name)) or name.endswith("~") or name.startswith(".w2csync-")
 
 
 def safe_chown(path: str, uid: int, gid: int, *, follow_symlinks: bool = True) -> None:
@@ -394,7 +396,7 @@ def safe_chown(path: str, uid: int, gid: int, *, follow_symlinks: bool = True) -
         pass
 
 
-def copy_file_atomic(src_path: str, dst_path: str, src_st: os.stat_result) -> None:
+def copy_file_atomic(src_path: str, dst_path: str) -> None:
     global seq
     seq += 1
     parent = os.path.dirname(dst_path)
@@ -402,9 +404,10 @@ def copy_file_atomic(src_path: str, dst_path: str, src_st: os.stat_result) -> No
     try:
         with open(src_path, "rb") as rf, open(tmp_path, "wb") as wf:
             shutil.copyfileobj(rf, wf, length=1024 * 1024)
-        os.chmod(tmp_path, stat.S_IMODE(src_st.st_mode))
-        os.utime(tmp_path, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
-        safe_chown(tmp_path, src_st.st_uid, src_st.st_gid)
+            rf_st = os.fstat(rf.fileno())
+        safe_chown(tmp_path, rf_st.st_uid, rf_st.st_gid)
+        os.chmod(tmp_path, stat.S_IMODE(rf_st.st_mode))
+        os.utime(tmp_path, ns=(rf_st.st_atime_ns, rf_st.st_mtime_ns))
         os.replace(tmp_path, dst_path)
     except FileNotFoundError:
         try:
@@ -453,6 +456,8 @@ def sync_dir(src_dir: str, dst_dir: str) -> None:
                 continue
             try:
                 dst_st = os.lstat(dst_path)
+                if mode == "skip_existing":
+                    continue
                 if stat.S_ISLNK(dst_st.st_mode) and os.readlink(dst_path) == target:
                     continue
                 if stat.S_ISDIR(dst_st.st_mode):
@@ -479,7 +484,9 @@ def sync_dir(src_dir: str, dst_dir: str) -> None:
             need_copy = True
             try:
                 dst_st = os.lstat(dst_path)
-                if stat.S_ISREG(dst_st.st_mode) and (
+                if mode == "skip_existing":
+                    need_copy = False
+                elif stat.S_ISREG(dst_st.st_mode) and (
                     dst_st.st_size == st.st_size and dst_st.st_mtime_ns == st.st_mtime_ns
                 ):
                     need_copy = False
@@ -488,7 +495,7 @@ def sync_dir(src_dir: str, dst_dir: str) -> None:
             except FileNotFoundError:
                 pass
             if need_copy:
-                copy_file_atomic(src_path, dst_path, st)
+                copy_file_atomic(src_path, dst_path)
 
     if mode == "update_and_prune":
         for dst_entry in list(os.scandir(dst_dir)):

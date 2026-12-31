@@ -332,6 +332,10 @@ def test_stage4_wave2c_sofascore_and_fotmob_happy_paths_and_cleanup(tmp_path: Pa
     (legacy_ss / "auto-deliver" / "sofascore-auto-deliver.off").write_text("1\n", encoding="utf-8")
     (legacy_ss / "all-men" / "snapshot.json").write_text("{}\n", encoding="utf-8")
     (legacy_ss / "all-men" / "state.json.tmp-99").write_text("transient\n", encoding="utf-8")
+    (legacy_ss / "all-men" / "template.tmpl").write_text("keep-me\n", encoding="utf-8")
+    (legacy_ss / "artifacts" / sha8 / "workload_policy.json").write_text("{}\n", encoding="utf-8")
+    (new_ss / "artifacts" / sha8).mkdir(parents=True, exist_ok=True)
+    (new_ss / "artifacts" / sha8 / "workload_policy.json").write_text('{"keep":"existing"}\n', encoding="utf-8")
     (legacy_ss / "gateway-state" / "bytes.json").write_text("{}\n", encoding="utf-8")
     (legacy_ss / "gateway-state-players" / "sofascore_allocations.json.tmp-7-abc").write_text("transient\n", encoding="utf-8")
     (legacy_ss / "gateway-state-players" / "bytes.json").write_text('{"ok":1}\n', encoding="utf-8")
@@ -486,6 +490,8 @@ exit 0
     assert (new_ss / "auto-deliver" / "sofascore-auto-deliver.off").exists()
     assert not (new_ss / "gateway-state-players" / "sofascore_allocations.json.tmp-7-abc").exists()
     assert not (new_ss / "all-men" / "state.json.tmp-99").exists()
+    assert (new_ss / "all-men" / "template.tmpl").read_text(encoding="utf-8") == "keep-me\n"
+    assert (new_ss / "artifacts" / sha8 / "workload_policy.json").read_text(encoding="utf-8") == '{"keep":"existing"}\n'
     assert not (new_ss / "gateway-state" / "obsolete_compacted.wal").exists()
     assert not (new_ss / "gateway-state" / "bytes.json.tmp-old").exists()
     assert (new_ss / "gateway-state-players" / "bytes.json").read_text(encoding="utf-8") == '{"ok":1}\n'
