@@ -135,6 +135,7 @@ def _merge_p2_cache_parquet(
     curr_p2_dir: Path,
     merged_dir: Path,
     exclude_female_scope: bool = True,
+    spill_dir: Path | None = None,
 ) -> Path:
     """Merge rolling P2 profile & lineup attributes without mutating ``prev_cache_dir``.
 
@@ -154,8 +155,16 @@ def _merge_p2_cache_parquet(
         if exclude_female_scope
         else ""
     )
+    tmp_spill_base = spill_dir if spill_dir is not None else merged_dir
+    tmp_spill_dir = tmp_spill_base / f".p2_merge_spill_{os.getpid()}"
+    tmp_spill_dir.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(":memory:")
     try:
+        con.execute("SET memory_limit = '1GB'")
+        con.execute("SET threads = 2")
+        con.execute("SET preserve_insertion_order = false")
+        safe_spill = str(tmp_spill_dir).replace("'", "''")
+        con.execute(f"SET temp_directory = '{safe_spill}'")
         # 1. player_profiles.parquet deduped by (source_system, source_player_id), preferring latest row.
         prof_sources: list[str] = []
         if prev_cache_dir is not None and (prev_cache_dir / "player_profiles.parquet").is_file():
@@ -228,6 +237,7 @@ def _merge_p2_cache_parquet(
             )
     finally:
         con.close()
+        shutil.rmtree(tmp_spill_dir, ignore_errors=True)
     return merged_dir
 
 
@@ -476,8 +486,8 @@ def build_incremental_resolve_fn(
                     had_existing_players=had_existing_players,
                     config=cfg,
                 )
-                del comps, seasons, teams, matches
-                gc.collect()
+                del comps, seasons, teams, matches, p1_res
+                store.trim_memory()
             else:
                 summary.stages["p1"] = {"skipped": True, "reason": "empty_backbone_slice"}
                 touched_matches, touched_teams = (None, None) if summary.full_window_run else (set(), set())
@@ -516,12 +526,14 @@ def build_incremental_resolve_fn(
                 curr_p2_dir=p2_dir,
                 merged_dir=merged_candidate,
                 exclude_female_scope=cfg.exclude_female_scope,
+                spill_dir=spill_dir,
             )
             if summary_holder is not None:
                 summary_holder["p2_merged_dir"] = str(merged_candidate)
             if (p2_enrich_dir / "player_profiles.parquet").is_file():
                 p2_profiles = load_player_profiles(p2_enrich_dir)
 
+        store.trim_memory()
         p2_resolve_dir = p2_enrich_dir if (algo_upgraded and (p2_enrich_dir / "lineups.parquet").is_file()) else p2_dir
         lineups_path = p2_resolve_dir / "lineups.parquet"
         if _parquet_row_count(lineups_path) > 0:
@@ -550,7 +562,8 @@ def build_incremental_resolve_fn(
                 "wall_seconds": p2_res.wall_seconds,
                 "used_merged_cache": bool(p2_resolve_dir == p2_enrich_dir and algo_upgraded),
             }
-            gc.collect()
+            del p2_res
+            store.trim_memory()
         else:
             summary.stages["p2"] = {"skipped": True, "reason": "no_lineup_rows"}
 
@@ -587,8 +600,8 @@ def build_incremental_resolve_fn(
                     "matches_linked": ce_res.matches_linked_to_canonical,
                     "wall_seconds": ce_res.wall_seconds,
                 }
-                del ce_clubs, ce_matches
-                gc.collect()
+                del ce_clubs, ce_matches, ce_res
+                store.trim_memory()
         else:
             summary.stages["p3_clubelo"] = {"skipped": True}
 
@@ -603,6 +616,7 @@ def build_incremental_resolve_fn(
             )
             if sel_players:
                 canon_clusters = build_canon_player_clusters_from_slice(store, p2_enrich_dir, heights)
+                store.trim_memory()
                 reep_p3 = None
                 if cfg.use_reep_evidence:
                     allowed_refs = {("transfermarkt", str(p.player_id)) for p in sel_players}
@@ -641,15 +655,15 @@ def build_incremental_resolve_fn(
                     "rejected_hard_veto": tm_res.rejected_hard_veto,
                     "wall_seconds": tm_res.wall_seconds,
                 }
-                del canon_clusters
+                del canon_clusters, tm_res
             else:
                 summary.stages["p3_tm"] = {
                     "skipped": True,
                     "reason": "no_new_or_touched_tm_players",
                     "tm_players_total": len(tm_players),
                 }
-            del editions, tm_players, squads, transfers, heights
-            gc.collect()
+            del editions, tm_players, squads, transfers, heights, p2_profiles
+            store.trim_memory()
         else:
             summary.stages["p3_tm"] = {"skipped": True}
 
@@ -744,7 +758,8 @@ def build_incremental_resolve_fn(
                 "invariants_ok": True,
                 "wall_seconds": round(r_res.wall_seconds + m_res.wall_seconds + v_res.wall_seconds, 3),
             }
-            gc.collect()
+            del p4a_data, role_players, r_res, m_res, v_res
+            store.trim_memory()
         else:
             summary.stages["p4a"] = {"skipped": True}
 

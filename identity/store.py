@@ -13,6 +13,7 @@ Implements:
 
 from __future__ import annotations
 
+import gc
 import json
 from collections import defaultdict
 from dataclasses import dataclass
@@ -408,6 +409,21 @@ class IdentityStore:
     def close(self) -> None:
         self._active_keys_index = None
         self.con.close()
+
+    def trim_memory(self) -> None:
+        """Flush dirty pages and evict cached buffer-pool pages on file-backed stores."""
+        if self._buffer is not None or self.db_path == ":memory:":
+            gc.collect()
+            return
+        try:
+            self.con.execute("CHECKPOINT")
+            try:
+                self.con.execute("SET memory_limit = '256MB'")
+            except duckdb.Error:
+                pass
+        finally:
+            self.con.execute(f"SET memory_limit = '{self.memory_limit}'")
+            gc.collect()
 
     def __enter__(self) -> "IdentityStore":
         return self

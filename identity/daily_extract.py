@@ -7,15 +7,17 @@ all joins, matching, and clustering run locally in Python + DuckDB.
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import math
+import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
@@ -456,18 +458,95 @@ def _coerce_arrow_value(val: Any, target_type: pa.DataType) -> Any:
     return val
 
 
+def _iter_id_chunks(ids: Sequence[Any], chunk_size: int = 2400) -> Iterator[list[str]]:
+    """Yield sorted unique non-empty string IDs in bounded chunks."""
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    clean = sorted({str(x).strip() for x in ids if x is not None and str(x).strip()})
+    for i in range(0, len(clean), chunk_size):
+        yield clean[i : i + chunk_size]
+
+
+def _rows_to_arrow_table(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
+    arrays = [
+        pa.array([_coerce_arrow_value(r.get(f.name), f.type) for r in rows], type=f.type)
+        for f in schema
+    ]
+    return pa.Table.from_arrays(arrays, schema=schema)
+
+
+class _StreamingTypedParquetWriter:
+    """Atomic batched Parquet writer keeping Python row heap strictly bounded."""
+
+    def __init__(self, path: Path, schema_key: str, *, batch_size: int = 25_000) -> None:
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+        self.path = path
+        self.schema_key = schema_key
+        self.schema = _EMPTY_SCHEMAS[schema_key]
+        self.batch_size = batch_size
+        self.total_rows = 0
+        self._buf: list[dict[str, Any]] = []
+        self._tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+        self._writer: pq.ParquetWriter | None = None
+
+    def __enter__(self) -> "_StreamingTypedParquetWriter":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self._tmp_path.exists():
+            self._tmp_path.unlink()
+        return self
+
+    def append(self, row: dict[str, Any]) -> None:
+        self._buf.append(row)
+        self.total_rows += 1
+        if len(self._buf) >= self.batch_size:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._buf:
+            return
+        table = _rows_to_arrow_table(self._buf, self.schema)
+        if self._writer is None:
+            self._writer = pq.ParquetWriter(self._tmp_path, self.schema)
+        self._writer.write_table(table)
+        self._buf.clear()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is not None:
+            try:
+                if self._writer is not None:
+                    self._writer.close()
+                    self._writer = None
+            finally:
+                if self._tmp_path.exists():
+                    self._tmp_path.unlink()
+            return
+        try:
+            self.flush()
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
+                os.replace(self._tmp_path, self.path)
+            else:
+                _write_typed_parquet([], self.path, self.schema_key)
+        except Exception:
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
+            if self._tmp_path.exists():
+                self._tmp_path.unlink()
+            raise
+
+
 def _write_typed_parquet(rows: list[dict[str, Any]], path: Path, schema_key: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     schema = _EMPTY_SCHEMAS.get(schema_key)
     if schema is not None:
         if not rows:
             arrays = [pa.nulls(0, type=f.type) for f in schema]
+            pq.write_table(pa.Table.from_arrays(arrays, schema=schema), path)
         else:
-            arrays = [
-                pa.array([_coerce_arrow_value(r.get(f.name), f.type) for r in rows], type=f.type)
-                for f in schema
-            ]
-        pq.write_table(pa.Table.from_arrays(arrays, schema=schema), path)
+            pq.write_table(_rows_to_arrow_table(rows, schema), path)
         return
     if not rows:
         pq.write_table(pa.table({}), path)
@@ -1286,7 +1365,6 @@ def extract_p2_players_live(
         _write_typed_parquet([], out_dir / "player_profiles.parquet", "player_profiles")
         return {"lineup_slots": 0, "player_profiles": 0}
 
-    all_lineups: list[dict[str, Any]] = []
     all_profiles: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _register_profile(src: str, pid: str, name: str, **kw: Any) -> None:
@@ -1327,574 +1405,628 @@ def extract_p2_players_live(
             return mctx["away_team_entity_id"]
         return team_eid_map.get((src, str(raw_tid)))
 
-    # 1. SofaScore
-    ss_seasons = _sql_str_tuple(_validate_tokens(config.sofascore_seasons, "sofascore_seasons"))
-    ss_mids = mids_by_src.get("sofascore", [])
-    if ss_mids:
-        ss_l_rows = client.query_batched(
-            f"""
-            SELECT match_id, team_id, team_side, player_id, player_name, position,
-                   shirt_number, jersey_number, is_starter, is_unused_substitute,
-                   is_substitute, participation_status
-            FROM iceberg.silver.sofascore_match_lineups
-            WHERE bronze_season IN {ss_seasons}
-              AND match_id IN {{in_list}}
-            """,
-            ss_mids,
-            ["mid", "tid", "side", "pid", "pname", "pos", "shirt", "jersey", "starter", "unused", "issub", "pstatus"],
-            is_int=True,
-        )
-        ss_s_rows = client.query_batched(
-            f"""
-            SELECT match_id, player_id, minutes_played, goals, goal_assist, own_goals
-            FROM iceberg.silver.sofascore_match_player_stats
-            WHERE bronze_season IN {ss_seasons}
-              AND match_id IN {{in_list}}
-            """,
-            ss_mids,
-            ["mid", "pid", "mins", "goals", "assists", "og"],
-            is_int=True,
-        )
-        ss_i_rows = client.query_batched(
-            f"""
-            SELECT match_id, incident_type, minute, player_id, player_in_id, player_out_id, assist1_id
-            FROM iceberg.silver.sofascore_match_incidents
-            WHERE bronze_season IN {ss_seasons}
-              AND match_id IN {{in_list}}
-            """,
-            ss_mids,
-            ["mid", "itype", "min", "pid", "pin", "pout", "aid"],
-            is_int=True,
-        )
-        ss_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
-        for r in ss_s_rows:
-            b = ss_ev[(str(r["mid"]), str(r["pid"]))]
-            b["minutes_played"] = _safe_int(r["mins"])
-            b["goals"] = _safe_int(r["goals"]) or 0
-            b["assists"] = _safe_int(r["assists"]) or 0
-            b["own_goals"] = _safe_int(r["og"]) or 0
-        for r in ss_i_rows:
-            it = str(r["itype"] or "").lower()
-            mn = _safe_int(r["min"])
-            if it == "substitution":
-                if r["pin"]:
-                    ss_ev[(str(r["mid"]), str(r["pin"]))]["sub_in_minute"] = mn
-                if r["pout"]:
-                    ss_ev[(str(r["mid"]), str(r["pout"]))]["sub_out_minute"] = mn
-            elif it == "goal":
-                if r["pid"] and mn is not None:
-                    ss_ev[(str(r["mid"]), str(r["pid"]))]["goal_minutes"].append(mn)
-                if r["aid"] and mn is not None:
-                    ss_ev[(str(r["mid"]), str(r["aid"]))]["assist_minutes"].append(mn)
-            elif it == "card":
-                if r["pid"] and mn is not None:
-                    ss_ev[(str(r["mid"]), str(r["pid"]))]["card_minutes"].append(mn)
-
-        ss_pids = sorted({str(r["pid"]) for r in ss_l_rows if r["pid"] and str(r["pid"]) != "0"})
-        ss_p_rows = client.query_batched(
-            """
-            SELECT player_id, player_name, date_of_birth, gender, country_alpha3, country_alpha2
-            FROM iceberg.silver.sofascore_player_profiles
-            WHERE player_id IN {in_list}
-            """,
-            ss_pids,
-            ["pid", "pname", "dob", "gender", "c3", "c2"],
-            is_int=True,
-            batch_size=1500,
-        ) if ss_pids else []
-        ss_prof_map: dict[str, dict[str, Any]] = {}
-        for r in ss_p_rows:
-            pid = str(r["pid"])
-            prev = ss_prof_map.get(pid)
-            dob = str(r["dob"])[:10] if r["dob"] else None
-            gender = "male" if str(r["gender"] or "").upper() == "M" else ("female" if str(r["gender"] or "").upper() == "F" else None)
-            cc = r["c3"] or r["c2"]
-            if prev is None or (not prev["dob"] and dob):
-                ss_prof_map[pid] = {"name": r["pname"], "dob": dob, "gender": gender, "nat": cc}
-            _register_profile(
-                "sofascore", pid, str(r["pname"] or ""),
-                dob=dob, dob_source_field=("sofascore.date_of_birth" if dob else None),
-                nationality_raw=cc, gender=gender,
-            )
-
-        for r in ss_l_rows:
-            mid = str(r["mid"])
-            mctx = match_ctx.get(("sofascore", mid))
-            if not mctx:
-                continue
-            pid = str(r["pid"]) if r["pid"] and str(r["pid"]) != "0" else None
-            side = _norm_side(r["side"])
-            ev = ss_ev.get((mid, pid or ""), _build_event_bucket())
-            pr = ss_prof_map.get(pid or "", {})
-            ctid = _canon_team_for_slot("sofascore", str(r["tid"] or ""), side, mctx)
-            all_lineups.append({
-                "source_system": "sofascore", "source_match_id": mid,
-                "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
-                "source_team_id": str(r["tid"] or ""), "canonical_team_id": ctid, "team_side": side,
-                "source_player_id": pid, "local_player_key": None,
-                "player_name": str(r["pname"] or pr.get("name") or ""), "opta_id": None,
-                "shirt_number": _safe_int(r["shirt"]) or _safe_int(r["jersey"]),
-                "position_raw": r["pos"], "position_group": normalize_position_group("sofascore", r["pos"]),
-                "is_starter": _to_bool(r["starter"]) if r["starter"] is not None else None,
-                "is_unused_sub": _to_bool(r["unused"]) if r["unused"] is not None else None,
-                "sub_in_minute": ev["sub_in_minute"], "sub_out_minute": ev["sub_out_minute"],
-                "minutes_played": ev["minutes_played"], "goals": ev["goals"], "assists": ev["assists"],
-                "own_goals": ev["own_goals"], "yellow_cards": 0, "red_cards": 0,
-                "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
-                "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
-                "assist_minutes_json": json.dumps(sorted(ev["assist_minutes"])),
-                "dob": pr.get("dob"), "dob_source_field": ("sofascore.date_of_birth" if pr.get("dob") else None),
-                "birth_year": None, "age": None, "nationality_raw": pr.get("nat"),
-                "gender": pr.get("gender") or mctx["gender"], "age_group": None,
-                "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
-                "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
-                "match_date_utc": mctx["match_date_utc"],
-            })
-
-    # 2. FotMob
-    fm_mids = mids_by_src.get("fotmob", [])
-    if fm_mids:
-        fm_l_rows = client.query_batched(
-            """
-            SELECT match_id, team_id, side, player_id, local_player_key, opta_id,
-                   player_name, shirt_number, position_id, usual_playing_position_id,
-                   lineup_role, age, country_code, sub_in_minute, sub_out_minute
-            FROM iceberg.silver.fotmob_match_lineups
-            WHERE match_id IN {in_list}
-            """,
-            fm_mids,
-            ["mid", "tid", "side", "pid", "lkey", "opta", "pname", "shirt", "posid", "uposid", "role", "age", "cc", "subin", "subout"],
-            is_int=True,
-        )
-        fm_e_rows = client.query_batched(
-            """
-            SELECT match_id, event_type, minute, player_id, assist_player_id, card
-            FROM iceberg.silver.fotmob_match_events
-            WHERE match_id IN {in_list}
-            """,
-            fm_mids,
-            ["mid", "etype", "min", "pid", "aid", "card"],
-            is_int=True,
-        )
-        fm_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
-        for r in fm_e_rows:
-            et = str(r["etype"] or "").lower()
-            mn = _safe_int(r["min"])
-            pid = str(r["pid"]) if r["pid"] else ""
-            if "goal" in et and pid and mn is not None:
-                b = fm_ev[(str(r["mid"]), pid)]
-                b["goals"] += 1
-                b["goal_minutes"].append(mn)
-                if r["aid"] and mn is not None:
-                    ba = fm_ev[(str(r["mid"]), str(r["aid"]))]
-                    ba["assists"] += 1
-                    ba["assist_minutes"].append(mn)
-            elif ("card" in et or r["card"]) and pid and mn is not None:
-                fm_ev[(str(r["mid"]), pid)]["card_minutes"].append(mn)
-
-        fm_pids = sorted({str(r["pid"]) for r in fm_l_rows if r["pid"] and str(r["pid"]) not in ("", "0")})
-        fm_p_rows = client.query_batched(
-            """
-            SELECT player_id, player_name, birth_date, gender, country_code
-            FROM iceberg.silver.fotmob_players
-            WHERE player_id IN {in_list}
-            """,
-            fm_pids,
-            ["pid", "pname", "dob", "gender", "cc"],
-            is_int=True,
-            batch_size=1500,
-        ) if fm_pids else []
-        fm_prof_map: dict[str, dict[str, Any]] = {}
-        for r in fm_p_rows:
-            pid = str(r["pid"])
-            dob = str(r["dob"])[:10] if r["dob"] else None
-            gender = str(r["gender"] or "").lower() or None
-            if gender not in ("male", "female"):
-                gender = None
-            fm_prof_map[pid] = {"name": r["pname"], "dob": dob, "gender": gender, "nat": r["cc"]}
-            _register_profile(
-                "fotmob", pid, str(r["pname"] or ""),
-                dob=dob, dob_source_field=("fotmob.birth_date" if dob else None),
-                nationality_raw=r["cc"], gender=gender,
-            )
-
-        for r in fm_l_rows:
-            mid = str(r["mid"])
-            mctx = match_ctx.get(("fotmob", mid))
-            if not mctx:
-                continue
-            raw_pid = str(r["pid"] or "").strip()
-            pid = raw_pid if (raw_pid and raw_pid != "0") else None
-            side = _norm_side(r["side"])
-            ev = fm_ev.get((mid, pid or ""), _build_event_bucket())
-            pr = fm_prof_map.get(pid or "", {})
-            role_l = str(r["role"] or "").lower()
-            is_starter = True if "starter" in role_l else (False if role_l else None)
-            pos_g = normalize_position_group("fotmob", r["posid"], usual_position_id=_safe_int(r["uposid"]))
-            opta = str(r["opta"]).strip() if r["opta"] else None
-            if pid and opta:
-                _register_profile("fotmob", pid, str(r["pname"] or ""), opta_id=opta)
-            ctid = _canon_team_for_slot("fotmob", str(r["tid"] or ""), side, mctx)
-            all_lineups.append({
-                "source_system": "fotmob", "source_match_id": mid,
-                "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
-                "source_team_id": str(r["tid"] or ""), "canonical_team_id": ctid, "team_side": side,
-                "source_player_id": pid, "local_player_key": str(r["lkey"] or "") or None,
-                "player_name": str(r["pname"] or pr.get("name") or ""), "opta_id": opta,
-                "shirt_number": _safe_int(r["shirt"]), "position_raw": str(r["posid"] or ""),
-                "position_group": pos_g, "is_starter": is_starter, "is_unused_sub": None,
-                "sub_in_minute": _safe_int(r["subin"]), "sub_out_minute": _safe_int(r["subout"]),
-                "minutes_played": None, "goals": ev["goals"], "assists": ev["assists"],
-                "own_goals": ev["own_goals"], "yellow_cards": 0, "red_cards": 0,
-                "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
-                "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
-                "assist_minutes_json": json.dumps(sorted(ev["assist_minutes"])),
-                "dob": pr.get("dob"), "dob_source_field": ("fotmob.birth_date" if pr.get("dob") else None),
-                "birth_year": None, "age": _safe_int(r["age"]),
-                "nationality_raw": r["cc"] or pr.get("nat"),
-                "gender": pr.get("gender") or mctx["gender"], "age_group": None,
-                "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
-                "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
-                "match_date_utc": mctx["match_date_utc"],
-            })
-
-    # 3. WhoScored
-    ws_mids = mids_by_src.get("whoscored", [])
-    if ws_mids:
-        ws_l_rows = client.query_batched(
-            """
-            SELECT game_id, team_id, side, player_id, player_name, player_position,
-                   shirt_no, is_starter, subbed_in_expanded_minute, subbed_out_expanded_minute,
-                   minutes_played, age
-            FROM iceberg.silver.whoscored_match_lineups
-            WHERE game_id IN {in_list}
-            """,
-            ws_mids,
-            ["mid", "tid", "side", "pid", "pname", "pos", "shirt", "starter", "subin", "subout", "mins", "age"],
-            is_int=True,
-        )
-        ws_i_rows = client.query_batched(
-            """
-            SELECT game_id, incident_type, incident_minute, expanded_minute, player_id
-            FROM iceberg.silver.whoscored_match_incidents
-            WHERE game_id IN {in_list}
-            """,
-            ws_mids,
-            ["mid", "itype", "imin", "emin", "pid"],
-            is_int=True,
-        )
-        ws_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
-        for r in ws_i_rows:
-            it = str(r["itype"] or "").lower()
-            mn = _safe_int(r["imin"]) if r["imin"] is not None else _safe_int(r["emin"])
-            pid = str(r["pid"]) if r["pid"] else ""
-            if not pid or mn is None:
-                continue
-            if "goal" in it:
-                ws_ev[(str(r["mid"]), pid)]["goals"] += 1
-                ws_ev[(str(r["mid"]), pid)]["goal_minutes"].append(mn)
-            elif "card" in it:
-                ws_ev[(str(r["mid"]), pid)]["card_minutes"].append(mn)
-
-        ws_pids = sorted({str(r["pid"]) for r in ws_l_rows if r["pid"] and str(r["pid"]) != "0"})
-        ws_p_rows = client.query_batched(
-            """
-            SELECT player_id, player_name, date_of_birth, country_code, nationality
-            FROM iceberg.silver.whoscored_player_profiles
-            WHERE player_id IN {in_list}
-            """,
-            ws_pids,
-            ["pid", "pname", "dob", "cc", "nat"],
-            is_int=True,
-            batch_size=1500,
-        ) if ws_pids else []
-        ws_prof_map: dict[str, dict[str, Any]] = {}
-        for r in ws_p_rows:
-            pid = str(r["pid"])
-            dob = str(r["dob"])[:10] if r["dob"] else None
-            cc = r["cc"] or r["nat"]
-            ws_prof_map[pid] = {"name": r["pname"], "dob": dob, "nat": cc}
-            _register_profile(
-                "whoscored", pid, str(r["pname"] or ""),
-                dob=dob, dob_source_field=("whoscored.date_of_birth" if dob else None),
-                nationality_raw=cc,
-            )
-
-        for r in ws_l_rows:
-            mid = str(r["mid"])
-            mctx = match_ctx.get(("whoscored", mid))
-            if not mctx:
-                continue
-            pid = str(r["pid"]) if r["pid"] and str(r["pid"]) != "0" else None
-            side = _norm_side(r["side"])
-            ev = ws_ev.get((mid, pid or ""), _build_event_bucket())
-            pr = ws_prof_map.get(pid or "", {})
-            ctid = _canon_team_for_slot("whoscored", str(r["tid"] or ""), side, mctx)
-            all_lineups.append({
-                "source_system": "whoscored", "source_match_id": mid,
-                "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
-                "source_team_id": str(r["tid"] or ""), "canonical_team_id": ctid, "team_side": side,
-                "source_player_id": pid, "local_player_key": None,
-                "player_name": str(r["pname"] or pr.get("name") or ""), "opta_id": None,
-                "shirt_number": _safe_int(r["shirt"]), "position_raw": r["pos"],
-                "position_group": normalize_position_group("whoscored", r["pos"]),
-                "is_starter": _to_bool(r["starter"]) if r["starter"] is not None else None,
-                "is_unused_sub": None,
-                "sub_in_minute": _safe_int(r["subin"]), "sub_out_minute": _safe_int(r["subout"]),
-                "minutes_played": _safe_int(r["mins"]), "goals": ev["goals"],
-                "assists": 0, "own_goals": 0, "yellow_cards": 0, "red_cards": 0,
-                "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
-                "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
-                "assist_minutes_json": json.dumps([]),
-                "dob": pr.get("dob"), "dob_source_field": ("whoscored.date_of_birth" if pr.get("dob") else None),
-                "birth_year": None, "age": _safe_int(r["age"]),
-                "nationality_raw": pr.get("nat"), "gender": mctx["gender"], "age_group": None,
-                "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
-                "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
-                "match_date_utc": mctx["match_date_utc"],
-            })
-
-    # 4. ESPN
-    es_years = _sql_int_tuple(config.espn_season_years)
-    es_mids = mids_by_src.get("espn", [])
-    if es_mids:
-        es_l_rows = client.query_batched(
-            f"""
-            SELECT event_id, team_id, side, athlete_id, player_name, jersey_number,
-                   position, starter, subbed_in, subbed_out, sub_in_minute, sub_out_minute,
-                   total_goals, goal_assists, own_goals, yellow_cards, red_cards
-            FROM iceberg.silver.espn_match_lineups
-            WHERE season_year IN {es_years}
-              AND event_id IN {{in_list}}
-            """,
-            es_mids,
-            ["mid", "tid", "side", "pid", "pname", "shirt", "pos", "starter", "subin_f", "subout_f", "subin", "subout", "goals", "assists", "og", "yc", "rc"],
-            is_int=True,
-        )
-        es_e_rows = client.query_batched(
-            f"""
-            SELECT event_id, minute, primary_athlete_id, secondary_athlete_id,
-                   scoring_play, red_card, yellow_card
-            FROM iceberg.silver.espn_match_events
-            WHERE season_year IN {es_years}
-              AND event_id IN {{in_list}}
-              AND (scoring_play = true OR red_card = true OR yellow_card = true)
-            """,
-            es_mids,
-            ["mid", "min", "pid", "aid", "goal", "rc", "yc"],
-            is_int=True,
-        )
-        es_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
-        for r in es_e_rows:
-            mn = _safe_int(r["min"])
-            pid = str(r["pid"]) if r["pid"] else ""
-            if not pid or mn is None:
-                continue
-            if _to_bool(r["goal"]):
-                es_ev[(str(r["mid"]), pid)]["goal_minutes"].append(mn)
-                if r["aid"]:
-                    es_ev[(str(r["mid"]), str(r["aid"]))]["assist_minutes"].append(mn)
-            if _to_bool(r["yc"]) or _to_bool(r["rc"]):
-                es_ev[(str(r["mid"]), pid)]["card_minutes"].append(mn)
-
-        for r in es_l_rows:
-            mid = str(r["mid"])
-            mctx = match_ctx.get(("espn", mid))
-            if not mctx:
-                continue
-            pid = str(r["pid"]) if r["pid"] and str(r["pid"]) != "0" else None
-            side = _norm_side(r["side"])
-            ev = es_ev.get((mid, pid or ""), _build_event_bucket())
-            if pid:
-                _register_profile("espn", pid, str(r["pname"] or ""))
-            ctid = _canon_team_for_slot("espn", str(r["tid"] or ""), side, mctx)
-            all_lineups.append({
-                "source_system": "espn", "source_match_id": mid,
-                "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
-                "source_team_id": str(r["tid"] or ""), "canonical_team_id": ctid, "team_side": side,
-                "source_player_id": pid, "local_player_key": None,
-                "player_name": str(r["pname"] or ""), "opta_id": None,
-                "shirt_number": _safe_int(r["shirt"]), "position_raw": r["pos"],
-                "position_group": normalize_position_group("espn", r["pos"]),
-                "is_starter": _to_bool(r["starter"]) if r["starter"] is not None else None,
-                "is_unused_sub": None,
-                "sub_in_minute": _safe_int(r["subin"]), "sub_out_minute": _safe_int(r["subout"]),
-                "minutes_played": None,
-                "goals": _safe_int(r["goals"]) or 0, "assists": _safe_int(r["assists"]) or 0,
-                "own_goals": _safe_int(r["og"]) or 0,
-                "yellow_cards": _safe_int(r["yc"]) or 0, "red_cards": _safe_int(r["rc"]) or 0,
-                "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
-                "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
-                "assist_minutes_json": json.dumps(sorted(ev["assist_minutes"])),
-                "dob": None, "dob_source_field": None, "birth_year": None, "age": None,
-                "nationality_raw": None, "gender": mctx["gender"], "age_group": None,
-                "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
-                "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
-                "match_date_utc": mctx["match_date_utc"],
-            })
-
-    # 5. FBref
-    fb_mids = mids_by_src.get("fbref", [])
-    if fb_mids:
-        fb_l_rows = client.query_batched(
-            """
-            SELECT match_id, team, player_key, player_id, player_name, is_starter, position, shirt_number
-            FROM iceberg.silver.fbref_match_lineups
-            WHERE match_id IN {in_list}
-            """,
-            fb_mids,
-            ["mid", "team", "pkey", "pid", "pname", "starter", "pos", "shirt"],
-            is_int=False,
-        )
-        fb_s_rows = client.query_batched(
-            """
-            SELECT match_id, team_side, player_id, player_key, nation_code, minutes, goals, assists, yellow_cards, red_cards, own_goals
-            FROM iceberg.silver.fbref_match_player_stats
-            WHERE match_id IN {in_list}
-            """,
-            fb_mids,
-            ["mid", "side", "pid", "pkey", "nat", "mins", "goals", "assists", "yc", "rc", "og"],
-            is_int=False,
-        )
-        fb_e_rows = client.query_batched(
-            """
-            SELECT match_id, minute, event_type, player_id, secondary_player_id
-            FROM iceberg.silver.fbref_match_events
-            WHERE match_id IN {in_list}
-            """,
-            fb_mids,
-            ["mid", "min", "etype", "pid", "sid"],
-            is_int=False,
-        )
-        fb_stats_map: dict[tuple[str, str], dict[str, Any]] = {}
-        fb_team_side_map: dict[tuple[str, str], str] = {}
-        for r in fb_s_rows:
-            mid = str(r["mid"])
-            key = str(r["pid"] or r["pkey"] or "")
-            side = _norm_side(r["side"])
-            if key:
-                fb_stats_map[(mid, key)] = r
-                if side:
-                    fb_team_side_map[(mid, key)] = side
-        fb_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
-        for r in fb_e_rows:
-            et = str(r["etype"] or "").lower()
-            mn = _safe_int(r["min"])
-            pid = str(r["pid"] or "")
-            if not pid or mn is None:
-                continue
-            if "sub" in et:
-                fb_ev[(str(r["mid"]), pid)]["sub_in_minute"] = mn
-                if r["sid"]:
-                    fb_ev[(str(r["mid"]), str(r["sid"]))]["sub_out_minute"] = mn
-            elif "goal" in et:
-                fb_ev[(str(r["mid"]), pid)]["goal_minutes"].append(mn)
-                if r["sid"]:
-                    fb_ev[(str(r["mid"]), str(r["sid"]))]["assist_minutes"].append(mn)
-            elif "card" in et:
-                fb_ev[(str(r["mid"]), pid)]["card_minutes"].append(mn)
-
-        fb_pids = sorted({str(r["pid"]) for r in fb_l_rows if r["pid"] and str(r["pid"]).strip()})
-        fb_by_rows = client.query_batched(
-            """
-            SELECT DISTINCT player_id, birth_year, nation_code
-            FROM iceberg.silver.fbref_player_season_stats
-            WHERE player_id IN {in_list}
-              AND birth_year IS NOT NULL
-            """,
-            fb_pids,
-            ["pid", "byear", "nat"],
-            is_int=False,
-            batch_size=1200,
-        ) if fb_pids else []
-        fb_by_map: dict[str, dict[str, Any]] = {}
-        for r in fb_by_rows:
-            pid = str(r["pid"])
-            if pid not in fb_by_map:
-                fb_by_map[pid] = {"birth_year": _safe_int(r["byear"]), "nat": r["nat"]}
-            _register_profile(
-                "fbref", pid, "",
-                birth_year=_safe_int(r["byear"]),
-                dob_source_field="fbref.birth_year",
-                nationality_raw=r["nat"],
-            )
-
-        fb_match_names = client.query_batched(
-            """
-            SELECT match_id, home_team, away_team, home_team_id, away_team_id
-            FROM iceberg.silver.fbref_matches
-            WHERE match_id IN {in_list}
-            """,
-            fb_mids,
-            ["mid", "hteam", "ateam", "htid", "atid"],
-            is_int=False,
-        )
-        fb_m_meta = {str(r["mid"]): r for r in fb_match_names}
-
-        for r in fb_l_rows:
-            mid = str(r["mid"])
-            mctx = match_ctx.get(("fbref", mid))
-            if not mctx:
-                continue
-            pid = str(r["pid"]).strip() if r["pid"] and str(r["pid"]).strip() else None
-            pkey = str(r["pkey"] or "").strip() or None
-            stat_key = (mid, pid or pkey or "")
-            st = fb_stats_map.get(stat_key, {})
-            ev = fb_ev.get((mid, pid or ""), _build_event_bucket())
-            mm = fb_m_meta.get(mid, {})
-            team_name = str(r["team"] or "")
-            side = fb_team_side_map.get(stat_key, "")
-            raw_tid = ""
-            if not side:
-                if team_name and team_name == str(mm.get("hteam") or ""):
-                    side = "home"
-                    raw_tid = str(mm.get("htid") or "")
-                elif team_name and team_name == str(mm.get("ateam") or ""):
-                    side = "away"
-                    raw_tid = str(mm.get("atid") or "")
-            else:
-                raw_tid = str(mm.get("htid") if side == "home" else mm.get("atid") or "")
-            bpm = fb_by_map.get(pid or "", {})
-            byear = bpm.get("birth_year")
-            nat = st.get("nat") or bpm.get("nat")
-            if pid:
-                _register_profile(
-                    "fbref", pid, str(r["pname"] or ""),
-                    birth_year=byear,
-                    dob_source_field=("fbref.birth_year" if byear else None),
-                    nationality_raw=nat,
+    with _StreamingTypedParquetWriter(out_dir / "lineups.parquet", "lineups", batch_size=25_000) as lineup_writer:
+        # 1. SofaScore
+        ss_seasons = _sql_str_tuple(_validate_tokens(config.sofascore_seasons, "sofascore_seasons"))
+        ss_mids = mids_by_src.get("sofascore", [])
+        if ss_mids:
+            ss_prof_map: dict[str, dict[str, Any]] = {}
+            ss_queried_pids: set[str] = set()
+            for mid_chunk in _iter_id_chunks(ss_mids, 2400):
+                ss_l_rows = client.query_batched(
+                    f"""
+                    SELECT match_id, team_id, team_side, player_id, player_name, position,
+                           shirt_number, jersey_number, is_starter, is_unused_substitute,
+                           is_substitute, participation_status
+                    FROM iceberg.silver.sofascore_match_lineups
+                    WHERE bronze_season IN {ss_seasons}
+                      AND match_id IN {{in_list}}
+                    """,
+                    mid_chunk,
+                    ["mid", "tid", "side", "pid", "pname", "pos", "shirt", "jersey", "starter", "unused", "issub", "pstatus"],
+                    is_int=True,
                 )
-            ctid = _canon_team_for_slot("fbref", raw_tid, side, mctx)
-            all_lineups.append({
-                "source_system": "fbref", "source_match_id": mid,
-                "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
-                "source_team_id": raw_tid or team_name, "canonical_team_id": ctid, "team_side": side,
-                "source_player_id": pid, "local_player_key": pkey if not pid else None,
-                "player_name": str(r["pname"] or ""), "opta_id": None,
-                "shirt_number": _safe_int(r["shirt"]), "position_raw": r["pos"],
-                "position_group": normalize_position_group("fbref", r["pos"]),
-                "is_starter": _to_bool(r["starter"]) if r["starter"] is not None else None,
-                "is_unused_sub": None,
-                "sub_in_minute": ev["sub_in_minute"], "sub_out_minute": ev["sub_out_minute"],
-                "minutes_played": _safe_int(st.get("mins")),
-                "goals": _safe_int(st.get("goals")) or 0, "assists": _safe_int(st.get("assists")) or 0,
-                "own_goals": _safe_int(st.get("og")) or 0,
-                "yellow_cards": _safe_int(st.get("yc")) or 0, "red_cards": _safe_int(st.get("rc")) or 0,
-                "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
-                "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
-                "assist_minutes_json": json.dumps(sorted(ev["assist_minutes"])),
-                "dob": None, "dob_source_field": ("fbref.birth_year" if byear else None),
-                "birth_year": byear, "age": None, "nationality_raw": nat,
-                "gender": mctx["gender"], "age_group": None,
-                "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
-                "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
-                "match_date_utc": mctx["match_date_utc"],
-            })
+                ss_s_rows = client.query_batched(
+                    f"""
+                    SELECT match_id, player_id, minutes_played, goals, goal_assist, own_goals
+                    FROM iceberg.silver.sofascore_match_player_stats
+                    WHERE bronze_season IN {ss_seasons}
+                      AND match_id IN {{in_list}}
+                    """,
+                    mid_chunk,
+                    ["mid", "pid", "mins", "goals", "assists", "og"],
+                    is_int=True,
+                )
+                ss_i_rows = client.query_batched(
+                    f"""
+                    SELECT match_id, incident_type, minute, player_id, player_in_id, player_out_id, assist1_id
+                    FROM iceberg.silver.sofascore_match_incidents
+                    WHERE bronze_season IN {ss_seasons}
+                      AND match_id IN {{in_list}}
+                    """,
+                    mid_chunk,
+                    ["mid", "itype", "min", "pid", "pin", "pout", "aid"],
+                    is_int=True,
+                )
+                ss_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
+                for r in ss_s_rows:
+                    b = ss_ev[(str(r["mid"]), str(r["pid"]))]
+                    b["minutes_played"] = _safe_int(r["mins"])
+                    b["goals"] = _safe_int(r["goals"]) or 0
+                    b["assists"] = _safe_int(r["assists"]) or 0
+                    b["own_goals"] = _safe_int(r["og"]) or 0
+                for r in ss_i_rows:
+                    it = str(r["itype"] or "").lower()
+                    mn = _safe_int(r["min"])
+                    if it == "substitution":
+                        if r["pin"]:
+                            ss_ev[(str(r["mid"]), str(r["pin"]))]["sub_in_minute"] = mn
+                        if r["pout"]:
+                            ss_ev[(str(r["mid"]), str(r["pout"]))]["sub_out_minute"] = mn
+                    elif it == "goal":
+                        if r["pid"] and mn is not None:
+                            ss_ev[(str(r["mid"]), str(r["pid"]))]["goal_minutes"].append(mn)
+                        if r["aid"] and mn is not None:
+                            ss_ev[(str(r["mid"]), str(r["aid"]))]["assist_minutes"].append(mn)
+                    elif it == "card":
+                        if r["pid"] and mn is not None:
+                            ss_ev[(str(r["mid"]), str(r["pid"]))]["card_minutes"].append(mn)
+                del ss_s_rows, ss_i_rows
 
+                ss_new_pids = sorted(
+                    {str(r["pid"]) for r in ss_l_rows if r["pid"] and str(r["pid"]) != "0"} - ss_queried_pids
+                )
+                if ss_new_pids:
+                    ss_queried_pids.update(ss_new_pids)
+                    ss_p_rows = client.query_batched(
+                        """
+                        SELECT player_id, player_name, date_of_birth, gender, country_alpha3, country_alpha2
+                        FROM iceberg.silver.sofascore_player_profiles
+                        WHERE player_id IN {in_list}
+                        """,
+                        ss_new_pids,
+                        ["pid", "pname", "dob", "gender", "c3", "c2"],
+                        is_int=True,
+                        batch_size=1500,
+                    )
+                    for r in ss_p_rows:
+                        pid = str(r["pid"])
+                        prev = ss_prof_map.get(pid)
+                        dob = str(r["dob"])[:10] if r["dob"] else None
+                        gender = "male" if str(r["gender"] or "").upper() == "M" else ("female" if str(r["gender"] or "").upper() == "F" else None)
+                        cc = r["c3"] or r["c2"]
+                        if prev is None or (not prev["dob"] and dob):
+                            ss_prof_map[pid] = {"name": r["pname"], "dob": dob, "gender": gender, "nat": cc}
+                        _register_profile(
+                            "sofascore", pid, str(r["pname"] or ""),
+                            dob=dob, dob_source_field=("sofascore.date_of_birth" if dob else None),
+                            nationality_raw=cc, gender=gender,
+                        )
+                    del ss_p_rows
+
+                for r in ss_l_rows:
+                    mid = str(r["mid"])
+                    mctx = match_ctx.get(("sofascore", mid))
+                    if not mctx:
+                        continue
+                    pid = str(r["pid"]) if r["pid"] and str(r["pid"]) != "0" else None
+                    side = _norm_side(r["side"])
+                    ev = ss_ev.get((mid, pid or ""), _build_event_bucket())
+                    pr = ss_prof_map.get(pid or "", {})
+                    ctid = _canon_team_for_slot("sofascore", str(r["tid"] or ""), side, mctx)
+                    lineup_writer.append({
+                        "source_system": "sofascore", "source_match_id": mid,
+                        "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
+                        "source_team_id": str(r["tid"] or ""), "canonical_team_id": ctid, "team_side": side,
+                        "source_player_id": pid, "local_player_key": None,
+                        "player_name": str(r["pname"] or pr.get("name") or ""), "opta_id": None,
+                        "shirt_number": _safe_int(r["shirt"]) or _safe_int(r["jersey"]),
+                        "position_raw": r["pos"], "position_group": normalize_position_group("sofascore", r["pos"]),
+                        "is_starter": _to_bool(r["starter"]) if r["starter"] is not None else None,
+                        "is_unused_sub": _to_bool(r["unused"]) if r["unused"] is not None else None,
+                        "sub_in_minute": ev["sub_in_minute"], "sub_out_minute": ev["sub_out_minute"],
+                        "minutes_played": ev["minutes_played"], "goals": ev["goals"], "assists": ev["assists"],
+                        "own_goals": ev["own_goals"], "yellow_cards": 0, "red_cards": 0,
+                        "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
+                        "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
+                        "assist_minutes_json": json.dumps(sorted(ev["assist_minutes"])),
+                        "dob": pr.get("dob"), "dob_source_field": ("sofascore.date_of_birth" if pr.get("dob") else None),
+                        "birth_year": None, "age": None, "nationality_raw": pr.get("nat"),
+                        "gender": pr.get("gender") or mctx["gender"], "age_group": None,
+                        "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
+                        "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
+                        "match_date_utc": mctx["match_date_utc"],
+                    })
+                del ss_l_rows, ss_ev
+            del ss_prof_map, ss_queried_pids
+            gc.collect()
+
+        # 2. FotMob
+        fm_mids = mids_by_src.get("fotmob", [])
+        if fm_mids:
+            fm_prof_map: dict[str, dict[str, Any]] = {}
+            fm_queried_pids: set[str] = set()
+            for mid_chunk in _iter_id_chunks(fm_mids, 2400):
+                fm_l_rows = client.query_batched(
+                    """
+                    SELECT match_id, team_id, side, player_id, local_player_key, opta_id,
+                           player_name, shirt_number, position_id, usual_playing_position_id,
+                           lineup_role, age, country_code, sub_in_minute, sub_out_minute
+                    FROM iceberg.silver.fotmob_match_lineups
+                    WHERE match_id IN {in_list}
+                    """,
+                    mid_chunk,
+                    ["mid", "tid", "side", "pid", "lkey", "opta", "pname", "shirt", "posid", "uposid", "role", "age", "cc", "subin", "subout"],
+                    is_int=True,
+                )
+                fm_e_rows = client.query_batched(
+                    """
+                    SELECT match_id, event_type, minute, player_id, assist_player_id, card
+                    FROM iceberg.silver.fotmob_match_events
+                    WHERE match_id IN {in_list}
+                    """,
+                    mid_chunk,
+                    ["mid", "etype", "min", "pid", "aid", "card"],
+                    is_int=True,
+                )
+                fm_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
+                for r in fm_e_rows:
+                    et = str(r["etype"] or "").lower()
+                    mn = _safe_int(r["min"])
+                    pid = str(r["pid"]) if r["pid"] else ""
+                    if "goal" in et and pid and mn is not None:
+                        b = fm_ev[(str(r["mid"]), pid)]
+                        b["goals"] += 1
+                        b["goal_minutes"].append(mn)
+                        if r["aid"] and mn is not None:
+                            ba = fm_ev[(str(r["mid"]), str(r["aid"]))]
+                            ba["assists"] += 1
+                            ba["assist_minutes"].append(mn)
+                    elif ("card" in et or r["card"]) and pid and mn is not None:
+                        fm_ev[(str(r["mid"]), pid)]["card_minutes"].append(mn)
+                del fm_e_rows
+
+                fm_new_pids = sorted(
+                    {str(r["pid"]) for r in fm_l_rows if r["pid"] and str(r["pid"]) not in ("", "0")} - fm_queried_pids
+                )
+                if fm_new_pids:
+                    fm_queried_pids.update(fm_new_pids)
+                    fm_p_rows = client.query_batched(
+                        """
+                        SELECT player_id, player_name, birth_date, gender, country_code
+                        FROM iceberg.silver.fotmob_players
+                        WHERE player_id IN {in_list}
+                        """,
+                        fm_new_pids,
+                        ["pid", "pname", "dob", "gender", "cc"],
+                        is_int=True,
+                        batch_size=1500,
+                    )
+                    for r in fm_p_rows:
+                        pid = str(r["pid"])
+                        dob = str(r["dob"])[:10] if r["dob"] else None
+                        gender = str(r["gender"] or "").lower() or None
+                        if gender not in ("male", "female"):
+                            gender = None
+                        fm_prof_map[pid] = {"name": r["pname"], "dob": dob, "gender": gender, "nat": r["cc"]}
+                        _register_profile(
+                            "fotmob", pid, str(r["pname"] or ""),
+                            dob=dob, dob_source_field=("fotmob.birth_date" if dob else None),
+                            nationality_raw=r["cc"], gender=gender,
+                        )
+                    del fm_p_rows
+
+                for r in fm_l_rows:
+                    mid = str(r["mid"])
+                    mctx = match_ctx.get(("fotmob", mid))
+                    if not mctx:
+                        continue
+                    raw_pid = str(r["pid"] or "").strip()
+                    pid = raw_pid if (raw_pid and raw_pid != "0") else None
+                    side = _norm_side(r["side"])
+                    ev = fm_ev.get((mid, pid or ""), _build_event_bucket())
+                    pr = fm_prof_map.get(pid or "", {})
+                    role_l = str(r["role"] or "").lower()
+                    is_starter = True if "starter" in role_l else (False if role_l else None)
+                    pos_g = normalize_position_group("fotmob", r["posid"], usual_position_id=_safe_int(r["uposid"]))
+                    opta = str(r["opta"]).strip() if r["opta"] else None
+                    if pid and opta:
+                        _register_profile("fotmob", pid, str(r["pname"] or ""), opta_id=opta)
+                    ctid = _canon_team_for_slot("fotmob", str(r["tid"] or ""), side, mctx)
+                    lineup_writer.append({
+                        "source_system": "fotmob", "source_match_id": mid,
+                        "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
+                        "source_team_id": str(r["tid"] or ""), "canonical_team_id": ctid, "team_side": side,
+                        "source_player_id": pid, "local_player_key": str(r["lkey"] or "") or None,
+                        "player_name": str(r["pname"] or pr.get("name") or ""), "opta_id": opta,
+                        "shirt_number": _safe_int(r["shirt"]), "position_raw": str(r["posid"] or ""),
+                        "position_group": pos_g, "is_starter": is_starter, "is_unused_sub": None,
+                        "sub_in_minute": _safe_int(r["subin"]), "sub_out_minute": _safe_int(r["subout"]),
+                        "minutes_played": None, "goals": ev["goals"], "assists": ev["assists"],
+                        "own_goals": ev["own_goals"], "yellow_cards": 0, "red_cards": 0,
+                        "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
+                        "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
+                        "assist_minutes_json": json.dumps(sorted(ev["assist_minutes"])),
+                        "dob": pr.get("dob"), "dob_source_field": ("fotmob.birth_date" if pr.get("dob") else None),
+                        "birth_year": None, "age": _safe_int(r["age"]),
+                        "nationality_raw": r["cc"] or pr.get("nat"),
+                        "gender": pr.get("gender") or mctx["gender"], "age_group": None,
+                        "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
+                        "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
+                        "match_date_utc": mctx["match_date_utc"],
+                    })
+                del fm_l_rows, fm_ev
+            del fm_prof_map, fm_queried_pids
+            gc.collect()
+
+        # 3. WhoScored
+        ws_mids = mids_by_src.get("whoscored", [])
+        if ws_mids:
+            ws_prof_map: dict[str, dict[str, Any]] = {}
+            ws_queried_pids: set[str] = set()
+            for mid_chunk in _iter_id_chunks(ws_mids, 2400):
+                ws_l_rows = client.query_batched(
+                    """
+                    SELECT game_id, team_id, side, player_id, player_name, player_position,
+                           shirt_no, is_starter, subbed_in_expanded_minute, subbed_out_expanded_minute,
+                           minutes_played, age
+                    FROM iceberg.silver.whoscored_match_lineups
+                    WHERE game_id IN {in_list}
+                    """,
+                    mid_chunk,
+                    ["mid", "tid", "side", "pid", "pname", "pos", "shirt", "starter", "subin", "subout", "mins", "age"],
+                    is_int=True,
+                )
+                ws_i_rows = client.query_batched(
+                    """
+                    SELECT game_id, incident_type, incident_minute, expanded_minute, player_id
+                    FROM iceberg.silver.whoscored_match_incidents
+                    WHERE game_id IN {in_list}
+                    """,
+                    mid_chunk,
+                    ["mid", "itype", "imin", "emin", "pid"],
+                    is_int=True,
+                )
+                ws_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
+                for r in ws_i_rows:
+                    it = str(r["itype"] or "").lower()
+                    mn = _safe_int(r["imin"]) if r["imin"] is not None else _safe_int(r["emin"])
+                    pid = str(r["pid"]) if r["pid"] else ""
+                    if not pid or mn is None:
+                        continue
+                    if "goal" in it:
+                        ws_ev[(str(r["mid"]), pid)]["goals"] += 1
+                        ws_ev[(str(r["mid"]), pid)]["goal_minutes"].append(mn)
+                    elif "card" in it:
+                        ws_ev[(str(r["mid"]), pid)]["card_minutes"].append(mn)
+                del ws_i_rows
+
+                ws_new_pids = sorted(
+                    {str(r["pid"]) for r in ws_l_rows if r["pid"] and str(r["pid"]) != "0"} - ws_queried_pids
+                )
+                if ws_new_pids:
+                    ws_queried_pids.update(ws_new_pids)
+                    ws_p_rows = client.query_batched(
+                        """
+                        SELECT player_id, player_name, date_of_birth, country_code, nationality
+                        FROM iceberg.silver.whoscored_player_profiles
+                        WHERE player_id IN {in_list}
+                        """,
+                        ws_new_pids,
+                        ["pid", "pname", "dob", "cc", "nat"],
+                        is_int=True,
+                        batch_size=1500,
+                    )
+                    for r in ws_p_rows:
+                        pid = str(r["pid"])
+                        dob = str(r["dob"])[:10] if r["dob"] else None
+                        cc = r["cc"] or r["nat"]
+                        ws_prof_map[pid] = {"name": r["pname"], "dob": dob, "nat": cc}
+                        _register_profile(
+                            "whoscored", pid, str(r["pname"] or ""),
+                            dob=dob, dob_source_field=("whoscored.date_of_birth" if dob else None),
+                            nationality_raw=cc,
+                        )
+                    del ws_p_rows
+
+                for r in ws_l_rows:
+                    mid = str(r["mid"])
+                    mctx = match_ctx.get(("whoscored", mid))
+                    if not mctx:
+                        continue
+                    pid = str(r["pid"]) if r["pid"] and str(r["pid"]) != "0" else None
+                    side = _norm_side(r["side"])
+                    ev = ws_ev.get((mid, pid or ""), _build_event_bucket())
+                    pr = ws_prof_map.get(pid or "", {})
+                    ctid = _canon_team_for_slot("whoscored", str(r["tid"] or ""), side, mctx)
+                    lineup_writer.append({
+                        "source_system": "whoscored", "source_match_id": mid,
+                        "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
+                        "source_team_id": str(r["tid"] or ""), "canonical_team_id": ctid, "team_side": side,
+                        "source_player_id": pid, "local_player_key": None,
+                        "player_name": str(r["pname"] or pr.get("name") or ""), "opta_id": None,
+                        "shirt_number": _safe_int(r["shirt"]), "position_raw": r["pos"],
+                        "position_group": normalize_position_group("whoscored", r["pos"]),
+                        "is_starter": _to_bool(r["starter"]) if r["starter"] is not None else None,
+                        "is_unused_sub": None,
+                        "sub_in_minute": _safe_int(r["subin"]), "sub_out_minute": _safe_int(r["subout"]),
+                        "minutes_played": _safe_int(r["mins"]), "goals": ev["goals"],
+                        "assists": 0, "own_goals": 0, "yellow_cards": 0, "red_cards": 0,
+                        "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
+                        "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
+                        "assist_minutes_json": json.dumps([]),
+                        "dob": pr.get("dob"), "dob_source_field": ("whoscored.date_of_birth" if pr.get("dob") else None),
+                        "birth_year": None, "age": _safe_int(r["age"]),
+                        "nationality_raw": pr.get("nat"), "gender": mctx["gender"], "age_group": None,
+                        "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
+                        "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
+                        "match_date_utc": mctx["match_date_utc"],
+                    })
+                del ws_l_rows, ws_ev
+            del ws_prof_map, ws_queried_pids
+            gc.collect()
+
+        # 4. ESPN
+        es_years = _sql_int_tuple(config.espn_season_years)
+        es_mids = mids_by_src.get("espn", [])
+        if es_mids:
+            for mid_chunk in _iter_id_chunks(es_mids, 2400):
+                es_l_rows = client.query_batched(
+                    f"""
+                    SELECT event_id, team_id, side, athlete_id, player_name, jersey_number,
+                           position, starter, subbed_in, subbed_out, sub_in_minute, sub_out_minute,
+                           total_goals, goal_assists, own_goals, yellow_cards, red_cards
+                    FROM iceberg.silver.espn_match_lineups
+                    WHERE season_year IN {es_years}
+                      AND event_id IN {{in_list}}
+                    """,
+                    mid_chunk,
+                    ["mid", "tid", "side", "pid", "pname", "shirt", "pos", "starter", "subin_f", "subout_f", "subin", "subout", "goals", "assists", "og", "yc", "rc"],
+                    is_int=True,
+                )
+                es_e_rows = client.query_batched(
+                    f"""
+                    SELECT event_id, minute, primary_athlete_id, secondary_athlete_id,
+                           scoring_play, red_card, yellow_card
+                    FROM iceberg.silver.espn_match_events
+                    WHERE season_year IN {es_years}
+                      AND event_id IN {{in_list}}
+                      AND (scoring_play = true OR red_card = true OR yellow_card = true)
+                    """,
+                    mid_chunk,
+                    ["mid", "min", "pid", "aid", "goal", "rc", "yc"],
+                    is_int=True,
+                )
+                es_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
+                for r in es_e_rows:
+                    mn = _safe_int(r["min"])
+                    pid = str(r["pid"]) if r["pid"] else ""
+                    if not pid or mn is None:
+                        continue
+                    if _to_bool(r["goal"]):
+                        es_ev[(str(r["mid"]), pid)]["goal_minutes"].append(mn)
+                        if r["aid"]:
+                            es_ev[(str(r["mid"]), str(r["aid"]))]["assist_minutes"].append(mn)
+                    if _to_bool(r["yc"]) or _to_bool(r["rc"]):
+                        es_ev[(str(r["mid"]), pid)]["card_minutes"].append(mn)
+                del es_e_rows
+
+                for r in es_l_rows:
+                    mid = str(r["mid"])
+                    mctx = match_ctx.get(("espn", mid))
+                    if not mctx:
+                        continue
+                    pid = str(r["pid"]) if r["pid"] and str(r["pid"]) != "0" else None
+                    side = _norm_side(r["side"])
+                    ev = es_ev.get((mid, pid or ""), _build_event_bucket())
+                    if pid:
+                        _register_profile("espn", pid, str(r["pname"] or ""))
+                    ctid = _canon_team_for_slot("espn", str(r["tid"] or ""), side, mctx)
+                    lineup_writer.append({
+                        "source_system": "espn", "source_match_id": mid,
+                        "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
+                        "source_team_id": str(r["tid"] or ""), "canonical_team_id": ctid, "team_side": side,
+                        "source_player_id": pid, "local_player_key": None,
+                        "player_name": str(r["pname"] or ""), "opta_id": None,
+                        "shirt_number": _safe_int(r["shirt"]), "position_raw": r["pos"],
+                        "position_group": normalize_position_group("espn", r["pos"]),
+                        "is_starter": _to_bool(r["starter"]) if r["starter"] is not None else None,
+                        "is_unused_sub": None,
+                        "sub_in_minute": _safe_int(r["subin"]), "sub_out_minute": _safe_int(r["subout"]),
+                        "minutes_played": None,
+                        "goals": _safe_int(r["goals"]) or 0, "assists": _safe_int(r["assists"]) or 0,
+                        "own_goals": _safe_int(r["og"]) or 0,
+                        "yellow_cards": _safe_int(r["yc"]) or 0, "red_cards": _safe_int(r["rc"]) or 0,
+                        "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
+                        "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
+                        "assist_minutes_json": json.dumps(sorted(ev["assist_minutes"])),
+                        "dob": None, "dob_source_field": None, "birth_year": None, "age": None,
+                        "nationality_raw": None, "gender": mctx["gender"], "age_group": None,
+                        "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
+                        "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
+                        "match_date_utc": mctx["match_date_utc"],
+                    })
+                del es_l_rows, es_ev
+            gc.collect()
+
+        # 5. FBref
+        fb_mids = mids_by_src.get("fbref", [])
+        if fb_mids:
+            fb_by_map: dict[str, dict[str, Any]] = {}
+            fb_queried_pids: set[str] = set()
+            for mid_chunk in _iter_id_chunks(fb_mids, 2400):
+                fb_l_rows = client.query_batched(
+                    """
+                    SELECT match_id, team, player_key, player_id, player_name, is_starter, position, shirt_number
+                    FROM iceberg.silver.fbref_match_lineups
+                    WHERE match_id IN {in_list}
+                    """,
+                    mid_chunk,
+                    ["mid", "team", "pkey", "pid", "pname", "starter", "pos", "shirt"],
+                    is_int=False,
+                )
+                fb_s_rows = client.query_batched(
+                    """
+                    SELECT match_id, team_side, player_id, player_key, nation_code, minutes, goals, assists, yellow_cards, red_cards, own_goals
+                    FROM iceberg.silver.fbref_match_player_stats
+                    WHERE match_id IN {in_list}
+                    """,
+                    mid_chunk,
+                    ["mid", "side", "pid", "pkey", "nat", "mins", "goals", "assists", "yc", "rc", "og"],
+                    is_int=False,
+                )
+                fb_e_rows = client.query_batched(
+                    """
+                    SELECT match_id, minute, event_type, player_id, secondary_player_id
+                    FROM iceberg.silver.fbref_match_events
+                    WHERE match_id IN {in_list}
+                    """,
+                    mid_chunk,
+                    ["mid", "min", "etype", "pid", "sid"],
+                    is_int=False,
+                )
+                fb_stats_map: dict[tuple[str, str], dict[str, Any]] = {}
+                fb_team_side_map: dict[tuple[str, str], str] = {}
+                for r in fb_s_rows:
+                    mid = str(r["mid"])
+                    key = str(r["pid"] or r["pkey"] or "")
+                    side = _norm_side(r["side"])
+                    if key:
+                        fb_stats_map[(mid, key)] = r
+                        if side:
+                            fb_team_side_map[(mid, key)] = side
+                fb_ev: dict[tuple[str, str], dict[str, Any]] = defaultdict(_build_event_bucket)
+                for r in fb_e_rows:
+                    et = str(r["etype"] or "").lower()
+                    mn = _safe_int(r["min"])
+                    pid = str(r["pid"] or "")
+                    if not pid or mn is None:
+                        continue
+                    if "sub" in et:
+                        fb_ev[(str(r["mid"]), pid)]["sub_in_minute"] = mn
+                        if r["sid"]:
+                            fb_ev[(str(r["mid"]), str(r["sid"]))]["sub_out_minute"] = mn
+                    elif "goal" in et:
+                        fb_ev[(str(r["mid"]), pid)]["goal_minutes"].append(mn)
+                        if r["sid"]:
+                            fb_ev[(str(r["mid"]), str(r["sid"]))]["assist_minutes"].append(mn)
+                    elif "card" in et:
+                        fb_ev[(str(r["mid"]), pid)]["card_minutes"].append(mn)
+                del fb_s_rows, fb_e_rows
+
+                fb_new_pids = sorted(
+                    {str(r["pid"]) for r in fb_l_rows if r["pid"] and str(r["pid"]).strip()} - fb_queried_pids
+                )
+                if fb_new_pids:
+                    fb_queried_pids.update(fb_new_pids)
+                    fb_by_rows = client.query_batched(
+                        """
+                        SELECT DISTINCT player_id, birth_year, nation_code
+                        FROM iceberg.silver.fbref_player_season_stats
+                        WHERE player_id IN {in_list}
+                          AND birth_year IS NOT NULL
+                        """,
+                        fb_new_pids,
+                        ["pid", "byear", "nat"],
+                        is_int=False,
+                        batch_size=1200,
+                    )
+                    for r in fb_by_rows:
+                        pid = str(r["pid"])
+                        if pid not in fb_by_map:
+                            fb_by_map[pid] = {"birth_year": _safe_int(r["byear"]), "nat": r["nat"]}
+                        _register_profile(
+                            "fbref", pid, "",
+                            birth_year=_safe_int(r["byear"]),
+                            dob_source_field="fbref.birth_year",
+                            nationality_raw=r["nat"],
+                        )
+                    del fb_by_rows
+
+                fb_match_names = client.query_batched(
+                    """
+                    SELECT match_id, home_team, away_team, home_team_id, away_team_id
+                    FROM iceberg.silver.fbref_matches
+                    WHERE match_id IN {in_list}
+                    """,
+                    mid_chunk,
+                    ["mid", "hteam", "ateam", "htid", "atid"],
+                    is_int=False,
+                )
+                fb_m_meta = {str(r["mid"]): r for r in fb_match_names}
+                del fb_match_names
+
+                for r in fb_l_rows:
+                    mid = str(r["mid"])
+                    mctx = match_ctx.get(("fbref", mid))
+                    if not mctx:
+                        continue
+                    pid = str(r["pid"]).strip() if r["pid"] and str(r["pid"]).strip() else None
+                    pkey = str(r["pkey"] or "").strip() or None
+                    stat_key = (mid, pid or pkey or "")
+                    st = fb_stats_map.get(stat_key, {})
+                    ev = fb_ev.get((mid, pid or ""), _build_event_bucket())
+                    mm = fb_m_meta.get(mid, {})
+                    team_name = str(r["team"] or "")
+                    side = fb_team_side_map.get(stat_key, "")
+                    raw_tid = ""
+                    if not side:
+                        if team_name and team_name == str(mm.get("hteam") or ""):
+                            side = "home"
+                            raw_tid = str(mm.get("htid") or "")
+                        elif team_name and team_name == str(mm.get("ateam") or ""):
+                            side = "away"
+                            raw_tid = str(mm.get("atid") or "")
+                    else:
+                        raw_tid = str(mm.get("htid") if side == "home" else mm.get("atid") or "")
+                    bpm = fb_by_map.get(pid or "", {})
+                    byear = bpm.get("birth_year")
+                    nat = st.get("nat") or bpm.get("nat")
+                    if pid:
+                        _register_profile(
+                            "fbref", pid, str(r["pname"] or ""),
+                            birth_year=byear,
+                            dob_source_field=("fbref.birth_year" if byear else None),
+                            nationality_raw=nat,
+                        )
+                    ctid = _canon_team_for_slot("fbref", raw_tid, side, mctx)
+                    lineup_writer.append({
+                        "source_system": "fbref", "source_match_id": mid,
+                        "canonical_match_id": mctx["canonical_match_id"], "season_key": mctx["season_key"],
+                        "source_team_id": raw_tid or team_name, "canonical_team_id": ctid, "team_side": side,
+                        "source_player_id": pid, "local_player_key": pkey if not pid else None,
+                        "player_name": str(r["pname"] or ""), "opta_id": None,
+                        "shirt_number": _safe_int(r["shirt"]), "position_raw": r["pos"],
+                        "position_group": normalize_position_group("fbref", r["pos"]),
+                        "is_starter": _to_bool(r["starter"]) if r["starter"] is not None else None,
+                        "is_unused_sub": None,
+                        "sub_in_minute": ev["sub_in_minute"], "sub_out_minute": ev["sub_out_minute"],
+                        "minutes_played": _safe_int(st.get("mins")),
+                        "goals": _safe_int(st.get("goals")) or 0, "assists": _safe_int(st.get("assists")) or 0,
+                        "own_goals": _safe_int(st.get("og")) or 0,
+                        "yellow_cards": _safe_int(st.get("yc")) or 0, "red_cards": _safe_int(st.get("rc")) or 0,
+                        "goal_minutes_json": json.dumps(sorted(ev["goal_minutes"])),
+                        "card_minutes_json": json.dumps(sorted(ev["card_minutes"])),
+                        "assist_minutes_json": json.dumps(sorted(ev["assist_minutes"])),
+                        "dob": None, "dob_source_field": ("fbref.birth_year" if byear else None),
+                        "birth_year": byear, "age": None, "nationality_raw": nat,
+                        "gender": mctx["gender"], "age_group": None,
+                        "stratum": _slot_stratum(mctx["stratum"], ctid, team_kind_map),
+                        "edge_case_tags_json": json.dumps(list(mctx["edge_case_tags"])),
+                        "match_date_utc": mctx["match_date_utc"],
+                    })
+                del fb_l_rows, fb_stats_map, fb_team_side_map, fb_ev, fb_m_meta
+            del fb_by_map, fb_queried_pids
+            gc.collect()
+
+    num_lineups = lineup_writer.total_rows
+    del match_ctx, team_eid_map, multi_match_eids, multi_set, team_kind_map
     profiles_out = [all_profiles[k] for k in sorted(all_profiles)]
-    _write_typed_parquet(all_lineups, out_dir / "lineups.parquet", "lineups")
+    num_profiles = len(profiles_out)
     _write_typed_parquet(profiles_out, out_dir / "player_profiles.parquet", "player_profiles")
-    return {"lineup_slots": len(all_lineups), "player_profiles": len(profiles_out)}
+    del all_profiles, profiles_out
+    gc.collect()
+    return {"lineup_slots": num_lineups, "player_profiles": num_profiles}
 
 
 def extract_p3_asymmetric_live(

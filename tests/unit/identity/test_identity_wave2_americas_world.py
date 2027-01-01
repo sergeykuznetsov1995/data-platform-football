@@ -329,3 +329,137 @@ def test_wave1_followups_and_algorithm_version_040(tmp_path: Path) -> None:
     dr_src = (REPO_ROOT / "identity" / "daily_runner.py").read_text(encoding="utf-8")
     assert '"identity-p4b-0.3.0"' not in dr_src
     assert '"identity-p4b-0.4.0"' in dr_src
+
+
+def test_streaming_typed_parquet_writer_and_empty_and_cleanup(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    # Multi-batch flush
+    stream_path = tmp_path / "lineups_stream.parquet"
+    sample_rows = [
+        {
+            "source_system": "sofascore",
+            "source_match_id": str(100 + i),
+            "canonical_match_id": f"m_{i}",
+            "season_key": "2026",
+            "source_team_id": "1",
+            "canonical_team_id": "t_1",
+            "team_side": "home",
+            "source_player_id": str(200 + i),
+            "local_player_key": None,
+            "player_name": f"Player {i}",
+            "shirt_number": 10 + i,
+            "is_starter": True,
+            "goals": i,
+            "match_date_utc": "2026-05-01",
+        }
+        for i in range(5)
+    ]
+    with daily_extract._StreamingTypedParquetWriter(stream_path, "lineups", batch_size=2) as w:
+        for r in sample_rows:
+            w.append(r)
+    assert w.total_rows == 5
+    tbl = pq.read_table(stream_path)
+    assert tbl.num_rows == 5
+    assert tbl.schema.equals(daily_extract._EMPTY_SCHEMAS["lineups"])
+    assert tbl.column("source_match_id").to_pylist() == ["100", "101", "102", "103", "104"]
+
+    # Empty 0-row schema fidelity
+    empty_stream = tmp_path / "lineups_empty_stream.parquet"
+    empty_ref = tmp_path / "lineups_empty_ref.parquet"
+    daily_extract._write_typed_parquet([], empty_ref, "lineups")
+    with daily_extract._StreamingTypedParquetWriter(empty_stream, "lineups", batch_size=2) as w_empty:
+        pass
+    assert w_empty.total_rows == 0
+    assert pq.read_table(empty_stream).schema.equals(pq.read_table(empty_ref).schema)
+    assert pq.read_table(empty_stream).num_rows == 0
+
+    # Atomic cleanup of .tmp file on exception
+    err_path = tmp_path / "lineups_err.parquet"
+    with pytest.raises(RuntimeError, match="boom"):
+        with daily_extract._StreamingTypedParquetWriter(err_path, "lineups", batch_size=2) as w_err:
+            w_err.append(sample_rows[0])
+            w_err.append(sample_rows[1])
+            raise RuntimeError("boom")
+    assert not err_path.exists()
+    assert list(tmp_path.glob(".lineups_err.parquet.tmp.*")) == []
+
+
+def test_extract_p2_players_live_multi_chunk_dedups_profile_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow.parquet as pq
+
+    from identity.backbone import run_backbone_resolution
+
+    comps = [
+        CompetitionInput("sofascore", "325", "Brasileirao", country_raw="BR", gender_raw="male", age_group_raw="senior", competition_type_raw="league"),
+        CompetitionInput("fotmob", "268", "Brasileirao", country_raw="BR", gender_raw="male", age_group_raw="senior", competition_type_raw="league"),
+    ]
+    seasons = [
+        SeasonInput("sofascore", "325", "2026", "2026", season_format_hint="calendar_year"),
+        SeasonInput("fotmob", "268", "2026", "2026", season_format_hint="calendar_year"),
+    ]
+    teams = [
+        TeamInput("sofascore", "1", "Flamengo", country_raw="BR", gender_raw="male", competition_ids=("325",)),
+        TeamInput("sofascore", "2", "Palmeiras", country_raw="BR", gender_raw="male", competition_ids=("325",)),
+        TeamInput("fotmob", "10", "Flamengo", country_raw="BR", gender_raw="male", competition_ids=("268",)),
+        TeamInput("fotmob", "20", "Palmeiras", country_raw="BR", gender_raw="male", competition_ids=("268",)),
+    ]
+    matches = [
+        MatchInput("sofascore", "1001", "325", "2026", "1", "Flamengo", "2", "Palmeiras", "2026-05-01", home_score_regular=2, away_score_regular=1, raw_status="finished", raw_status_detail="Ended"),
+        MatchInput("sofascore", "1002", "325", "2026", "2", "Palmeiras", "1", "Flamengo", "2026-05-08", home_score_regular=0, away_score_regular=1, raw_status="finished", raw_status_detail="Ended"),
+        MatchInput("fotmob", "2001", "268", "2026", "10", "Flamengo", "20", "Palmeiras", "2026-05-01", home_score_regular=2, away_score_regular=1, raw_status="fulltime"),
+        MatchInput("fotmob", "2002", "268", "2026", "20", "Palmeiras", "10", "Flamengo", "2026-05-08", home_score_regular=0, away_score_regular=1, raw_status="fulltime"),
+    ]
+
+    class _FakeTrino:
+        def __init__(self) -> None:
+            self.profile_calls: list[tuple[str, list[str]]] = []
+
+        def query_batched(self, sql: str, ids, cols, *, is_int: bool = False, batch_size: int = 400):
+            id_set = {str(x) for x in ids}
+            if "sofascore_match_lineups" in sql:
+                rows = [
+                    {"mid": "1001", "tid": "1", "side": "home", "pid": "777", "pname": "Pedro", "pos": "F", "shirt": "9", "jersey": "9", "starter": "true", "unused": "false", "issub": "false", "pstatus": "played"},
+                    {"mid": "1002", "tid": "1", "side": "away", "pid": "777", "pname": "Pedro", "pos": "F", "shirt": "9", "jersey": "9", "starter": "true", "unused": "false", "issub": "false", "pstatus": "played"},
+                ]
+                return [r for r in rows if r["mid"] in id_set]
+            if "sofascore_player_profiles" in sql:
+                self.profile_calls.append(("sofascore", sorted(id_set)))
+                return [{"pid": "777", "pname": "Pedro", "dob": "1997-06-20", "gender": "M", "c3": "BRA", "c2": "BR"}]
+            if "fotmob_match_lineups" in sql:
+                rows = [
+                    {"mid": "2001", "tid": "10", "side": "home", "pid": "888", "lkey": None, "opta": None, "pname": "Pedro", "shirt": "9", "posid": "105", "uposid": "105", "role": "starter", "age": "28", "cc": "BRA", "subin": None, "subout": None},
+                    {"mid": "2002", "tid": "10", "side": "away", "pid": "888", "lkey": None, "opta": None, "pname": "Pedro", "shirt": "9", "posid": "105", "uposid": "105", "role": "starter", "age": "28", "cc": "BRA", "subin": None, "subout": None},
+                ]
+                return [r for r in rows if r["mid"] in id_set]
+            if "fotmob_players" in sql:
+                self.profile_calls.append(("fotmob", sorted(id_set)))
+                return [{"pid": "888", "pname": "Pedro", "dob": "1997-06-20", "gender": "male", "cc": "BRA"}]
+            return []
+
+    orig_chunks = daily_extract._iter_id_chunks
+    monkeypatch.setattr(daily_extract, "_iter_id_chunks", lambda ids, chunk_size=2400: orig_chunks(ids, chunk_size=1))
+
+    fake = _FakeTrino()
+    with IdentityStore(tmp_path / "p2.duckdb") as store:
+        run_backbone_resolution(store, competitions=comps, seasons=seasons, teams=teams, matches=matches, run_id="t_p2_bb")
+        counts = daily_extract.extract_p2_players_live(
+            fake, store, tmp_path / "p2_out", daily_extract.DailySliceConfig(only_multi_source_matches=False)
+        )
+    assert counts == {"lineup_slots": 4, "player_profiles": 2}
+    # Each unique player_id queried from profiles table exactly ONCE across 2 match chunks
+    assert fake.profile_calls == [("sofascore", ["777"]), ("fotmob", ["888"])]
+    assert pq.read_table(tmp_path / "p2_out" / "lineups.parquet").num_rows == 4
+    assert pq.read_table(tmp_path / "p2_out" / "player_profiles.parquet").num_rows == 2
+
+
+def test_identity_store_trim_memory_preserves_data_and_limit(tmp_path: Path) -> None:
+    for db_arg in (":memory:", tmp_path / "trim.duckdb"):
+        with IdentityStore(db_arg, memory_limit="1GB") as store:
+            store.con.execute("CREATE TABLE _t (x INT)")
+            store.con.execute("INSERT INTO _t VALUES (1), (2), (3)")
+            store.trim_memory()
+            assert store.con.execute("SELECT COUNT(*) FROM _t").fetchone()[0] == 3
+            assert store.con.execute("SELECT value FROM duckdb_settings() WHERE name = 'memory_limit'").fetchone()[0] == "953.6 MiB"
