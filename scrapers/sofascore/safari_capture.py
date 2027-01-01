@@ -45,28 +45,60 @@ SAFARI_HEADERS: dict[str, str] = {
     ),
 }
 
+SAFARI_PROCESS_LATCH_STREAK = 3
+
 _PROCESS_SAFARI_LOCK = threading.Lock()
 _PROCESS_SAFARI_CHALLENGED = False
+_PROCESS_SAFARI_CHALLENGE_STREAK = 0
 
 
 def is_safari_challenged() -> bool:
-    """True once Safari received HTTP 403/challenge in this process."""
+    """True once Safari received enough consecutive challenged leases in this process."""
     with _PROCESS_SAFARI_LOCK:
         return _PROCESS_SAFARI_CHALLENGED
 
 
+def safari_challenge_streak() -> int:
+    """Return the current consecutive challenged-lease streak for this process."""
+    with _PROCESS_SAFARI_LOCK:
+        return _PROCESS_SAFARI_CHALLENGE_STREAK
+
+
 def mark_safari_challenged() -> None:
     """Latch Safari fallback to Camoufox for the rest of this process."""
-    global _PROCESS_SAFARI_CHALLENGED
+    global _PROCESS_SAFARI_CHALLENGED, _PROCESS_SAFARI_CHALLENGE_STREAK
     with _PROCESS_SAFARI_LOCK:
         _PROCESS_SAFARI_CHALLENGED = True
+        _PROCESS_SAFARI_CHALLENGE_STREAK = max(
+            _PROCESS_SAFARI_CHALLENGE_STREAK,
+            SAFARI_PROCESS_LATCH_STREAK,
+        )
+
+
+def record_safari_challenge(*, threshold: int = SAFARI_PROCESS_LATCH_STREAK) -> bool:
+    """Record one challenged lease; latch process-wide after ``threshold`` in a row."""
+    global _PROCESS_SAFARI_CHALLENGED, _PROCESS_SAFARI_CHALLENGE_STREAK
+    with _PROCESS_SAFARI_LOCK:
+        _PROCESS_SAFARI_CHALLENGE_STREAK += 1
+        if _PROCESS_SAFARI_CHALLENGE_STREAK >= max(1, int(threshold)):
+            _PROCESS_SAFARI_CHALLENGED = True
+        return _PROCESS_SAFARI_CHALLENGED
+
+
+def record_safari_clean_response() -> None:
+    """Reset the consecutive challenged-lease streak after a clean Safari response."""
+    global _PROCESS_SAFARI_CHALLENGE_STREAK
+    with _PROCESS_SAFARI_LOCK:
+        if not _PROCESS_SAFARI_CHALLENGED:
+            _PROCESS_SAFARI_CHALLENGE_STREAK = 0
 
 
 def reset_safari_challenged_for_tests() -> None:
-    """Reset the process-sticky latch (unit tests only)."""
-    global _PROCESS_SAFARI_CHALLENGED
+    """Reset the process-sticky latch and streak (unit tests only)."""
+    global _PROCESS_SAFARI_CHALLENGED, _PROCESS_SAFARI_CHALLENGE_STREAK
     with _PROCESS_SAFARI_LOCK:
         _PROCESS_SAFARI_CHALLENGED = False
+        _PROCESS_SAFARI_CHALLENGE_STREAK = 0
 
 
 def _transport_mode(env_var: str, environ: Mapping[str, str]) -> str:
@@ -362,7 +394,16 @@ class SofascoreAdaptiveCapture:
         safari_factory: Optional[Callable[..., Any]] = None,
         camoufox_factory: Optional[Callable[..., Any]] = None,
         allow_process_latch: bool = True,
+        process_latch_streak: int = SAFARI_PROCESS_LATCH_STREAK,
     ) -> None:
+        if (
+            isinstance(process_latch_streak, bool)
+            or not isinstance(process_latch_streak, int)
+            or process_latch_streak < 1
+        ):
+            raise ValueError(
+                f"process_latch_streak must be a positive integer, got {process_latch_streak!r}"
+            )
         self._proxy = proxy
         self._rate_limiter_obj = rate_limiter_obj
         self._request_limiter = (
@@ -379,6 +420,9 @@ class SofascoreAdaptiveCapture:
         self._safari_factory = safari_factory
         self._camoufox_factory = camoufox_factory or _default_camoufox_factory
         self._allow_process_latch = bool(allow_process_latch)
+        self._process_latch_streak = process_latch_streak
+        self._recorded_lease_challenge = False
+        self._recorded_lease_clean = False
         self._safari_cm: Any = None
         self._safari: Any = None
         self._camoufox_cm: Any = None
@@ -537,16 +581,39 @@ class SofascoreAdaptiveCapture:
         captcha_redirect = status in (301, 302, 303, 307, 308) and "/captcha.html" in location
         challenged = status == 403 or bool(rec.get("challenge")) or captcha_redirect
         if not challenged:
+            if (
+                self._allow_process_latch
+                and not self._recorded_lease_challenge
+                and not self._recorded_lease_clean
+                and status in (200, 204, 404)
+            ):
+                record_safari_clean_response()
+                self._recorded_lease_clean = True
             return rec
-        logger.warning(
-            "SofaScore Safari hit status=%s challenge=%s on %s; "
-            "switching to Camoufox fallback for this process",
-            status,
-            bool(rec.get("challenge")),
-            path,
-        )
-        if self._allow_process_latch:
-            mark_safari_challenged()
+        latched = False
+        if self._allow_process_latch and not self._recorded_lease_challenge:
+            self._recorded_lease_challenge = True
+            latched = record_safari_challenge(threshold=self._process_latch_streak)
+        if latched:
+            logger.warning(
+                "SofaScore Safari hit status=%s challenge=%s on %s; "
+                "switching to Camoufox fallback and latching process (streak=%d/%d)",
+                status,
+                bool(rec.get("challenge")),
+                path,
+                safari_challenge_streak(),
+                self._process_latch_streak,
+            )
+        else:
+            logger.warning(
+                "SofaScore Safari hit status=%s challenge=%s on %s; "
+                "switching this lease only to Camoufox fallback (streak=%d/%d)",
+                status,
+                bool(rec.get("challenge")),
+                path,
+                safari_challenge_streak(),
+                self._process_latch_streak,
+            )
         camoufox = self._ensure_camoufox(warm=True)
         return camoufox.fetch_api_json(path)
 
@@ -562,6 +629,7 @@ __all__ = [
     "DISCOVERY_TRANSPORT_ENV",
     "MAX_SAFARI_RATE_LIMIT_PER_MINUTE",
     "SAFARI_HEADERS",
+    "SAFARI_PROCESS_LATCH_STREAK",
     "SAFARI_RATE_LIMIT_ENV",
     "SafariAdaptiveRateLimiter",
     "SofascoreAdaptiveCapture",
@@ -570,6 +638,9 @@ __all__ = [
     "discovery_transport_mode",
     "is_safari_challenged",
     "mark_safari_challenged",
+    "record_safari_challenge",
+    "record_safari_clean_response",
     "reset_safari_challenged_for_tests",
+    "safari_challenge_streak",
     "safari_rate_limiter",
 ]
