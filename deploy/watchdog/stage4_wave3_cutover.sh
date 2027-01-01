@@ -888,8 +888,41 @@ dp_compose() {
     "$@"
 }
 
+query_import_error_files() {
+  local out rc
+  set +e
+  out=$(timeout -k 5 "$METADB_TIMEOUT" docker exec postgres psql -U airflow -d airflow -At -c "SELECT COALESCE(string_agg(filename, E'\n' ORDER BY filename), '') FROM import_error;" 2>/dev/null)
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: failed to query import_error from postgres (rc=$rc)" >&2
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+check_import_error_baseline() {
+  local before_file="$1" after_file="$2"
+  python3 - "$before_file" "$after_file" <<'PY'
+import sys
+
+def load_set(path: str) -> set[str]:
+    with open(path, "r", encoding="utf-8") as fh:
+        return {line.strip() for line in fh if line.strip()}
+
+before = load_set(sys.argv[1])
+after = load_set(sys.argv[2])
+added = sorted(after - before)
+if added:
+    raise SystemExit(
+        f"ERROR: new import_error(s) after Wave 3 app-layer cutover: {', '.join(added)}"
+    )
+print(f"OK import_error baseline preserved (before={len(before)} after={len(after)})")
+PY
+}
+
 apply_app_layer_mode() {
-  local shared_busy ts bk svc ie_cnt
+  local shared_busy ts bk svc ie_before ie_after
   check_repo_clean
   mkdir -p "$STATE_DIR"
   exec 9>"$STATE_DIR/stage4-wave3.lock"
@@ -926,6 +959,9 @@ apply_app_layer_mode() {
   crontab -l > "$bk/crontab.before" 2>/dev/null || : > "$bk/crontab.before"
   [ -f "$NEW_PLATFORM_ENV" ] && cp -a "$NEW_PLATFORM_ENV" "$bk/platform.env.before"
 
+  ie_before=$(query_import_error_files) || exit 1
+  printf '%s\n' "$ie_before" > "$bk/import_errors.before"
+
   stage_files
 
   # Standalone registry (127.0.0.1:5000)
@@ -959,11 +995,9 @@ apply_app_layer_mode() {
     wait_container_healthy "$svc" "$(expected_pids_for "$svc")"
   done
 
-  ie_cnt=$(timeout -k 5 "$METADB_TIMEOUT" docker exec postgres psql -U airflow -d airflow -At -c "SELECT count(*) FROM import_error" 2>/dev/null || echo err)
-  if [ "$ie_cnt" != "0" ]; then
-    echo "ERROR: import_error count after Wave 3 app-layer cutover = $ie_cnt" >&2
-    exit 1
-  fi
+  ie_after=$(query_import_error_files) || exit 1
+  printf '%s\n' "$ie_after" > "$bk/import_errors.after"
+  check_import_error_baseline "$bk/import_errors.before" "$bk/import_errors.after"
 
   date -u +%FT%TZ | atomic_write "$DP_ACTIVE_MARKER" 0644
   atomic_symlink "base-tree" "$DP_CURRENT_LINK"
@@ -1141,6 +1175,21 @@ rollback_mode() {
     fi
   done
 
+  if [ -d "$LEGACY_BASE_TREE" ]; then
+    IFS=':' read -r -a _rb_env_layers <<< "$LEGACY_BASE_ENV_FILES"
+    if [ "${#_rb_env_layers[@]}" -eq 0 ]; then
+      echo "ERROR: refusing rollback — LEGACY_BASE_ENV_FILES is empty" >&2
+      exit 1
+    fi
+    for env_item in "${_rb_env_layers[@]}"; do
+      if [ ! -f "$env_item" ]; then
+        echo "ERROR: refusing rollback — legacy env layer missing: $env_item" >&2
+        exit 1
+      fi
+      env_flags+=(--env-file "$env_item")
+    done
+  fi
+
   if [ -f "$bk/crontab.before" ]; then
     crontab "$bk/crontab.before"
   fi
@@ -1151,15 +1200,6 @@ rollback_mode() {
   [ -f "$bk/platform.env.before" ] && atomic_install "$bk/platform.env.before" "$NEW_PLATFORM_ENV" 0600
 
   if [ -d "$LEGACY_BASE_TREE" ]; then
-    IFS=':' read -r -a _rb_env_layers <<< "$LEGACY_BASE_ENV_FILES"
-    for env_item in "${_rb_env_layers[@]}"; do
-      if [ ! -f "$env_item" ]; then
-        echo "ERROR: refusing rollback — legacy env layer missing: $env_item" >&2
-        exit 1
-      fi
-      env_flags+=(--env-file "$env_item")
-    done
-
     rm -f "$DP_CURRENT_LINK" "$DP_ACTIVE_MARKER"
     if [ -d "$LEGACY_WS954_RUNTIME/registry-data" ]; then
       WHOSCORED_REGISTRY_DATA_DIR="$LEGACY_WS954_RUNTIME/registry-data" \

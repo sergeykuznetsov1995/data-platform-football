@@ -271,7 +271,18 @@ if [ "${{1:-}}" = "exec" ]; then
   db="$2"
   sql="${{*}}"
   if [[ "$sql" == *"import_error"* ]]; then
-    echo "${{MOCK_IMPORT_ERRORS:-0}}"
+    if [ -n "${{MOCK_IMPORT_ERRORS_FILE:-}}" ] && [ -f "$MOCK_IMPORT_ERRORS_FILE" ]; then
+      cnt=$(wc -l < "$MOCK_IMPORT_ERRORS_FILE")
+      echo $((cnt + 1)) > "$MOCK_IMPORT_ERRORS_FILE.tmp"
+      printf 'x\n' >> "$MOCK_IMPORT_ERRORS_FILE"
+      if [ "$cnt" -eq 0 ]; then
+        printf '%s\n' "${{MOCK_IMPORT_ERRORS_BEFORE:-}}"
+      else
+        printf '%s\n' "${{MOCK_IMPORT_ERRORS_AFTER:-${{MOCK_IMPORT_ERRORS_BEFORE:-}}}}"
+      fi
+      exit 0
+    fi
+    printf '%s\n' "${{MOCK_IMPORT_ERRORS_BEFORE:-}}"
     exit 0
   fi
   if [[ "$sql" == *"next_dagrun_create_after"* ]]; then
@@ -410,9 +421,24 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
     assert "clubelo-inflight" in res.stderr
     inflight.unlink()
 
-    # 4. --apply-app-layer succeeds when idle, activates markers & rewrites crontab idempotently
-    res = subprocess.run([str(WAVE3_SCRIPT), "--apply-app-layer"], env=env, capture_output=True, text=True, check=False)
+    # 4. --apply-app-layer succeeds with unchanged pre-existing legacy import_errors
+    legacy_ie = "/opt/airflow/dags/dag_backup_whoscored_storage.py\n/opt/airflow/dags/dag_canary_whoscored_proxy.py"
+    ie_counter = tmp_path / "ie_calls.log"
+    ie_counter.write_text("", encoding="utf-8")
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--apply-app-layer"],
+        env={
+            **env,
+            "MOCK_IMPORT_ERRORS_FILE": str(ie_counter),
+            "MOCK_IMPORT_ERRORS_BEFORE": legacy_ie,
+            "MOCK_IMPORT_ERRORS_AFTER": legacy_ie,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert res.returncode == 0, res.stderr
+    assert "OK import_error baseline preserved (before=2 after=2)" in res.stdout
     assert "APPLY_APP_LAYER_RESULT=OK" in res.stdout
     assert (p["opt_dir"] / "current").is_symlink()
     assert os.readlink(p["opt_dir"] / "current") == "base-tree"
@@ -426,6 +452,38 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
     assert "up -d --no-deps --force-recreate airflow-scheduler" in docker_ops
 
     bk_dir = next(line.split("=", 1)[1] for line in res.stdout.splitlines() if line.startswith("BACKUP_DIR="))
+
+    # 4a. --apply-app-layer fails closed when a NEW import_error appears after recreate
+    ie_counter2 = tmp_path / "ie_calls2.log"
+    ie_counter2.write_text("", encoding="utf-8")
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--apply-app-layer"],
+        env={
+            **env,
+            "MOCK_IMPORT_ERRORS_FILE": str(ie_counter2),
+            "MOCK_IMPORT_ERRORS_BEFORE": legacy_ie,
+            "MOCK_IMPORT_ERRORS_AFTER": legacy_ie + "\n/opt/airflow/dags/dag_broken_new.py",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "new import_error(s) after Wave 3 app-layer cutover" in res.stderr
+    assert "dag_broken_new.py" in res.stderr
+
+    # 4b-pre. --rollback fails closed BEFORE touching crontab if a legacy env layer is missing
+    cron_before_rb = p["crontab"].read_text(encoding="utf-8")
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--rollback", bk_dir],
+        env={**env, "LEGACY_BASE_ENV_FILES": f"{p['legacy_base'] / 'base.cfg'}:{tmp_path / 'missing.cfg'}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "legacy env layer missing" in res.stderr
+    assert p["crontab"].read_text(encoding="utf-8") == cron_before_rb
 
     # 4b. --rollback refuses if core services already moved to NEW_BASE_TREE
     res = subprocess.run(
