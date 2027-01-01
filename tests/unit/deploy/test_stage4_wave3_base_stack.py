@@ -156,7 +156,10 @@ def _make_wave3_sandbox(tmp_path: Path) -> tuple[dict[str, str], dict[str, Path]
     legacy_base = tmp_path / "legacy-base"
     for sub in ("dags", "scrapers", "scripts", "configs/trino", "configs/seaweedfs", "docker/images/postgres", "transform", "logs/proxy_filter", "logs/fbref/proxy_filter", ".git"):
         (legacy_base / sub).mkdir(parents=True)
-    (legacy_base / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (legacy_base / "compose.yaml").write_text(
+        "services:\n  app:\n    environment:\n      LEGACY_REF: ${LEGACY_REF:-}\n      ENGINE_REF: ${ENGINE_REF:-}\n",
+        encoding="utf-8",
+    )
     (legacy_base / "dags" / "custom_live.py").write_text("# in-place modified\n", encoding="utf-8")
     (legacy_base / "configs" / "trino" / "jvm.config").write_text("-Xmx4G\n", encoding="utf-8")
     (legacy_base / "scripts" / "seaweedfs_legacy_entrypoint.sh").write_text("#!/bin/sh\n", encoding="utf-8")
@@ -164,7 +167,10 @@ def _make_wave3_sandbox(tmp_path: Path) -> tuple[dict[str, str], dict[str, Path]
     (legacy_base / "logs" / "proxy_filter" / "bytes.json").write_text('{"b":1}\n', encoding="utf-8")
     (legacy_base / "logs" / "proxy_filter" / "bytes.json.tmp-1234").write_text("transient\n", encoding="utf-8")
     (legacy_base / "logs" / "fbref" / "proxy_filter" / "bytes.json").write_text('{"b":2}\n', encoding="utf-8")
-    (legacy_base / "base.cfg").write_text(f"PUBLIC_IP=127.0.0.1\nSHARED_KEY=from_layer1\nLEGACY_REF={legacy_base}/foo\n", encoding="utf-8")
+    (legacy_base / "base.cfg").write_text(
+        f"PUBLIC_IP=127.0.0.1\nSHARED_KEY=from_layer1\nLEGACY_REF={legacy_base}/foo\nUNUSED_OLD_DIR={tmp_path / 'legacy-fbref'}/stale\n",
+        encoding="utf-8",
+    )
     (legacy_base / "layer2.cfg").write_text("SHARED_KEY=from_layer2\nLAYER2_ONLY=yes\n", encoding="utf-8")
     (legacy_base / "shared_pool.list").write_text("p1\n", encoding="utf-8")
 
@@ -250,6 +256,10 @@ fi
 if [ "${{1:-}}" = "inspect" ]; then
   if [ -n "${{MOCK_INSPECT_REFS:-}}" ] && [[ "$*" == *"wd="* ]]; then
     echo "$MOCK_INSPECT_REFS"
+    exit 0
+  fi
+  if [[ "$*" == *"com.docker.compose.project"* ]] && [[ "$*" != *"wd="* ]] && [[ "$*" != *"working_dir"* ]]; then
+    echo "${{MOCK_DRIVER_INSPECT:-fotmob-airflow|/opt/fotmob/b6-runtime/dags }}"
     exit 0
   fi
   if [[ "$*" == *"PidsLimit"* ]]; then
@@ -379,10 +389,14 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
     assert res.returncode != 0
     assert "still has active reference" in res.stderr
 
-    # 2b. --stage merges layered env files (later wins), copies tree byte-for-byte, skips .tmp, creates NO active markers
-    (p["legacy_base"] / "base.cfg").write_text("PUBLIC_IP=127.0.0.1\nSHARED_KEY=from_layer1\n", encoding="utf-8")
+    # 2b. --stage merges layered env files (later wins), drops unreferenced legacy-path keys, skips .tmp, creates NO active markers
+    (p["legacy_base"] / "base.cfg").write_text(
+        f"PUBLIC_IP=127.0.0.1\nSHARED_KEY=from_layer1\nUNUSED_OLD_DIR={p['legacy_fbref']}/stale\n",
+        encoding="utf-8",
+    )
     res = subprocess.run([str(WAVE3_SCRIPT), "--stage"], env=env, capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
+    assert "dropped unused legacy-path key(s): UNUSED_OLD_DIR" in res.stdout
     assert "BASE_TREE_PARITY_OK" in res.stdout
     assert "STAGE_RESULT=OK" in res.stdout
     assert (p["opt_dir"] / "base-tree" / "dags" / "custom_live.py").read_text(encoding="utf-8") == "# in-place modified\n"
@@ -393,6 +407,7 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
     assert not (p["opt_dir"] / "current").exists()
     assert not (p["varlib"] / "data-platform" / "active").exists()
     staged_cfg = (p["etc_dir"] / "platform.cfg").read_text(encoding="utf-8")
+    assert "UNUSED_OLD_DIR=" not in staged_cfg
     assert "SHARED_KEY=from_layer2" in staged_cfg
     assert "SHARED_KEY=from_layer1" not in staged_cfg
     assert "LAYER2_ONLY=yes" in staged_cfg
@@ -621,3 +636,55 @@ def test_wave2a_check_reports_proxy_mount_and_pool_file(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stderr
     assert "WHOSCORED_PROXY_MOUNT=/mock/mount" in res.stdout
     assert "WS_PROXY_HOST_FILE=present" in res.stdout
+
+
+def test_wave3_driver_check_exempts_isolated_and_blocks_shared_or_host(tmp_path: Path) -> None:
+    env, p = _make_wave3_sandbox(tmp_path)
+    (p["legacy_base"] / "base.cfg").write_text("PUBLIC_IP=127.0.0.1\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    _write_exe(bin_dir / "pgrep", "#!/usr/bin/env bash\necho 4242\n")
+    proc_root = tmp_path / "mock-proc"
+    (proc_root / "4242").mkdir(parents=True)
+    cid = "a" * 64
+    env_common = {**env, "PROC_ROOT_OVERRIDE": str(proc_root)}
+
+    # 1. Host process (no docker scope in cgroup) -> blocked fail-closed
+    (proc_root / "4242" / "cgroup").write_text("0::/user.slice/session-1.scope\n", encoding="utf-8")
+    res = subprocess.run([str(WAVE3_SCRIPT), "--apply-app-layer"], env=env_common, capture_output=True, text=True, check=False)
+    assert res.returncode != 0
+    assert "active shared scraper driver process found (pid=4242)" in res.stderr
+
+    # 2. Container in data-platform project -> blocked fail-closed
+    (proc_root / "4242" / "cgroup").write_text(f"0::/system.slice/docker-{cid}.scope\n", encoding="utf-8")
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--apply-app-layer"],
+        env={**env_common, "MOCK_DRIVER_INSPECT": "data-platform|/opt/other"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "active shared scraper driver process found (pid=4242, project=data-platform)" in res.stderr
+
+    # 3. Isolated container mounting shared code tree -> blocked fail-closed
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--apply-app-layer"],
+        env={**env_common, "MOCK_DRIVER_INSPECT": f"custom-airflow|{p['legacy_base']}/dags"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "active shared scraper driver process found" in res.stderr
+
+    # 4. Isolated fotmob-airflow container with non-overlapping mounts -> exempted and succeeds
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--apply-app-layer"],
+        env={**env_common, "MOCK_DRIVER_INSPECT": "fotmob-airflow|/opt/fotmob/b6-runtime/dags"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "OK exempted 1 isolated container scraper PID(s)" in res.stdout
+    assert "APPLY_APP_LAYER_RESULT=OK" in res.stdout
