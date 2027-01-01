@@ -732,3 +732,91 @@ def test_cli_reads_one_report_and_writes_versioned_acceptance(tmp_path) -> None:
         "included_count": 1,
         "scope_count": 1,
     }
+
+
+def test_continuous_history_lane_accepts_preserved_calendar_unavailable_reason_on_authorized_deferral() -> None:
+    contract = _contract_dict(
+        build_catalog_contract(
+            catalog_batch_id="catalog-batch-1",
+            catalog_content_hash="a" * 64,
+            classifier_version="fotmob-men-v1",
+            included_ids=[47, 9091],
+            scopes=((47, "2025/2026"), (9091, "2012")),
+            entities=("season",),
+            entity_policy={},
+        )
+    )
+    deferred_attempt = {
+        "competition_id": 9091,
+        "source_season_key": "2012",
+        "plan_signature": contract["plan_signature"],
+        "attempt_count": 5,
+        "last_attempt_at": (NOW - timedelta(minutes=10)).isoformat(),
+        "next_retry_at": (NOW + timedelta(minutes=1)).isoformat(),
+        "outcome": "deferred",
+        "reason": "source_calendar_unavailable",
+        "attempt_identities": ["prev-1:9091=2012"],
+    }
+    report = {
+        "run_id": "run-history-defer",
+        "mode": "backfill",
+        "status": "partial_success",
+        "complete": False,
+        "completed_at": NOW.isoformat(),
+        "budget": {"proxy_bytes": 0},
+        "selection": {
+            "scope_lane": "history",
+            "catalog_contract": contract,
+            "entities": ["season"],
+            "catalog_ids": [47, 88, 9091],
+            "catalog_decisions": [
+                _included_decision(47),
+                _excluded_decision(88),
+                _included_decision(9091),
+            ],
+            "scope_plan_signature": contract["plan_signature"],
+            "planned_scopes": ["47=2025/2026", "9091=2012"],
+            "completed_scopes": ["47=2025/2026"],
+            "scope_attempts": [_attempt(contract), deferred_attempt],
+            "completed_transfer_competition_ids": [],
+            "transfer_plan_signature": None,
+            "deferrals": [
+                {
+                    "kind": "deadline",
+                    "target_type": "scope",
+                    "targets": ["9091=2012"],
+                    "reason": "run deadline deferred scope",
+                }
+            ],
+        },
+    }
+
+    ok_result = acceptance.validate_report(
+        report, now=NOW, require_full_completion=False
+    )
+    assert ok_result.ok is True, ok_result.errors
+
+    # Arbitrary mismatched reason must stay rejected.
+    bad_reason = json.loads(json.dumps(report))
+    bad_reason["selection"]["scope_attempts"][1]["reason"] = "unexpected other reason"
+    bad_reason_res = acceptance.validate_report(
+        bad_reason, now=NOW, require_full_completion=False
+    )
+    assert bad_reason_res.ok is False
+    assert any(
+        "reason differs from deferral evidence" in error
+        for error in bad_reason_res.errors
+    ), bad_reason_res.errors
+
+    # Current lane must not inherit the history-only calendar preservation rule.
+    current_lane = json.loads(json.dumps(report))
+    current_lane["mode"] = "refresh"
+    current_lane["selection"]["scope_lane"] = "current"
+    current_lane_res = acceptance.validate_report(
+        current_lane, now=NOW, require_full_completion=False
+    )
+    assert current_lane_res.ok is False
+    assert any(
+        "reason differs from deferral evidence" in error
+        for error in current_lane_res.errors
+    ), current_lane_res.errors

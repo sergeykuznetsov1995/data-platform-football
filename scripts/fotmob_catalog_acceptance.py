@@ -444,7 +444,11 @@ def _scope_attempts(
                 errors.append(
                     f"deferred scope {token!r} lacks explicit budget/deadline evidence"
                 )
-            elif reason != evidence.get("reason"):
+            elif reason != evidence.get("reason") and not (
+                lane == "history"
+                and reason == "source_calendar_unavailable"
+                and evidence.get("kind") in {"budget", "deadline"}
+            ):
                 errors.append(
                     f"deferred scope {token!r} reason differs from deferral evidence"
                 )
