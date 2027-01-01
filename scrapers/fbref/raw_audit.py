@@ -1115,6 +1115,7 @@ def _audit_one(
     history_key = store._v2_target_history_manifest_key(
         target, logical_refresh_id
     )
+    imported = None
     if store._exists(history_key):
         history = store._fetch_record(store._read_json(history_key), history_key)
         if history != record:
@@ -1147,7 +1148,8 @@ def _audit_one(
             )
         mirrored = store._fetch_record(store._read_json(mirror_key), mirror_key)
         store._validate_recovery_identity(target, mirrored, version="v2")
-        if store._fetch_order(mirrored) < store._fetch_order(record):
+        expected_floor = imported if imported is not None else record
+        if store._fetch_order(mirrored) < store._fetch_order(expected_floor):
             raise RawAuditError(
                 f"latest target pointer regressed for {record.target_id}"
             )
