@@ -477,7 +477,7 @@ class HistoryState:
         with self._connect() as con:
             rows = con.execute(
                 "SELECT member_hash FROM proxy_health "
-                "WHERE bad_until > ? AND last_error != 'direct_http_403'",
+                "WHERE bad_until > ? AND last_error NOT IN ('direct_http_403', 'direct_http_403_after_replay')",
                 (float(now),),
             ).fetchall()
         return {str(r[0]) for r in rows}

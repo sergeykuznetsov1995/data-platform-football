@@ -6853,3 +6853,150 @@ def test_direct_http_403_does_not_rotate_onto_already_quarantined_proxies(
     assert seen == ["http://poolu:poolpw@pool.example.io:10000"]
     assert transport.stats.pool_rotations_cloudflare == 0
     assert len(fs.get_calls) == 1
+
+
+@pytest.mark.unit
+def test_replay_browser_identity_aligns_linux_chromium_client_hints(
+    monkeypatch, tmp_path
+):
+    from curl_cffi.requests import Session as CurlSession
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    HistoryState(state_db)
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    linux_ua = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/142.0.7444.175 Safari/537.36"
+    )
+    s1 = CurlSession(impersonate="chrome142", trust_env=False)
+    monkeypatch.setattr(
+        s1, "get", lambda *a, **kw: CF_DIRECT
+    )
+    fs = FakeFSClient(
+        {
+            "html": OK_HTML.decode(),
+            "status": 200,
+            "cookies": [
+                {"name": "cf_clearance", "value": "linux-tok", "domain": ".whoscored.com"}
+            ],
+            "userAgent": linux_ua,
+        }
+    )
+    t1, _ = _cf_pool_transport(
+        monkeypatch, tmp_path, [s1], fs, pool_size=1, attempts=2
+    )
+    res = t1.fetch("https://www.whoscored.com/Matches/401/Live")
+    assert res.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert t1._direct_http.headers["User-Agent"] == linux_ua
+    assert t1._direct_http.headers["sec-ch-ua-platform"] == '"Linux"'
+    assert t1._direct_http.headers["sec-ch-ua-mobile"] == "?0"
+    assert 'v="142"' in t1._direct_http.headers["sec-ch-ua"]
+
+    # Fresh transport restoring cached proxy cookies aligns Client Hints too.
+    s2 = CurlSession(impersonate="chrome142", trust_env=False)
+    t2, _ = _cf_pool_transport(
+        monkeypatch, tmp_path, [s2], FakeFSClient(), pool_size=1, attempts=2
+    )
+    assert t2._loaded_cached_cookies is True
+    assert s2.headers["User-Agent"] == linux_ua
+    assert s2.headers["sec-ch-ua-platform"] == '"Linux"'
+    assert s2.headers["sec-ch-ua-mobile"] == "?0"
+    assert 'v="142"' in s2.headers["sec-ch-ua"]
+    assert s2.cookies.get("cf_clearance") == "linux-tok"
+    t2.close()
+    t1.close()
+
+
+@pytest.mark.unit
+def test_warm_browser_session_preserved_across_match_chunk_when_direct_http_403_persists(
+    monkeypatch, tmp_path
+):
+    import time as _time
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+    monkeypatch.delenv(transport_module.DIRECT_CF_ROTATIONS_ENV, raising=False)
+    monkeypatch.delenv(transport_module.DIRECT_BROWSER_ATTEMPTS_ENV, raising=False)
+
+    pool = tmp_path / "pool.txt"
+    pool.write_text(
+        "".join(f"pool.example.io:{10000 + i}:poolu:poolpw\n" for i in range(4))
+    )
+    monkeypatch.setenv("WHOSCORED_PROXY_FILE", str(pool))
+    monkeypatch.setenv(transport_module.POOL_CHALLENGE_ROTATION_ENV, "1")
+
+    seen = []
+    sessions = [FakeHTTPSession(CF_DIRECT, CF_DIRECT, CF_DIRECT) for _ in range(4)]
+
+    def factory(proxy_url):
+        seen.append(proxy_url)
+        return sessions.pop(0)
+
+    fs = FakeFSClient(
+        *[
+            {
+                "html": OK_HTML.decode(),
+                "status": 200,
+                "cookies": [
+                    {
+                        "name": "cf_clearance",
+                        "value": "warm-match-tok",
+                        "domain": ".whoscored.com",
+                    }
+                ],
+                "userAgent": (
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/142.0.7444.175 Safari/537.36"
+                ),
+            }
+            for _ in range(5)
+        ]
+    )
+    transport = WhoScoredTransport(
+        direct_fs_client=fs,
+        http_session_factory=factory,
+        direct_http_attempts=1,
+        direct_http_retry_backoff_seconds=0,
+        browser_retry_backoff_seconds=0,
+        browser_retry_jitter_seconds=0,
+        context=TransportContext(transport_policy="direct_only"),
+    )
+
+    for idx in range(1, 6):
+        res = transport.fetch(f"https://www.whoscored.com/Matches/{500 + idx}/Live")
+        assert res.route is TransportRoute.DIRECT_FLARESOLVERR
+
+    # Match 1 does cold direct rotations (3 members tried), opens 1 warm FS session.
+    # Matches 2..5 preserve that exact warm FS session without cold rotations/destroys.
+    assert len(seen) == 3
+    assert transport.stats.browser_sessions == 1
+    assert len(fs.created) == 1
+    assert fs.destroyed == []
+    assert hs.get_proxy_cookies(transport_module._proxy_member_hash(seen[-1]), now=_time.time()) is not None
+    assert hs.bad_proxy_members(now=_time.time()) == set()
+    # Member #3 saw Match 1 (cold 403 before opening FS) and Match 2 (one post-replay 403 ->
+    # _direct_403_after_replay == 1); Matches 3..5 skipped direct_http completely.
+    assert [url for url, _, _ in transport._direct_http.calls] == [
+        "https://www.whoscored.com/Matches/501/Live",
+        "https://www.whoscored.com/Matches/502/Live",
+    ]
+    assert seen[-1] not in transport_module._UNSOLVED_CHALLENGE_MEMBERS
+
+
+@pytest.mark.unit
+def test_bad_proxy_members_ignores_direct_http_403_after_replay(tmp_path):
+    import time as _time
+    from scrapers.whoscored.history_state import HistoryState
+
+    hs = HistoryState(tmp_path / "history.sqlite")
+    now_ts = _time.time()
+    hs.record_proxy_failure("cold-403", now=now_ts, error="direct_http_403")
+    hs.record_proxy_failure("replay-403", now=now_ts, error="direct_http_403_after_replay")
+    hs.record_proxy_failure("real-browser", now=now_ts, error="browser:WhoScoredTransportError")
+    assert hs.bad_proxy_members(now=now_ts) == {"real-browser"}
