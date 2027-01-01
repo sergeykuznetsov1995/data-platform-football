@@ -197,21 +197,41 @@ PY
 }
 
 merge_env_files() {
-  local dst="$1" spec="$2"
-  python3 - "$dst" "$spec" <<'PY'
+  local dst="$1" spec="$2" compose_spec="${3:-}" legacy_spec="${4:-}"
+  python3 - "$dst" "$spec" "$compose_spec" "$legacy_spec" <<'PY'
 import os
 import re
 import stat
 import sys
 import tempfile
 
-dst, spec = sys.argv[1], sys.argv[2]
+dst, spec, compose_spec, legacy_spec = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 files = [p for p in spec.split(":") if p]
 if not files:
     raise SystemExit("ERROR: LEGACY_BASE_ENV_FILES is empty")
 for path in files:
     if not os.path.isfile(path):
         raise SystemExit(f"ERROR: required legacy env layer missing: {path}")
+
+referenced_keys: set[str] | None = None
+compose_files = [p for p in compose_spec.split(":") if p and os.path.isfile(p)]
+legacy_prefixes = [p for p in legacy_spec.split(":") if p]
+if compose_files and legacy_prefixes:
+    referenced_keys = set()
+    INTERP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)")
+    BARE_MAP_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:#.*)?$")
+    BARE_LIST_RE = re.compile(r"^\s*-\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:#.*)?$")
+    for cpath in compose_files:
+        with open(cpath, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                for m in INTERP_RE.finditer(raw_line):
+                    referenced_keys.add(m.group(1))
+                bm = BARE_MAP_RE.match(raw_line)
+                if bm:
+                    referenced_keys.add(bm.group(1))
+                bl = BARE_LIST_RE.match(raw_line)
+                if bl:
+                    referenced_keys.add(bl.group(1))
 
 KEY_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 order: list[str] = []
@@ -231,12 +251,28 @@ for path in files:
                 order.append(key)
             values[key] = val
 
+dropped_keys: list[str] = []
+final_order: list[str] = []
+for key in order:
+    val = values[key]
+    if (
+        referenced_keys is not None
+        and key not in referenced_keys
+        and any(prefix in val for prefix in legacy_prefixes)
+    ):
+        dropped_keys.append(key)
+        continue
+    final_order.append(key)
+
+if dropped_keys:
+    print(f"dropped unused legacy-path key(s): {', '.join(sorted(dropped_keys))}")
+
 dir_name = os.path.dirname(os.path.abspath(dst))
 os.makedirs(dir_name, exist_ok=True)
 fd, tmp = tempfile.mkstemp(prefix=".envmrg-", dir=dir_name)
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        for key in order:
+        for key in final_order:
             fh.write(f"{key}={values[key]}\n")
         fh.flush()
         os.fsync(fh.fileno())
@@ -799,7 +835,9 @@ stage_files() {
     exit 1
   fi
 
-  merge_env_files "$NEW_PLATFORM_ENV" "$LEGACY_BASE_ENV_FILES"
+  local compose_spec="$NEW_BASE_TREE/compose.yaml:$OVERRIDE_FILE:$REGISTRY_COMPOSE_FILE"
+  local legacy_spec="$LEGACY_BASE_TREE:$LEGACY_WS954_RUNTIME:$LEGACY_FBREF_RUNTIME:$LEGACY_SS_RUNTIME:$LEGACY_FBREF_SECRETS:$LEGACY_ENGINE29:$LEGACY_STACK_RECOVERY"
+  merge_env_files "$NEW_PLATFORM_ENV" "$LEGACY_BASE_ENV_FILES" "$compose_spec" "$legacy_spec"
   set_env_key "$NEW_PLATFORM_ENV" "AIRFLOW_LOGS_HOST_DIR" "$AIRFLOW_LOGS_HOST_DIR_VAL"
   set_env_key "$NEW_PLATFORM_ENV" "DPF_GATEWAY_LOGS_HOST_DIR" "$NEW_GATEWAY_LOGS"
   set_env_key "$NEW_PLATFORM_ENV" "PLATFORM_PROXY_FILE_HOST_PATH" "$NEW_FBREF_PROXY_FILE"
@@ -827,6 +865,10 @@ stage_files() {
     exit 1
   elif [ "$ref_rc" -ne 1 ]; then
     exit 1
+  fi
+
+  if [ "${VERIFY_PARITY_SKIP:-0}" != "1" ]; then
+    dp_compose config --quiet
   fi
 }
 
@@ -921,6 +963,108 @@ print(f"OK import_error baseline preserved (before={len(before)} after={len(afte
 PY
 }
 
+check_no_shared_drivers() {
+  local pids rc=0
+  pids=$(pgrep -f "$SHARED_DRIVER_RE" 2>/dev/null) || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    return 0
+  elif [ "$rc" -ne 0 ]; then
+    echo "ERROR: refusing app-layer cutover — pgrep failed (rc=$rc)" >&2
+    return 1
+  fi
+  python3 - "$$" "$LEGACY_BASE_TREE" "$NEW_BASE_TREE" "${PROC_ROOT_OVERRIDE:-/proc}" "$pids" <<'PY'
+import os
+import re
+import subprocess
+import sys
+
+self_pid = sys.argv[1]
+legacy_root = os.path.normpath(sys.argv[2])
+new_root = os.path.normpath(sys.argv[3])
+proc_root = sys.argv[4]
+raw_pids = sys.argv[5].split()
+
+DOCKER_RE = re.compile(r"(?:^|/)(?:docker-([0-9a-f]{64})\.scope|docker/([0-9a-f]{64}))(?:/|$)")
+protected_roots = [
+    os.path.normpath(os.path.join(root, sub))
+    for root in (legacy_root, new_root)
+    for sub in ("dags", "scrapers", "scripts")
+]
+
+
+def overlaps(a: str, b: str) -> bool:
+    a_n = os.path.normpath(a)
+    b_n = os.path.normpath(b)
+    return a_n == b_n or a_n.startswith(b_n + "/") or b_n.startswith(a_n + "/")
+
+
+def extract_cid(cgroup_text: str) -> str | None:
+    cids = set()
+    for line in cgroup_text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            return None
+        m = DOCKER_RE.search(parts[2])
+        if m:
+            cids.add(m.group(1) or m.group(2))
+    return next(iter(cids)) if len(cids) == 1 else None
+
+
+my_pid = str(os.getpid())
+exempt = 0
+for pid in sorted(set(raw_pids)):
+    if pid in (self_pid, my_pid) or not pid.isdigit():
+        continue
+    cg_path = os.path.join(proc_root, pid, "cgroup")
+    try:
+        with open(cg_path, "r", encoding="utf-8") as fh:
+            cg_text = fh.read()
+    except FileNotFoundError:
+        continue
+    except OSError:
+        raise SystemExit(
+            f"ERROR: refusing app-layer cutover — unreadable cgroup for driver pid={pid}"
+        )
+
+    cid = extract_cid(cg_text)
+    if not cid:
+        raise SystemExit(
+            f"ERROR: refusing app-layer cutover — active shared scraper driver process found (pid={pid})"
+        )
+
+    proc = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "--format",
+            '{{index .Config.Labels "com.docker.compose.project"}}|{{range .Mounts}}{{.Source}} {{end}}',
+            cid,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"ERROR: refusing app-layer cutover — cannot inspect container for driver pid={pid}"
+        )
+    project, _, mounts_raw = proc.stdout.strip().partition("|")
+    mounts = [m for m in mounts_raw.split() if m]
+    if (
+        not project
+        or project == "data-platform"
+        or any(overlaps(src, prot) for src in mounts for prot in protected_roots)
+    ):
+        raise SystemExit(
+            f"ERROR: refusing app-layer cutover — active shared scraper driver process found (pid={pid}, project={project or 'unknown'})"
+        )
+    exempt += 1
+
+if exempt:
+    print(f"OK exempted {exempt} isolated container scraper PID(s)")
+PY
+}
+
 apply_app_layer_mode() {
   local shared_busy ts bk svc ie_before ie_after
   check_repo_clean
@@ -947,10 +1091,7 @@ apply_app_layer_mode() {
     exit 1
   fi
   query_shared_next_run_margin || exit 1
-  if pgrep -f "$SHARED_DRIVER_RE" >/dev/null 2>&1; then
-    echo "ERROR: refusing app-layer cutover — active shared scraper driver process found" >&2
-    exit 1
-  fi
+  check_no_shared_drivers || exit 1
 
   ts=$(date -u +%Y%m%dT%H%M%SZ)
   bk="$BACKUP_ROOT/stage4-wave3-app-$ts"
