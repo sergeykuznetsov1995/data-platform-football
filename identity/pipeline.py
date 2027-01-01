@@ -365,6 +365,7 @@ def run_incremental_pipeline(
                 )
 
                 resolve_fn(store, run_id)
+                store.trim_memory()
 
                 staled_count = 0
                 if config.mark_missing_stale and covered_namespaces_keys:
@@ -413,6 +414,7 @@ def run_incremental_pipeline(
 
                 publish_summary: PublishSummary | None = None
                 if iceberg_writer is not None:
+                    store.trim_memory()
                     publish_summary = iceberg_writer.publish_store(
                         store,
                         run_id=run_id,
