@@ -210,20 +210,79 @@ def test_adaptive_capture_falls_back_to_camoufox_and_latches_process(bad_record)
     assert safari.exited is True
     assert camoufox.exited is True
     assert limiter.config.max_requests == 20
-    assert safari_capture.is_safari_challenged() is True
+    assert safari_capture.safari_challenge_streak() == 1
+    assert safari_capture.is_safari_challenged() is False
 
-    # Next session in same process skips Safari completely.
-    safari2_calls = []
-    camoufox2 = _FakeCapture([], used_browser=True)
+    # Next lease with a clean exit still tries zero-warmup Safari and resets the streak.
+    safari2 = _FakeCapture(
+        [{"status": 200, "json": {"ok": 2}, "challenge": False, "body": b'{"ok":2}', "headers": {}}],
+        used_browser=False,
+    )
     adaptive2 = safari_capture.SofascoreAdaptiveCapture(
         proxy={"server": "http://gw:8080"},
         rate_limiter_obj=limiter,
-        safari_factory=lambda **kw: safari2_calls.append(True),
-        camoufox_factory=lambda **kw: camoufox2,
+        safari_factory=lambda **kw: safari2,
+        camoufox_factory=lambda **kw: pytest.fail("clean lease must stay on Safari"),
     )
     with adaptive2:
-        assert adaptive2.used_browser is True
-    assert safari2_calls == []
+        rec2 = adaptive2.fetch_api_json("/api/v1/event/10")
+        assert rec2["status"] == 200
+        assert adaptive2.used_browser is False
+    assert safari_capture.safari_challenge_streak() == 0
+    assert safari_capture.is_safari_challenged() is False
+
+    # SAFARI_PROCESS_LATCH_STREAK consecutive challenged leases latch process-wide.
+    for expected_streak in range(1, safari_capture.SAFARI_PROCESS_LATCH_STREAK + 1):
+        sf_bad = _FakeCapture([bad_record], used_browser=False)
+        cf_ok = _FakeCapture(
+            [{"status": 200, "json": {"ok": expected_streak}, "challenge": False, "body": b"{}", "headers": {}}],
+            used_browser=True,
+        )
+        ad = safari_capture.SofascoreAdaptiveCapture(
+            proxy={"server": "http://gw:8080"},
+            rate_limiter_obj=limiter,
+            safari_factory=lambda _sf=sf_bad, **kw: _sf,
+            camoufox_factory=lambda _cf=cf_ok, **kw: _cf,
+        )
+        with ad:
+            ad.warm_exact_json("https://www.sofascore.com/")
+            assert ad.fetch_api_json(f"/api/v1/event/{100 + expected_streak}")["status"] == 200
+        assert safari_capture.safari_challenge_streak() == expected_streak
+        assert safari_capture.is_safari_challenged() is (
+            expected_streak >= safari_capture.SAFARI_PROCESS_LATCH_STREAK
+        )
+
+    # Once latched, the next lease skips Safari completely on __enter__.
+    safari_skipped = []
+    camoufox_latched = _FakeCapture([], used_browser=True)
+    adaptive_latched = safari_capture.SofascoreAdaptiveCapture(
+        proxy={"server": "http://gw:8080"},
+        rate_limiter_obj=limiter,
+        safari_factory=lambda **kw: safari_skipped.append(True),
+        camoufox_factory=lambda **kw: camoufox_latched,
+    )
+    with adaptive_latched:
+        assert adaptive_latched.used_browser is True
+    assert safari_skipped == []
+
+
+def test_adaptive_capture_validates_process_latch_streak():
+    for bad in (0, -1, True, False):
+        with pytest.raises(ValueError, match="process_latch_streak"):
+            safari_capture.SofascoreAdaptiveCapture(
+                proxy={"server": "http://gw:8080"},
+                process_latch_streak=bad,
+            )
+
+
+def test_adaptive_capture_single_challenge_does_not_affect_explicit_mark():
+    assert safari_capture.safari_challenge_streak() == 0
+    safari_capture.mark_safari_challenged()
+    assert safari_capture.is_safari_challenged() is True
+    assert safari_capture.safari_challenge_streak() == safari_capture.SAFARI_PROCESS_LATCH_STREAK
+    safari_capture.record_safari_clean_response()
+    assert safari_capture.is_safari_challenged() is True
+    assert safari_capture.safari_challenge_streak() == safari_capture.SAFARI_PROCESS_LATCH_STREAK
 
 
 def test_lease_safari_fallback_discovery_client_tracks_zero_browser_until_fallback():
@@ -365,6 +424,37 @@ def test_adaptive_capture_treats_captcha_redirect_as_challenge():
         rec = adaptive.fetch_api_json("/api/v1/event/12")
     assert rec["status"] == 200
     assert adaptive._browser_session_count == 1
+    assert safari_capture.safari_challenge_streak() == 1
+    assert safari_capture.is_safari_challenged() is False
+
+    # Explicit process_latch_streak=1 latches immediately on the first challenged lease.
+    safari2 = _FakeCapture(
+        [
+            {
+                "status": 302,
+                "json": None,
+                "challenge": False,
+                "body": b"",
+                "headers": {"Location": "https://www.sofascore.com/captcha.html"},
+            }
+        ],
+        used_browser=False,
+    )
+    camoufox2 = _FakeCapture(
+        [{"status": 200, "json": {"ok": 4}, "challenge": False, "body": b'{"ok":4}', "headers": {}}],
+        used_browser=True,
+    )
+    adaptive2 = safari_capture.SofascoreAdaptiveCapture(
+        proxy={"server": "http://gw:8080"},
+        rate_limiter_obj=limiter,
+        process_latch_streak=1,
+        safari_factory=lambda **kw: safari2,
+        camoufox_factory=lambda **kw: camoufox2,
+    )
+    with adaptive2:
+        adaptive2.warm_exact_json("https://www.sofascore.com/")
+        rec2 = adaptive2.fetch_api_json("/api/v1/event/13")
+    assert rec2["status"] == 200
     assert safari_capture.is_safari_challenged() is True
 
 
@@ -491,7 +581,10 @@ def test_live_transport_counts_adaptive_browser_sessions_on_failure_and_retry(mo
     assert payload.browser_sessions == 1
     assert payload.status_code == 200
 
-    # (c) Already-challenged direct Camoufox dead-exit during warm reports browser_sessions=1.
+    # (c) Single challenged lease does not latch process-wide; latch explicitly to
+    # test direct Camoufox dead-exit during warm.
+    assert safari_capture.is_safari_challenged() is False
+    safari_capture.mark_safari_challenged()
     assert safari_capture.is_safari_challenged() is True
 
     class _DeadWarmCam(_FakeCapture):
