@@ -19,7 +19,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 import tempfile
 from typing import Any, Iterator, Mapping, Optional, Sequence
 
@@ -102,9 +101,11 @@ def _norm_season(value: object, *, table: str, row_idx: int) -> int:
 
 
 def _norm_league(value: object, *, table: str, row_idx: int) -> str:
-    text = _norm_str(value)
-    if text is None:
-        raise RuntimeError(f"{table}: row {row_idx} has NULL/blank league partition value")
+    if value is None:
+        raise RuntimeError(f"{table}: row {row_idx} has NULL league partition value")
+    text = str(value)
+    if not text.strip():
+        raise RuntimeError(f"{table}: row {row_idx} has blank league partition value")
     return text
 
 
@@ -164,10 +165,16 @@ def _partition_filter_expression(partitions: Sequence[tuple[str, int]]):
     ]
     if not terms:
         raise ValueError("affected partitions must be non-empty")
-    expr = terms[0]
-    for term in terms[1:]:
-        expr = Or(expr, term)
-    return expr
+    # Balanced binary tree avoids RecursionError at >= 500 partitions in PyIceberg.
+    while len(terms) > 1:
+        next_level = []
+        for idx in range(0, len(terms), 2):
+            if idx + 1 < len(terms):
+                next_level.append(Or(terms[idx], terms[idx + 1]))
+            else:
+                next_level.append(terms[idx])
+        terms = next_level
+    return terms[0]
 
 
 def _build_keep_mask(
@@ -436,7 +443,11 @@ def _control_maintenance_lock(control_run_purpose: str) -> Iterator[tuple[str, A
     finally:
         try:
             if acquired:
-                control.release_publication_lock(run_id)
+                try:
+                    control.release_publication_lock(run_id)
+                except Exception:
+                    if succeeded:
+                        raise
         finally:
             control.finish_run(run_id, succeeded=succeeded)
 
@@ -515,7 +526,7 @@ def run_dedup(
                 actual_removed = affected_arrow.num_rows - kept_arrow.num_rows
                 if actual_removed != plan.removed_rows:
                     raise RuntimeError(
-                        f"{table}: concurrent drift detected before commit "
+                        f"{table}: pinned snapshot row-count mismatch before commit "
                         f"(expected removed={plan.removed_rows}, actual={actual_removed})"
                     )
                 if table == "fbref_schedule":
@@ -540,6 +551,12 @@ def run_dedup(
                     "dpf.operation": "dedup-legacy-batches-2097",
                     "dpf.batch_id": str(control_run_id),
                 }
+                # Write-ahead receipt ensures rollback knows before_snapshot_id
+                # even if post-commit reload or verification raises.
+                entry["changed"] = True
+                entry["status"] = "commit_pending"
+                result["tables"].append(entry)
+                _atomic_write_json(receipt_path, result)
                 with tbl.transaction() as tx:
                     tx.delete(affected_expr, snapshot_properties=props)
                     if kept_arrow.num_rows > 0:
@@ -548,19 +565,25 @@ def run_dedup(
                 refreshed = writer.load_table(DATABASE, table)
                 snap = refreshed.current_snapshot()
                 after_snapshot_id = int(snap.snapshot_id) if snap is not None else None
+                entry["after_snapshot_id"] = after_snapshot_id
+                entry["status"] = "committed_unverified"
+                _atomic_write_json(receipt_path, result)
                 post_rows = _table_row_count(refreshed)
+                entry["verified_post_rows"] = post_rows
                 if post_rows != plan.after_rows:
+                    entry["status"] = "verification_failed"
+                    _atomic_write_json(receipt_path, result)
                     raise RuntimeError(
                         f"{table}: post-commit row count mismatch "
                         f"(actual={post_rows}, expected={plan.after_rows}; "
                         f"before_snapshot_id={plan.before_snapshot_id})"
                     )
-                entry["changed"] = True
-                entry["after_snapshot_id"] = after_snapshot_id
-                entry["verified_post_rows"] = post_rows
+                entry["status"] = "verified"
                 result["totals"]["changed_tables"] += 1
+            else:
+                entry["status"] = "unchanged"
+                result["tables"].append(entry)
 
-            result["tables"].append(entry)
             result["totals"]["before_rows"] += plan.before_rows
             result["totals"]["after_rows"] += plan.after_rows
             result["totals"]["removed_rows"] += plan.removed_rows
@@ -601,15 +624,28 @@ def rollback_from_receipt(
             tbl = writer.load_table(database, table)
             current = tbl.current_snapshot()
             current_snap = int(current.snapshot_id) if current is not None else None
-            if (
-                not force_discard_post_cleanup_writes
-                and current_snap != int(after_snap)
-            ):
-                raise RuntimeError(
-                    f"{table}: current snapshot {current_snap} differs from "
-                    f"receipt after_snapshot_id {after_snap}; pass "
-                    "--force-discard-post-cleanup-writes to override"
+            if current_snap == int(before_snap):
+                restored.append(
+                    {
+                        "table": table,
+                        "restored_snapshot_id": current_snap,
+                        "verified_rows": _table_row_count(tbl),
+                        "already_restored": True,
+                    }
                 )
+                continue
+            if not force_discard_post_cleanup_writes:
+                if after_snap is None:
+                    raise RuntimeError(
+                        f"{table}: receipt lacks after_snapshot_id; pass "
+                        "--force-discard-post-cleanup-writes to override"
+                    )
+                if current_snap != int(after_snap):
+                    raise RuntimeError(
+                        f"{table}: current snapshot {current_snap} differs from "
+                        f"receipt after_snapshot_id {after_snap}; pass "
+                        "--force-discard-post-cleanup-writes to override"
+                    )
             tbl.manage_snapshots().set_current_snapshot(
                 snapshot_id=int(before_snap)
             ).commit()

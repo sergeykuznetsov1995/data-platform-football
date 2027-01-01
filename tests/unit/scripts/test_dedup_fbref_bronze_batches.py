@@ -233,16 +233,7 @@ def test_dedup_multi_batch_and_legacy_null_preservation_and_snapshot_rollback(
     }
     assert clean_files_after == clean_files_before
 
-    # Rollback from receipt restores exact before snapshot and all original rows.
-    rolled = dedup.rollback_from_receipt(
-        writer, receipt_path, lock_factory=_fake_lock_factory
-    )
-    assert rolled["restored_count"] == 1
-    tbl_rolled = writer.load_table("bronze", "fbref_player_misc")
-    assert tbl_rolled.current_snapshot().snapshot_id == before_snap
-    assert _rows_by_key(tbl_rolled.scan().to_arrow()) == before_rows
-
-    # Refuse rollback if a newer post-cleanup snapshot exists.
+    # Refuse rollback if a newer post-cleanup snapshot exists (checked before rollback).
     receipt_data = json.loads(receipt_path.read_text(encoding="utf-8"))
     receipt_data["tables"][0]["after_snapshot_id"] = 999999999
     stale_receipt = tmp_path / "stale_receipt.json"
@@ -251,6 +242,15 @@ def test_dedup_multi_batch_and_legacy_null_preservation_and_snapshot_rollback(
         dedup.rollback_from_receipt(
             writer, stale_receipt, lock_factory=_fake_lock_factory
         )
+
+    # Rollback from real receipt restores exact before snapshot and all original rows.
+    rolled = dedup.rollback_from_receipt(
+        writer, receipt_path, lock_factory=_fake_lock_factory
+    )
+    assert rolled["restored_count"] == 1
+    tbl_rolled = writer.load_table("bronze", "fbref_player_misc")
+    assert tbl_rolled.current_snapshot().snapshot_id == before_snap
+    assert _rows_by_key(tbl_rolled.scan().to_arrow()) == before_rows
 
 
 def test_schedule_rollover_redirect_protection_rename_cleanup_and_match_id_guard(
@@ -388,3 +388,117 @@ def test_schedule_rollover_redirect_protection_rename_cleanup_and_match_id_guard
     )
     with pytest.raises(RuntimeError, match="Refusing fbref_schedule dedup: would lose 1 distinct match_id"):
         dedup.plan_table_dedup(tbl_bad, "fbref_schedule")
+
+
+def test_balanced_partition_filter_handles_over_500_partitions(tmp_path: Path):
+    from pyiceberg.expressions.visitors import bind
+    from pyiceberg.io.pyarrow import _expression_to_complementary_pyarrow
+
+    writer = _LocalCatalogWriter(tmp_path)
+    tbl = writer.create_table("fbref_many_parts", _player_misc_schema())
+    partitions = [(f"League-{idx}", 2026) for idx in range(550)]
+    expr = dedup._partition_filter_expression(partitions)
+    bound = bind(tbl.schema(), expr, case_sensitive=True)
+    pa_expr = _expression_to_complementary_pyarrow(bound, tbl.schema())
+    assert pa_expr is not None
+
+
+def test_write_ahead_receipt_saved_even_when_post_commit_verification_fails(
+    tmp_path: Path, monkeypatch
+):
+    writer = _LocalCatalogWriter(tmp_path)
+    tbl = writer.create_table("fbref_player_misc", _player_misc_schema())
+    tbl.append(
+        pa.table(
+            {
+                "player": ["p1", "p2"],
+                "league": ["L", "L"],
+                "season": pa.array([2026, 2026], type=pa.int64()),
+                "source_competition_id": ["1", "1"],
+                "source_season_id": ["2026", "2026"],
+                "_batch_id": ["b1", "b2"],
+                "_ingested_at": pa.array(
+                    [datetime(2026, 8, 1, 10, 0), datetime(2026, 8, 2, 10, 0)],
+                    type=pa.timestamp("us"),
+                ),
+            }
+        )
+    )
+    before_snap = tbl.current_snapshot().snapshot_id
+    receipt_path = tmp_path / "wal_receipt.json"
+    monkeypatch.setattr(dedup, "_table_row_count", lambda _tbl: 999)
+
+    with pytest.raises(RuntimeError, match="post-commit row count mismatch"):
+        dedup.run_dedup(
+            writer,
+            tables=("fbref_player_misc",),
+            apply=True,
+            receipt_path=receipt_path,
+            lock_factory=_fake_lock_factory,
+        )
+
+    assert receipt_path.is_file()
+    data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    entry = data["tables"][0]
+    assert entry["changed"] is True
+    assert entry["before_snapshot_id"] == before_snap
+    assert entry["after_snapshot_id"] is not None
+    assert entry["status"] == "verification_failed"
+
+    monkeypatch.undo()
+    rolled = dedup.rollback_from_receipt(
+        writer, receipt_path, lock_factory=_fake_lock_factory
+    )
+    assert rolled["restored_count"] == 1
+    assert writer.load_table("bronze", "fbref_player_misc").current_snapshot().snapshot_id == before_snap
+    # Retrying rollback is idempotent once already at before_snapshot_id.
+    rolled_again = dedup.rollback_from_receipt(
+        writer, receipt_path, lock_factory=_fake_lock_factory
+    )
+    assert rolled_again["restored"][0]["already_restored"] is True
+
+
+def test_rollback_guards_missing_after_snapshot_and_partial_null_source_rejected(
+    tmp_path: Path,
+):
+    writer = _LocalCatalogWriter(tmp_path)
+    tbl = writer.create_table("fbref_player_misc", _player_misc_schema())
+    tbl.append(
+        pa.table(
+            {
+                "player": ["bad"],
+                "league": ["L"],
+                "season": pa.array([2026], type=pa.int64()),
+                "source_competition_id": ["1"],
+                "source_season_id": pa.array([None], type=pa.string()),
+                "_batch_id": ["b1"],
+                "_ingested_at": pa.array([datetime(2026, 8, 1, 10, 0)], type=pa.timestamp("us")),
+            }
+        )
+    )
+    with pytest.raises(RuntimeError, match="partial NULL source IDs"):
+        dedup.plan_table_dedup(tbl, "fbref_player_misc")
+
+    bad_receipt = tmp_path / "no_after.json"
+    bad_receipt.write_text(
+        json.dumps(
+            {
+                "operation": "dedup-legacy-batches-2097",
+                "database": "bronze",
+                "tables": [
+                    {
+                        "table": "fbref_player_misc",
+                        "changed": True,
+                        "before_snapshot_id": 123,
+                        "after_snapshot_id": None,
+                        "before_rows": 1,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="lacks after_snapshot_id"):
+        dedup.rollback_from_receipt(
+            writer, bad_receipt, lock_factory=_fake_lock_factory
+        )
