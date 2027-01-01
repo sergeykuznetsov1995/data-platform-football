@@ -1779,3 +1779,72 @@ def test_incremental_baseline_and_audit_skip_bucket_listing_and_detect_regressio
     )
     assert zero_delta["status"] == "failed"
     assert zero_delta["failures"][0]["error_class"] == "ZeroDeltaRequiresFullInventory"
+
+
+def test_incremental_audit_accepts_resumed_fetch_with_higher_uuid_than_import_source(
+    tmp_path,
+):
+    from scrapers.fbref.raw_audit import (
+        audit_raw_fetches_incremental,
+        capture_incremental_raw_baseline,
+    )
+
+    store = RawPageStore.from_uri((tmp_path / "raw").as_uri())
+    _, baseline, _ = capture_incremental_raw_baseline(
+        store, tmp_path / "acceptance" / "baseline.json"
+    )
+    target = match_page_target("a071faa8")
+    rec0 = store.commit_fetch(
+        target,
+        b"<html>old</html>",
+        logical_refresh_id="11111111-1111-4111-8111-111111111111",
+        attempt_id="22222222-2222-4222-8222-222222222222",
+        http_status=200,
+        fetched_at="2026-08-01T12:00:00+00:00",
+    )
+    rec1 = store.commit_fetch(
+        target,
+        b"<html>published</html>",
+        logical_refresh_id="42d5c626-3a8c-553e-a80d-7af234ee3160",
+        attempt_id="4f95f8f2-1f40-4440-8dc9-366317a72a41",
+        http_status=200,
+        fetched_at="2026-08-04T14:10:31.803531+00:00",
+    )
+    resumed = store.import_fetch_from_available_raw(
+        target,
+        logical_refresh_id="fa4cf40d-1685-5712-b882-6d2a4300f56d",
+        attempt_id="21eeabb2-89e1-45d2-9fbf-c4b7125498ad",
+    )
+    assert resumed is not None
+    assert resumed.imported_from_manifest_key == store.fetch_manifest_key(
+        rec1.logical_refresh_id
+    )
+    assert resumed.logical_refresh_id > rec1.logical_refresh_id
+    attempt = {
+        "logical_refresh_id": resumed.logical_refresh_id,
+        "attempt_id": resumed.attempt_id,
+        "target_id": resumed.target_id,
+        "content_hash": resumed.content_hash,
+        "raw_manifest_key": store.fetch_manifest_key(resumed.logical_refresh_id),
+        "decoded_bytes": resumed.decoded_bytes,
+        "compressed_bytes": resumed.encoded_bytes,
+    }
+
+    ok = audit_raw_fetches_incremental(
+        store,
+        [attempt],
+        control_run_id=RUN_ID,
+        baseline_inventory=baseline,
+    )
+    assert ok["status"] == "passed"
+    assert ok["audited_attempt_count"] == 1
+
+    store._write_json(store._v2_target_manifest_key(target), rec0.__dict__)
+    bad = audit_raw_fetches_incremental(
+        store,
+        [attempt],
+        control_run_id=RUN_ID,
+        baseline_inventory=baseline,
+    )
+    assert bad["status"] == "failed"
+    assert "pointer regressed" in bad["failures"][0]["error"]
