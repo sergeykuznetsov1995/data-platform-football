@@ -13,6 +13,7 @@ Implements:
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import json
 from collections import defaultdict
@@ -161,13 +162,22 @@ def check_hard_vetoes(
                 )
 
 
+def _glibc_malloc_trim() -> None:
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _bulk_insert_pyrows(
     con: duckdb.DuckDBPyConnection,
     table_name: str,
     cols: tuple[str, ...],
     rows: list[tuple[Any, ...]],
+    *,
+    chunk_size: int = 50_000,
 ) -> None:
-    """Bulk-insert rows into DuckDB via PyArrow (avoids per-row 256KiB transaction chunks)."""
+    """Bulk-insert rows into DuckDB via PyArrow in bounded chunks."""
     if not rows:
         return
     import pyarrow as pa
@@ -177,33 +187,38 @@ def _bulk_insert_pyrows(
         str(r[0]): str(r[1]).upper()
         for r in con.execute(f"DESCRIBE {table_name}").fetchall()
     }
-    arrays: list[pa.Array] = []
-    for idx, col in enumerate(cols):
-        values = [row[idx] for row in rows]
+    pa_types: list[pa.DataType] = []
+    for col in cols:
         dt = type_map[col]
         if "BOOLEAN" in dt:
-            pa_type: pa.DataType = pa.bool_()
+            pa_types.append(pa.bool_())
         elif "BIGINT" in dt:
-            pa_type = pa.int64()
+            pa_types.append(pa.int64())
         elif "INTEGER" in dt or "INT" in dt:
-            pa_type = pa.int32()
+            pa_types.append(pa.int32())
         elif "DOUBLE" in dt:
-            pa_type = pa.float64()
+            pa_types.append(pa.float64())
         elif dt == "DATE":
-            pa_type = pa.date32()
+            pa_types.append(pa.date32())
         elif "TIMESTAMP" in dt:
-            pa_type = pa.timestamp("us")
+            pa_types.append(pa.timestamp("us"))
         else:
-            pa_type = pa.string()
-        arrays.append(pa.array(values, type=pa_type))
-    tbl = pa.Table.from_arrays(arrays, names=list(cols))
+            pa_types.append(pa.string())
+
     reg_name = f"_dpf_bulk_{table_name}"
-    con.register(reg_name, tbl)
-    try:
-        col_list = ", ".join(cols)
-        con.execute(f"INSERT INTO {table_name} ({col_list}) SELECT {col_list} FROM {reg_name}")
-    finally:
-        con.unregister(reg_name)
+    col_list = ", ".join(cols)
+    for start in range(0, len(rows), chunk_size):
+        chunk = rows[start : start + chunk_size]
+        arrays = [
+            pa.array([row[idx] for row in chunk], type=pa_type)
+            for idx, pa_type in enumerate(pa_types)
+        ]
+        tbl = pa.Table.from_arrays(arrays, names=list(cols))
+        con.register(reg_name, tbl)
+        try:
+            con.execute(f"INSERT INTO {table_name} ({col_list}) SELECT {col_list} FROM {reg_name}")
+        finally:
+            con.unregister(reg_name)
 
 
 _TABLE_INSERT_COLS: dict[str, tuple[str, ...]] = {
@@ -411,19 +426,22 @@ class IdentityStore:
         self.con.close()
 
     def trim_memory(self) -> None:
-        """Flush dirty pages and evict cached buffer-pool pages on file-backed stores."""
+        """Flush dirty pages, drop cached indexes, and return freed arenas to the OS."""
+        self._active_keys_index = None
         if self._buffer is not None or self.db_path == ":memory:":
             gc.collect()
+            _glibc_malloc_trim()
             return
         try:
             self.con.execute("CHECKPOINT")
             try:
-                self.con.execute("SET memory_limit = '256MB'")
+                self.con.execute("SET memory_limit = '128MB'")
             except duckdb.Error:
                 pass
         finally:
             self.con.execute(f"SET memory_limit = '{self.memory_limit}'")
             gc.collect()
+            _glibc_malloc_trim()
 
     def __enter__(self) -> "IdentityStore":
         return self

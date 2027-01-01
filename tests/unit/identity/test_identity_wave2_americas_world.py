@@ -463,3 +463,79 @@ def test_identity_store_trim_memory_preserves_data_and_limit(tmp_path: Path) -> 
             store.trim_memory()
             assert store.con.execute("SELECT COUNT(*) FROM _t").fetchone()[0] == 3
             assert store.con.execute("SELECT value FROM duckdb_settings() WHERE name = 'memory_limit'").fetchone()[0] == "953.6 MiB"
+
+
+def test_p2_memory_optimizations_slots_features_and_chunked_bulk_insert() -> None:
+    import duckdb
+
+    from identity.player_models import LineupSlotInput, SlotAssignment
+    from identity.players import score_slot_pair
+    from identity.store import _bulk_insert_pyrows
+
+    a = LineupSlotInput(
+        source_system="sofascore",
+        source_match_id="1",
+        canonical_match_id="m_1",
+        season_key="2026",
+        source_team_id="10",
+        canonical_team_id="t_10",
+        team_side="home",
+        source_player_id="100",
+        local_player_key=None,
+        player_name="Lucas Paquetá",
+        shirt_number=10,
+        is_starter=True,
+        dob="1997-08-27",
+        dob_source_field="sofascore.date_of_birth",
+    )
+    b = LineupSlotInput(
+        source_system="fotmob",
+        source_match_id="2",
+        canonical_match_id="m_1",
+        season_key="2026",
+        source_team_id="20",
+        canonical_team_id="t_10",
+        team_side="home",
+        source_player_id="200",
+        local_player_key=None,
+        player_name="Lucas Paqueta",
+        shirt_number=10,
+        is_starter=True,
+        dob="1997-08-27",
+        dob_source_field="fotmob.birth_date",
+    )
+    ps_full = score_slot_pair(a, b, include_features=True)
+    ps_lean = score_slot_pair(a, b, include_features=False)
+    assert ps_lean.score == ps_full.score
+    assert ps_lean.veto_code == ps_full.veto_code
+    assert ps_lean.review_reason == ps_full.review_reason
+    assert ps_full.features != {}
+    assert ps_lean.features == {}
+    assert not hasattr(ps_lean, "__dict__")
+    assert hasattr(ps_lean, "__slots__")
+    assert "__dict__" not in SlotAssignment.__slots__
+    assert hasattr(SlotAssignment, "__slots__")
+
+    # Verify chunked _bulk_insert_pyrows inserts all rows cleanly across chunk boundaries
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE _bk (id BIGINT, flag BOOLEAN, name VARCHAR)")
+        rows = [(i, (i % 2 == 0), f"n_{i}") for i in range(7)]
+        _bulk_insert_pyrows(con, "_bk", ("id", "flag", "name"), rows, chunk_size=3)
+        assert con.execute("SELECT COUNT(*), MIN(id), MAX(id) FROM _bk").fetchone() == (7, 0, 6)
+    finally:
+        con.close()
+
+    # Verify _is_opposing_team_buckets accepts bare str, tuple, and set identically
+    from identity.players import _is_opposing_team_buckets
+
+    assert _is_opposing_team_buckets("team:tem_1", "team:tem_2") is True
+    assert _is_opposing_team_buckets("team:tem_1", "team:tem_1") is False
+    assert _is_opposing_team_buckets(("team:tem_1",), {"team:tem_2"}) is True
+    assert _is_opposing_team_buckets("raw:fbref:x", "team:tem_2") is False
+
+    # Verify trim_memory clears cached _active_keys_index
+    with IdentityStore(":memory:") as st:
+        st._active_keys_index = ({}, {}, {})
+        st.trim_memory()
+        assert st._active_keys_index is None

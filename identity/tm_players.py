@@ -19,6 +19,7 @@ Strict architecture:
 
 from __future__ import annotations
 
+import gc
 import json
 import time
 from collections import defaultdict
@@ -72,7 +73,7 @@ TM_PLAYER_ALGO_VERSION = "identity-p3-tm-players-0.1.0"
 _DUMMY_BLOCK_SCORE = 0.62
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TMPlayerInput:
     """Normalized Transfermarkt player row from iceberg.silver.transfermarkt_players."""
 
@@ -112,7 +113,7 @@ class TMPlayerInput:
         return None if g in ("UNKNOWN", "SUB") else g
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CanonicalPlayerClusterInput:
     """Aggregated P2 canonical `plr_` cluster features used for TM matching."""
 
@@ -864,7 +865,7 @@ def run_tm_player_resolution(
     use_reep_evidence: bool = False,
     run_id: str = "p3_tm_players",
     enable_splink_tail: bool = True,
-    splink_memory_limit: str = "2GB",
+    splink_memory_limit: str = "1536MB",
     splink_threads: int = 4,
     spill_dir: Path | None = None,
     as_of_date: date | None = None,
@@ -873,6 +874,63 @@ def run_tm_player_resolution(
     create_standalone_for_unmatched: bool = True,
 ) -> TMPlayerResolutionResult:
     """Resolve Transfermarkt players onto P2 canonical `plr_` entities idempotently."""
+    from identity.players import _should_cap_duckdb_for_python_stage
+
+    capped_db = _should_cap_duckdb_for_python_stage(store)
+    if capped_db:
+        store.con.execute("SET memory_limit = '1536MB'")
+    try:
+        return _run_tm_player_resolution_impl(
+            store,
+            tm_players,
+            squad_memberships,
+            transfer_events,
+            editions=editions,
+            canon_players=canon_players,
+            p2_profiles=p2_profiles,
+            p2_heights_by_ref=p2_heights_by_ref,
+            reep=reep,
+            use_reep_evidence=use_reep_evidence,
+            run_id=run_id,
+            enable_splink_tail=enable_splink_tail,
+            splink_memory_limit=splink_memory_limit,
+            splink_threads=splink_threads,
+            spill_dir=spill_dir,
+            as_of_date=as_of_date,
+            mark_stale_missing=mark_stale_missing,
+            verify_invariants=verify_invariants,
+            create_standalone_for_unmatched=create_standalone_for_unmatched,
+        )
+    finally:
+        parse_person_name.cache_clear()
+        score_person_names.cache_clear()
+        if capped_db:
+            store.con.execute(f"SET memory_limit = '{store.memory_limit}'")
+        store.trim_memory()
+
+
+def _run_tm_player_resolution_impl(
+    store: IdentityStore,
+    tm_players: Sequence[TMPlayerInput],
+    squad_memberships: Sequence[TMSquadMembershipInput],
+    transfer_events: Sequence[TMTransferEventInput],
+    *,
+    editions: Mapping[tuple[str, str], TMEditionWindow] | None = None,
+    canon_players: Sequence[CanonicalPlayerClusterInput] | None = None,
+    p2_profiles: Mapping[SourceRefKey, Any] | None = None,
+    p2_heights_by_ref: Mapping[tuple[str, str], int] | None = None,
+    reep: ReepPlayerBridgeIndex | None = None,
+    use_reep_evidence: bool = False,
+    run_id: str = "p3_tm_players",
+    enable_splink_tail: bool = True,
+    splink_memory_limit: str = "1536MB",
+    splink_threads: int = 4,
+    spill_dir: Path | None = None,
+    as_of_date: date | None = None,
+    mark_stale_missing: bool = False,
+    verify_invariants: bool = True,
+    create_standalone_for_unmatched: bool = True,
+) -> TMPlayerResolutionResult:
     t0 = time.monotonic()
     policy = load_policy()
     policy_ver = str(policy["policy_version"])
@@ -1122,6 +1180,9 @@ def run_tm_player_resolution(
             stage1_tentative_canon.add(eid)
 
     # 4. Stage 2 — Splink 5.0.0 Fellegi-Sunter + TF + EM tail scorer on unmatched players
+    seen_stage1_keys = set(stage1_pairs.keys())
+    del stage1_pairs, stage1_margins, all_blocks, tm_by_block, canon_by_block, tm_by_club_block, canon_by_club_block
+    gc.collect()
     if enable_splink_tail:
         unmatched_tm = [p for p in ordered_tm if p.player_id not in stage1_tentative_tm]
         unmatched_canon = [c for c in clusters if c.entity_id not in stage1_tentative_canon]
@@ -1163,7 +1224,6 @@ def run_tm_player_resolution(
         result.splink_version = splink_res.splink_version
         result.stage2_splink_candidates = len(splink_res.candidates)
 
-        seen_stage1_keys = set(stage1_pairs.keys())
         for sc in splink_res.candidates:
             pid = int(sc.tm_unique_id.removeprefix("tm:"))
             eid = sc.canon_unique_id
@@ -1215,6 +1275,8 @@ def run_tm_player_resolution(
                     "rev_reason": rev_reason,
                 }
             )
+        del splink_res, tm_splink_recs, canon_splink_recs
+        gc.collect()
 
     # 5. Global 1-to-1 exclusivity & same-source duplicate guard across accepted candidates
     accepted_raw = [c for c in candidate_decisions if c["status"] == "accepted"]
@@ -1625,6 +1687,9 @@ def run_tm_player_resolution(
         buf.flush()
     finally:
         store._buffer = None
+
+    del buf, candidate_decisions, claims_by_eid
+    store.trim_memory()
 
     result.store_stats = agg_stats
     if verify_invariants:

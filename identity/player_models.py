@@ -130,7 +130,7 @@ def same_namespace(left: SourceRefKey, right: SourceRefKey) -> bool:
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LineupSlotInput:
     """One player appearance slot inside a match lineup from one of the 5 match sources."""
 
@@ -203,7 +203,7 @@ class LineupSlotInput:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PlayerProfileSummary:
     """Aggregated player-level metadata observed across a player's appearances and profile table."""
 
@@ -219,7 +219,7 @@ class PlayerProfileSummary:
     opta_id: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SlotAssignment:
     """One 1-to-1 slot match produced by rectangular Hungarian assignment."""
 
@@ -251,7 +251,7 @@ class SlotAssignment:
     features: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AggregatedPlayerEdge:
     """Cross-match aggregated link candidate between two global player SourceRefKeys."""
 
@@ -468,7 +468,7 @@ def _nickname_maps() -> tuple[dict[str, set[str]], set[tuple[str, str]], set[str
     return equiv, distinct_pairs, particles
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ParsedPersonName:
     raw: str
     normalized: str
