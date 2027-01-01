@@ -114,7 +114,7 @@ class IncrementalPipelineConfig:
     stability_snapshot_path: Path | None = None
     lock_path: Path | None = None
     policy_version: str = "2026-12-26.1"
-    algorithm_version: str = "identity-p4b-0.3.0"
+    algorithm_version: str = "identity-p4b-0.4.0"
     memory_limit: str = "4GB"
     threads: int = 4
     max_row_drop_share: float = 0.05
