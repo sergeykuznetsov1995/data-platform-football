@@ -8,13 +8,16 @@ import json
 from pathlib import Path
 from typing import Iterator
 
-import pyarrow as pa
-from pyiceberg.catalog.sql import SqlCatalog
-from pyiceberg.partitioning import PartitionField, PartitionSpec
-from pyiceberg.transforms import IdentityTransform
 import pytest
 
-from scripts import dedup_fbref_bronze_batches as dedup
+pa = pytest.importorskip("pyarrow")
+SqlCatalog = pytest.importorskip("pyiceberg.catalog.sql").SqlCatalog
+_partitioning = pytest.importorskip("pyiceberg.partitioning")
+PartitionField = _partitioning.PartitionField
+PartitionSpec = _partitioning.PartitionSpec
+IdentityTransform = pytest.importorskip("pyiceberg.transforms").IdentityTransform
+
+from scripts import dedup_fbref_bronze_batches as dedup  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
