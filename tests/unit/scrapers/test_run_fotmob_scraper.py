@@ -3995,6 +3995,132 @@ class TestFotmobNativeRunner:
         assert second_report["selection"]["completed_transfer_competition_ids"] == [47]
 
     @pytest.mark.unit
+    def test_automatic_backfill_filters_retired_transfer_completions_and_uses_buffered_catalog_evidence(
+        self, monkeypatch
+    ):
+        from scrapers.fotmob.planner import RunMode, TransportBudget
+        from scrapers.fotmob.repository import MemoryFotMobRepository
+        from scrapers.fotmob.service import FotMobIngestService
+        from scrapers.fotmob.transport import canonicalize_target
+        from scripts.fotmob_catalog_acceptance import validate_report
+        from tests.unit.scrapers.test_fotmob_service import (
+            StubTransport,
+            _league_payload,
+        )
+
+        mod = self._module()
+
+        def league_payload(competition_id: int, name: str, *, gender: str | None = "male"):
+            payload = _league_payload()
+            payload["details"]["id"] = competition_id
+            payload["details"]["name"] = name
+            payload["details"]["gender"] = gender
+            return payload
+
+        season_2024 = _league_payload("2024/2025")
+        season_2024_276 = league_payload(276, "Super Cup")
+        season_2024_276["details"]["selectedSeason"] = "2024/2025"
+        responses = {
+            canonicalize_target("allLeagues").canonical_url: {
+                "countries": [
+                    {
+                        "leagues": [
+                            {"id": 47, "name": "Premier League"},
+                            {"id": 276, "name": "Super Cup"},
+                        ]
+                    }
+                ]
+            },
+            canonicalize_target("leagues", {"id": 47}).canonical_url: league_payload(
+                47, "Premier League"
+            ),
+            canonicalize_target(
+                "leagues", {"id": 47, "season": "2024/2025"}
+            ).canonical_url: season_2024,
+            canonicalize_target("leagues", {"id": 276}).canonical_url: league_payload(
+                276, "Super Cup"
+            ),
+            canonicalize_target(
+                "leagues", {"id": 276, "season": "2024/2025"}
+            ).canonical_url: season_2024_276,
+            canonicalize_target(
+                "transfers", {"leagueIds": "47", "page": 1}
+            ).canonical_url: {"hits": 0, "page": 1, "transfers": []},
+            canonicalize_target(
+                "transfers", {"leagueIds": "276", "page": 1}
+            ).canonical_url: {"hits": 0, "page": 1, "transfers": []},
+        }
+        repository = MemoryFotMobRepository()
+
+        def run(run_id: str):
+            service = FotMobIngestService(
+                transport=StubTransport(dict(responses)),
+                repository=repository,
+                mode=RunMode.BACKFILL,
+                budget=TransportBudget(max_requests=200, max_direct_bytes=10_000_000),
+                run_id=run_id,
+                max_workers=2,
+            )
+            args = mod._argument_parser().parse_args(
+                [
+                    "--mode",
+                    "backfill",
+                    "--catalog-contract",
+                    "fotmob-catalog-v1",
+                    "--entities",
+                    "season,transfers",
+                    "--run-id",
+                    run_id,
+                ]
+            )
+            return _run_native_admitted(mod, args, service=service)
+
+        first_rc, first_report = run("shrink-1")
+        assert first_rc == 0, first_report["errors"]
+        assert first_report["selection"]["completed_transfer_competition_ids"] == [47, 276]
+
+        # Simulate upstream dropping gender metadata on 276 while repository
+        # reads still see the pre-flush snapshot until flush() runs.
+        responses[
+            canonicalize_target("leagues", {"id": 276}).canonical_url
+        ] = league_payload(276, "Super Cup", gender=None)
+        pre_flush_evidence = repository.latest_scope_evidence({47, 276})
+        flushed = False
+        real_latest = repository.latest_scope_evidence
+        real_flush = repository.flush
+
+        def wrapped_latest(ids):
+            if flushed:
+                return real_latest(ids)
+            return {
+                cid: pre_flush_evidence[cid]
+                for cid in ids
+                if cid in pre_flush_evidence
+            }
+
+        def wrapped_flush(*args, **kwargs):
+            nonlocal flushed
+            flushed = True
+            return real_flush(*args, **kwargs)
+
+        monkeypatch.setattr(repository, "latest_scope_evidence", wrapped_latest)
+        monkeypatch.setattr(repository, "flush", wrapped_flush)
+        monkeypatch.setattr(mod, "BACKFILL_DISCOVERY_REUSE_TTL", None)
+
+        second_rc, second_report = run("shrink-2")
+
+        assert second_rc == 0, second_report["errors"]
+        assert second_report["selection"]["catalog_contract"]["included_ids"] == [47]
+        assert second_report["selection"]["completed_transfer_competition_ids"] == [47]
+        assert {
+            d["competition_id"]
+            for d in second_report["selection"]["catalog_decisions"]
+            if d["decision"] == "included"
+        } == {47}
+        accepted = validate_report(second_report, require_full_completion=False)
+        assert accepted.ok is True, accepted.errors
+
+    @pytest.mark.unit
     def test_automatic_transfer_completion_uses_catalog_contract_signature(self):
         from scrapers.fotmob.catalog_contract import catalog_contract_from_dict
         from scrapers.fotmob.planner import deterministic_plan_signature

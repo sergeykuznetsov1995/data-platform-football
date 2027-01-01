@@ -2384,7 +2384,24 @@ def _run_native_wave(
             operations.append(scope_validation)
 
     if automatic_catalog:
-        evidence_by_id = service.repository.latest_scope_evidence(catalog_ids)
+        buffered_evidence = getattr(service, "_catalog_evidence", None)
+        if isinstance(buffered_evidence, Mapping) and catalog_ids <= set(
+            buffered_evidence
+        ):
+            evidence_by_id = {
+                competition_id: buffered_evidence[competition_id]
+                for competition_id in catalog_ids
+            }
+        else:
+            evidence_by_id = dict(
+                service.repository.latest_scope_evidence(catalog_ids)
+            )
+            if isinstance(buffered_evidence, Mapping):
+                for competition_id in catalog_ids:
+                    if competition_id in buffered_evidence:
+                        evidence_by_id[competition_id] = buffered_evidence[
+                            competition_id
+                        ]
         missing_evidence = sorted(catalog_ids - set(evidence_by_id))
         if missing_evidence:
             scope_validation.errors.append(
@@ -3638,8 +3655,13 @@ def _run_native_wave(
             targets=deferred_by_limit,
             reason="configured competition budget deferred transfer",
         )
+        durable_transfer_ids = (
+            set(completed_transfer_ids) & set(automatic_contract.included_ids)
+            if automatic_contract is not None
+            else set(completed_transfer_ids)
+        )
         completed_transfer_competition_ids: list[int] = sorted(
-            completed_transfer_ids
+            durable_transfer_ids
         )
         for index, competition_id in enumerate(competition_ids):
             observed_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -3730,13 +3752,11 @@ def _run_native_wave(
         # (закрывать нечего, ран зелёный) это дало бы «transfer completion
         # evidence is incomplete». Добираем ранее закрытые, ограничив их
         # текущим контрактом.
-        durable_transfer_ids = (
-            set(completed_transfer_ids) & set(automatic_contract.included_ids)
-            if automatic_contract is not None
-            else set(completed_transfer_ids)
-        )
         completed_transfer_competition_ids = sorted(
-            set(completed_transfer_competition_ids) | durable_transfer_ids
+            (set(completed_transfer_competition_ids) | durable_transfer_ids)
+            & set(automatic_contract.included_ids)
+            if automatic_contract is not None
+            else set(completed_transfer_competition_ids) | durable_transfer_ids
         )
     else:
         completed_transfer_competition_ids = []
