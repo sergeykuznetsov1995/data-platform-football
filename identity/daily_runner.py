@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -132,7 +133,7 @@ def _load_input_manifest(path: Path) -> InputSliceManifest:
         identity_version=str(data.get("identity_version") or "dev"),
         run_id=str(data.get("run_id") or "manual"),
         policy_version=str(data.get("policy_version") or "2026-12-26.1"),
-        algorithm_version=str(data.get("algorithm_version") or "identity-p4b-0.3.0"),
+        algorithm_version=str(data.get("algorithm_version") or "identity-p4b-0.4.0"),
         created_at=str(data.get("created_at") or datetime.now(timezone.utc).isoformat()),
         tables=tables,
     )
@@ -233,6 +234,11 @@ def _slice_config_from_args(args: argparse.Namespace) -> DailySliceConfig:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    max_merge_share = float(args.max_existing_merge_share)
+    if not math.isfinite(max_merge_share) or not (0.0 <= max_merge_share <= 1.0):
+        raise ValueError(
+            f"--max-existing-merge-share must be between 0.0 and 1.0, got {args.max_existing_merge_share!r}"
+        )
     run_id = args.run_id or f"identity_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     identity_version = args.identity_version or run_id
     slice_cfg = _slice_config_from_args(args)
@@ -247,7 +253,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         stability_snapshot_path=Path(args.stability_snapshot) if args.stability_snapshot else None,
         memory_limit=args.memory_limit,
         threads=args.threads,
-        max_existing_merge_share=float(args.max_existing_merge_share),
+        max_existing_merge_share=max_merge_share,
         enforce_window=args.enforce_window,
     )
 
@@ -304,7 +310,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 identity_version=identity_version,
                 run_id=run_id,
                 policy_version="2026-12-26.1",
-                algorithm_version="identity-p4b-0.3.0",
+                algorithm_version="identity-p4b-0.4.0",
                 created_at=datetime.now(timezone.utc).isoformat(),
                 tables={},
             )

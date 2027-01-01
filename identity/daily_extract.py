@@ -53,7 +53,14 @@ SOFASCORE_COMP_IDS: tuple[str, ...] = (
     "338", "339", "340", "341", "345", "346", "347", "36",
     "375", "38", "39", "399", "40", "445", "45", "46",
     "465", "47", "505", "511", "515", "52", "65", "76",
-    "799", "80", "9", "96", "98",
+    "799", "80", "9", "96", "98", "101", "1024", "10756",
+    "11454", "11536", "11539", "11611", "11612", "11620", "11621", "11705",
+    "1238", "1281", "1335", "13362", "13363", "1347", "13783", "14602",
+    "155", "1596", "1618", "18436", "18641", "18877", "1908", "196",
+    "19841", "2058", "2103", "2120", "22382", "2293", "23674", "242",
+    "278", "323", "325", "357", "372", "373", "377", "379",
+    "384", "390", "402", "463", "480", "490", "495", "498",
+    "668", "703", "92", "955",
 )
 FOTMOB_COMP_IDS: tuple[str, ...] = (
     "47", "87", "54", "55", "53", "57", "61", "48",
@@ -69,7 +76,13 @@ FOTMOB_COMP_IDS: tuple[str, ...] = (
     "253", "254", "264", "266", "275", "278", "38", "40",
     "41", "46", "58", "59", "60", "64", "67", "68",
     "69", "71", "74", "85", "8815", "8924", "8935", "8970",
-    "9081", "9195", "9666", "9734",
+    "9081", "9195", "9666", "9734", "10043", "10053", "10077", "10244",
+    "10272", "10273", "10274", "10342", "10343", "10654", "10703", "10721",
+    "10832", "11039", "11536", "130", "161", "223", "224", "230",
+    "268", "274", "297", "299", "45", "491", "525", "536",
+    "78", "8814", "8965", "8971", "8972", "8974", "8976", "9011",
+    "9067", "9122", "9125", "9136", "9296", "9305", "9381", "9429",
+    "9441", "9469", "9490", "9875", "9942",
 )
 WHOSCORED_COMP_IDS: tuple[str, ...] = (
     "ENG-Premier League", "FRA-Ligue 1", "WS-252-7",
@@ -82,7 +95,12 @@ ESPN_COMP_SLUGS: tuple[str, ...] = (
     "eng.charity", "esp.super_cup", "fra.1.promotion.relegation", "fra.super_cup", "ger.2.promotion.relegation", "ger.playoff.relegation", "ger.super_cup", "gre.1",
     "ita.super_cup", "ned.cup", "ned.playoff.relegation", "ned.supercup", "nor.1", "nor.1.promotion.relegation", "por.1.promotion.relegation", "por.taca.portugal",
     "sco.1", "sco.1.promotion.relegation", "sco.2", "sco.challenge", "sco.cis", "sco.tennents", "swe.1", "swe.1.promotion.relegation",
-    "tur.1", "uefa.champions_qual", "uefa.europa.conf_qual", "uefa.europa_qual", "uefa.super_cup",
+    "tur.1", "uefa.champions_qual", "uefa.europa.conf_qual", "uefa.europa_qual", "uefa.super_cup", "afc.champions", "afc.cup", "arg.1",
+    "arg.2", "arg.3", "arg.copa", "arg.supercopa", "arg.supercopa.internacional", "arg.trofeo_de_la_campeones", "bra.1", "bra.2",
+    "bra.camp.carioca", "bra.camp.gaucho", "bra.camp.mineiro", "bra.camp.paulista", "bra.copa_do_brazil", "bra.supercopa_do_brazil", "campeones.cup", "col.1",
+    "col.copa", "col.superliga", "concacaf.champions", "concacaf.leagues.cup", "conmebol.libertadores", "conmebol.recopa", "conmebol.sudamericana", "fifa.cwc",
+    "fifa.intercontinental_cup", "jpn.1", "ksa.1", "ksa.kings.cup", "mex.1", "mex.2", "mex.campeon", "uru.1",
+    "usa.1", "usa.open", "usa.usl.1", "usa.usl.l1", "usa.usl.l1.cup",
 )
 FBREF_COMP_IDS: tuple[str, ...] = (
     "9", "12", "20", "11", "13", "23", "32", "10",
@@ -92,6 +110,9 @@ FBREF_COMP_IDS: tuple[str, ...] = (
     "36", "37", "40", "48", "50", "518", "521", "529",
     "54", "56", "569", "57", "59", "602", "604", "606",
     "612", "63", "646", "66", "677", "69", "690", "72",
+    "133", "137", "14", "205", "21", "22", "24", "25",
+    "31", "38", "41", "45", "49", "577", "70", "719",
+    "73", "939",
 )
 TM_COMP_IDS: tuple[str, ...] = (
     "GB1", "ES1", "L1", "IT1", "FR1", "NL1", "PO1", "GB2",
@@ -107,8 +128,27 @@ TM_COMP_IDS: tuple[str, ...] = (
     "RTIP", "SC1", "SC2", "SC3", "SC4", "SCC", "SCI", "SCP",
     "SCPA", "SE1", "SE2", "SEC", "SER1", "SERP", "SFA", "SSC",
     "TR1", "TR2", "TRP", "TRS", "TS1", "TS2", "TSP", "UNLA",
-    "USC",
+    "USC", "ACL2", "ACLE", "ARCA", "ARG1", "ARG2", "BCP1", "BRA1",
+    "BRA2", "BRA3", "BRC", "BRCG", "BRCM", "BRNE", "BRRS", "CAMC",
+    "CCL", "CLI", "CO2T", "COL1", "COLP", "COPO", "COSP", "CS",
+    "JAP1", "JAP2", "JAP3", "JAPC", "JEMP", "MEX1", "MEX2", "MEXA",
+    "MEXB", "MLS1", "MLSP", "MNP3", "MXSC", "RECO", "SA1", "SA2L",
+    "SAKC", "SCBR", "TDCS", "URL3", "URP1", "URSC", "URU1", "URU2",
+    "USC3", "USL", "USLC", "USMX",
 )
+
+
+def _infer_espn_season_format_hint(slug: str, season_slug: Any) -> str:
+    """Infer calendar_year vs split_year strictly from ESPN season_slug, then league prefix."""
+    s = str(season_slug or "").strip()
+    if re.fullmatch(r"\d{4}", s):
+        return "calendar_year" if s[:2] in ("19", "20") else "split_year"
+    if slug.startswith((
+        "fifa.", "uefa.nations", "bra.", "arg.", "col.", "uru.",
+        "usa.", "conmebol.", "concacaf.", "campeones.", "nor.", "swe.",
+    )):
+        return "calendar_year"
+    return "split_year"
 
 
 def _is_female_row(gender_raw: Any, *names: Any) -> bool:
@@ -468,7 +508,7 @@ def capture_live_input_manifest(
     identity_version: str,
     config: DailySliceConfig | None = None,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.3.0",
+    algorithm_version: str = "identity-p4b-0.4.0",
 ) -> LiveManifestBundle:
     """Capture the 9-table Stage 2-compatible Silver completeness manifest via Trino HTTPS 8443."""
     cfg = config or DailySliceConfig()
@@ -856,11 +896,12 @@ def extract_p1_backbone_live(
     )
     ws_dates = {str(r["gid"]): (r["mdate"], r["kickoff"]) for r in ws_sched_rows}
     ws_m_rows = client.query_dicts(
-        """
+        f"""
         SELECT game_id, league, season, source_season_id,
                home_team_id, home_team_name, away_team_id, away_team_name,
                home_score, away_score, match_status, status_code, venue_name
         FROM iceberg.silver.whoscored_matches
+        WHERE league IN {ws_cids}
         """,
         ["gid", "league", "season", "sid", "hid", "hname", "aid", "aname", "hs", "as", "mstat", "scode", "venue"],
     )
@@ -917,6 +958,7 @@ def extract_p1_backbone_live(
         FROM iceberg.silver.espn_matches
         WHERE season_year IN {es_years}
           AND competition_slug IN {espn_slugs}
+          AND CAST(match_date AS DATE) >= DATE '{since_dt}'
           {date_cond_es}
         """,
         [
@@ -947,7 +989,7 @@ def extract_p1_backbone_live(
                 "source_system": "espn", "source_competition_id": slug,
                 "source_season_id": sid, "raw_season": str(r["sslug"] or r["syear"]),
                 "parent_season_key": None, "season_part": None,
-                "season_format_hint": "split_year" if not slug.startswith(("fifa.", "uefa.nations")) else "calendar_year",
+                "season_format_hint": _infer_espn_season_format_hint(slug, r["sslug"]),
                 "season_year": _to_int(r["syear"]),
                 "start_date": None, "end_date": None,
                 "is_duplicate_edition": is_dup, "duplicate_of": r["dup_of"],

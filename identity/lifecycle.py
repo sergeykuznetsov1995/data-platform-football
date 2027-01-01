@@ -349,7 +349,7 @@ def merge_keep_older(
     reason: str = "verified_match",
     meta: MergeCandidateMeta | None = None,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.3.0",
+    algorithm_version: str = "identity-p4b-0.4.0",
     actor: str = "system",
     bypass_circuit_breaker: bool = False,
     proposed_merges_in_run: int = 1,
@@ -465,7 +465,7 @@ def split_entity(
     reason: str = "split_distinct_entities",
     actor: str = "system",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.3.0",
+    algorithm_version: str = "identity-p4b-0.4.0",
     group_names: Sequence[str | None] | None = None,
 ) -> SplitResult:
     """Split a live entity into >= 2 brand-new ULID entities, transferring all active assertions."""
@@ -647,7 +647,7 @@ def split_off_keys(
     reason: str = "split_detached_keys",
     actor: str = "system",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.3.0",
+    algorithm_version: str = "identity-p4b-0.4.0",
 ) -> SplitResult:
     """Convenience wrapper splitting detach_keys off into a new entity while keeping the rest together."""
     live_id = store.resolve_redirect(entity_id)
@@ -951,7 +951,7 @@ def apply_manual_override(
     evidence_ref: str | None = None,
     run_id: str = "manual",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.3.0",
+    algorithm_version: str = "identity-p4b-0.4.0",
     override_id: str | None = None,
     decision_id: str | None = None,
     created_at: datetime | str | None = None,
@@ -1127,7 +1127,7 @@ def enforce_manual_overrides(
     run_id: str,
     *,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.3.0",
+    algorithm_version: str = "identity-p4b-0.4.0",
 ) -> dict[str, int]:
     """Idempotently re-apply all persisted manual_override rows without duplicating them."""
     rows = store.con.execute(
@@ -1376,7 +1376,7 @@ def retire_female_scope(
     run_id: str,
     *,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.3.0",
+    algorithm_version: str = "identity-p4b-0.4.0",
 ) -> dict[str, int]:
     """Idempotently retire out-of-scope female entities, assertions, and open women review items.
 
@@ -1731,7 +1731,7 @@ def dismiss_superseded_open_reviews(
     run_id: str,
     *,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.3.0",
+    algorithm_version: str = "identity-p4b-0.4.0",
 ) -> dict[str, int]:
     """Idempotently dismiss open review_items whose left_ref and right_ref share one live entity_id.
 

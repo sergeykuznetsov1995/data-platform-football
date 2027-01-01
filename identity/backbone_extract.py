@@ -10,6 +10,7 @@ import argparse
 import csv
 import io
 import json
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -88,6 +89,19 @@ def _to_int(val: Any) -> int | None:
 
 def _to_bool(val: Any) -> bool:
     return str(val or "").strip().lower() in ("true", "1", "t", "yes")
+
+
+def _infer_espn_season_format_hint(slug: str, season_slug: Any) -> str:
+    """Infer calendar_year vs split_year strictly from ESPN season_slug, then league prefix."""
+    s = str(season_slug or "").strip()
+    if re.fullmatch(r"\d{4}", s):
+        return "calendar_year" if s[:2] in ("19", "20") else "split_year"
+    if slug.startswith((
+        "fifa.", "uefa.nations", "bra.", "arg.", "col.", "uru.",
+        "usa.", "conmebol.", "concacaf.", "campeones.", "nor.", "swe.",
+    )):
+        return "calendar_year"
+    return "split_year"
 
 
 def _is_female_row(gender_raw: Any, *names: Any) -> bool:
@@ -275,7 +289,7 @@ def extract_live_slice(
             rec["season_refs"].add((str(kw["comp_id"]), str(kw["season_id"])))
 
     # 1. SofaScore (men's top/lower/cups/UCL/UEL/youth + Russia in 2025-26 & 2026-27)
-    ss_tids = "('17','8','35','23','34','37','238','18','24','25','44','491','53','54','182','131','7','679','17015','19','21','16','20058','20367','203','204','91','397','10783','11402','135','170','172','173','183','185','186','20','202','205','206','207','209','210','213','215','216','217','22','229','239','281','282','29','307','314','326','327','328','329','330','331','335','336','338','339','340','341','345','346','347','36','375','38','39','399','40','445','45','46','465','47','505','511','515','52','65','76','799','80','9','96','98')"
+    ss_tids = "('17','8','35','23','34','37','238','18','24','25','44','491','53','54','182','131','7','679','17015','19','21','16','20058','20367','203','204','91','397','10783','11402','135','170','172','173','183','185','186','20','202','205','206','207','209','210','213','215','216','217','22','229','239','281','282','29','307','314','326','327','328','329','330','331','335','336','338','339','340','341','345','346','347','36','375','38','39','399','40','445','45','46','465','47','505','511','515','52','65','76','799','80','9','96','98','101','1024','10756','11454','11536','11539','11611','11612','11620','11621','11705','1238','1281','1335','13362','13363','1347','13783','14602','155','1596','1618','18436','18641','18877','1908','196','19841','2058','2103','2120','22382','2293','23674','242','278','323','325','357','372','373','377','379','384','390','402','463','480','490','495','498','668','703','92','955')"
     ss_rows = _query_tuples(
         f"""
         SELECT match_id, source_tournament_id, source_season_id, season_slug, season_name,
@@ -369,7 +383,7 @@ def extract_live_slice(
                 teams_map[key]["country_raw"] = r["cc3"]
 
     # 2. FotMob (competitions + split seasons + matches across men's top/lower/youth/cups/friendlies + Russia)
-    fm_cids = "('47','87','54','55','53','57','61','48','108','109','146','208','86','140','110','111','42','73','10216','132','133','489','114','288','112','10282','63','9333','338','193','195','10195','10215','10611','10613','10615','117','119','122','123','124','125','134','135','137','138','139','141','145','149','151','163','164','165','166','168','171','179','180','181','182','183','185','186','187','188','196','197','198','200','203','206','207','209','222','235','237','239','242','252','253','254','264','266','275','278','38','40','41','46','58','59','60','64','67','68','69','71','74','85','8815','8924','8935','8970','9081','9195','9666','9734')"
+    fm_cids = "('47','87','54','55','53','57','61','48','108','109','146','208','86','140','110','111','42','73','10216','132','133','489','114','288','112','10282','63','9333','338','193','195','10195','10215','10611','10613','10615','117','119','122','123','124','125','134','135','137','138','139','141','145','149','151','163','164','165','166','168','171','179','180','181','182','183','185','186','187','188','196','197','198','200','203','206','207','209','222','235','237','239','242','252','253','254','264','266','275','278','38','40','41','46','58','59','60','64','67','68','69','71','74','85','8815','8924','8935','8970','9081','9195','9666','9734','10043','10053','10077','10244','10272','10273','10274','10342','10343','10654','10703','10721','10832','11039','11536','130','161','223','224','230','268','274','297','299','45','491','525','536','78','8814','8965','8971','8972','8974','8976','9011','9067','9122','9125','9136','9296','9305','9381','9429','9441','9469','9490','9875','9942')"
     fm_comp_rows = _query_tuples(
         f"""
         SELECT competition_id, competition_name, country_code, gender, competition_type, age_group
@@ -422,6 +436,7 @@ def extract_live_slice(
                postponed, status_short_key, venue_name
         FROM iceberg.silver.fotmob_matches
         WHERE CAST(competition_id AS VARCHAR) IN {fm_cids}
+          AND CAST(kickoff_utc AS DATE) >= DATE '2025-03-01'
           {date_cond_fm}
         """,
         [
@@ -494,11 +509,12 @@ def extract_live_slice(
     )
     ws_dates = {r["gid"]: (r["mdate"], r["kickoff"]) for r in ws_sched_rows}
     ws_m_rows = _query_tuples(
-        """
+        f"""
         SELECT game_id, league, season, source_season_id,
                home_team_id, home_team_name, away_team_id, away_team_name,
                home_score, away_score, match_status, status_code, venue_name
         FROM iceberg.silver.whoscored_matches
+        WHERE league IN {ws_cids}
         """,
         ["gid", "league", "season", "sid", "hid", "hname", "aid", "aname", "hs", "as", "mstat", "scode", "venue"],
     )
@@ -544,7 +560,7 @@ def extract_live_slice(
         })
 
     # 4. ESPN (top/lower/cups/UCL/UEL/WC/Nations/Russia in 2025-2026)
-    espn_slugs = "('eng.1','esp.1','ger.1','ita.1','fra.1','ned.1','por.1','eng.2','eng.3','eng.4','ger.2','ita.2','esp.2','fra.2','uefa.champions','uefa.europa','uefa.europa.conf','eng.fa','eng.league_cup','esp.copa_del_rey','ger.dfb_pokal','ita.coppa_italia','fra.coupe_de_france','fifa.worldq.uefa','uefa.nations','rus.1','rus.1.promotion.relegation','aut.1','bel.1','bel.promotion.relegation','den.1','eng.5','eng.charity','esp.super_cup','fra.1.promotion.relegation','fra.super_cup','ger.2.promotion.relegation','ger.playoff.relegation','ger.super_cup','gre.1','ita.super_cup','ned.cup','ned.playoff.relegation','ned.supercup','nor.1','nor.1.promotion.relegation','por.1.promotion.relegation','por.taca.portugal','sco.1','sco.1.promotion.relegation','sco.2','sco.challenge','sco.cis','sco.tennents','swe.1','swe.1.promotion.relegation','tur.1','uefa.champions_qual','uefa.europa.conf_qual','uefa.europa_qual','uefa.super_cup')"
+    espn_slugs = "('eng.1','esp.1','ger.1','ita.1','fra.1','ned.1','por.1','eng.2','eng.3','eng.4','ger.2','ita.2','esp.2','fra.2','uefa.champions','uefa.europa','uefa.europa.conf','eng.fa','eng.league_cup','esp.copa_del_rey','ger.dfb_pokal','ita.coppa_italia','fra.coupe_de_france','fifa.worldq.uefa','uefa.nations','rus.1','rus.1.promotion.relegation','aut.1','bel.1','bel.promotion.relegation','den.1','eng.5','eng.charity','esp.super_cup','fra.1.promotion.relegation','fra.super_cup','ger.2.promotion.relegation','ger.playoff.relegation','ger.super_cup','gre.1','ita.super_cup','ned.cup','ned.playoff.relegation','ned.supercup','nor.1','nor.1.promotion.relegation','por.1.promotion.relegation','por.taca.portugal','sco.1','sco.1.promotion.relegation','sco.2','sco.challenge','sco.cis','sco.tennents','swe.1','swe.1.promotion.relegation','tur.1','uefa.champions_qual','uefa.europa.conf_qual','uefa.europa_qual','uefa.super_cup','afc.champions','afc.cup','arg.1','arg.2','arg.3','arg.copa','arg.supercopa','arg.supercopa.internacional','arg.trofeo_de_la_campeones','bra.1','bra.2','bra.camp.carioca','bra.camp.gaucho','bra.camp.mineiro','bra.camp.paulista','bra.copa_do_brazil','bra.supercopa_do_brazil','campeones.cup','col.1','col.copa','col.superliga','concacaf.champions','concacaf.leagues.cup','conmebol.libertadores','conmebol.recopa','conmebol.sudamericana','fifa.cwc','fifa.intercontinental_cup','jpn.1','ksa.1','ksa.kings.cup','mex.1','mex.2','mex.campeon','uru.1','usa.1','usa.open','usa.usl.1','usa.usl.l1','usa.usl.l1.cup')"
     espn_rows = _query_tuples(
         f"""
         SELECT event_id, competition_slug, season_year, season_slug,
@@ -554,6 +570,7 @@ def extract_live_slice(
         FROM iceberg.silver.espn_matches
         WHERE season_year IN (2025, 2026)
           AND competition_slug IN {espn_slugs}
+          AND CAST(match_date AS DATE) >= DATE '2025-03-01'
           {date_cond_es}
         """,
         [
@@ -584,7 +601,7 @@ def extract_live_slice(
                 "source_system": "espn", "source_competition_id": slug,
                 "source_season_id": sid, "raw_season": r["sslug"] or str(r["syear"]),
                 "parent_season_key": None, "season_part": None,
-                "season_format_hint": "split_year" if not slug.startswith(("fifa.", "uefa.nations")) else "calendar_year",
+                "season_format_hint": _infer_espn_season_format_hint(slug, r["sslug"]),
                 "season_year": _to_int(r["syear"]),
                 "start_date": None, "end_date": None,
                 "is_duplicate_edition": is_dup, "duplicate_of": r["dup_of"],
@@ -612,7 +629,7 @@ def extract_live_slice(
         })
 
     # 5. FBref (top/lower/youth/UCL/UEL/WCQ/Russia in 2526 & 2627 + Big5 aggregate metadata)
-    fb_cids = "('9','12','20','11','13','23','32','10','15','16','33','18','17','60','51','8','19','882','514','852','850','851','1','6','Big5','30','122','26','27','28','29','34','36','37','40','48','50','518','521','529','54','56','569','57','59','602','604','606','612','63','646','66','677','69','690','72')"
+    fb_cids = "('9','12','20','11','13','23','32','10','15','16','33','18','17','60','51','8','19','882','514','852','850','851','1','6','Big5','30','122','26','27','28','29','34','36','37','40','48','50','518','521','529','54','56','569','57','59','602','604','606','612','63','646','66','677','69','690','72','133','137','14','205','21','22','24','25','31','38','41','45','49','577','70','719','73','939')"
     fb_comp_rows = _query_tuples(
         f"""
         SELECT DISTINCT source_competition_id, league, competition_name, is_youth_by_name
@@ -689,7 +706,7 @@ def extract_live_slice(
         })
 
     # 6. Transfermarkt competitions, editions & clubs (context via squad_memberships; NO TM players)
-    tm_cids = "('GB1','ES1','L1','IT1','FR1','NL1','PO1','GB2','GB3','GB4','L2','L3','IT2','ES2','FR2','NL2','CL','EL','UCOL','FAC','CGB','GB21','WM26','RU1','RUSR','RU2','RUP','RUSS','A1','A2','BE1','BE2','BESC','BPO4','C1','C2','CCB','CDR','CIT','CLQ','CNAT','DFB','DFL','DK1','DK2','DK3O','DKP','ECLQ','ELQ','FR3','FRC','FRCH','FRR1','GBCS','GR1','GRP','GRS2','KR1','KRC','L1PO','L2PO','NLP','NLSC','NO1','NO2','NOPO','NTD','OFB','PL1','PL2','PL2L','PLSC','PO2','POCP','PON2','POPO','POPU','POSU','PTRL','RESE','RTIP','SC1','SC2','SC3','SC4','SCC','SCI','SCP','SCPA','SE1','SE2','SEC','SER1','SERP','SFA','SSC','TR1','TR2','TRP','TRS','TS1','TS2','TSP','UNLA','USC')"
+    tm_cids = "('GB1','ES1','L1','IT1','FR1','NL1','PO1','GB2','GB3','GB4','L2','L3','IT2','ES2','FR2','NL2','CL','EL','UCOL','FAC','CGB','GB21','WM26','RU1','RUSR','RU2','RUP','RUSS','A1','A2','BE1','BE2','BESC','BPO4','C1','C2','CCB','CDR','CIT','CLQ','CNAT','DFB','DFL','DK1','DK2','DK3O','DKP','ECLQ','ELQ','FR3','FRC','FRCH','FRR1','GBCS','GR1','GRP','GRS2','KR1','KRC','L1PO','L2PO','NLP','NLSC','NO1','NO2','NOPO','NTD','OFB','PL1','PL2','PL2L','PLSC','PO2','POCP','PON2','POPO','POPU','POSU','PTRL','RESE','RTIP','SC1','SC2','SC3','SC4','SCC','SCI','SCP','SCPA','SE1','SE2','SEC','SER1','SERP','SFA','SSC','TR1','TR2','TRP','TRS','TS1','TS2','TSP','UNLA','USC','ACL2','ACLE','ARCA','ARG1','ARG2','BCP1','BRA1','BRA2','BRA3','BRC','BRCG','BRCM','BRNE','BRRS','CAMC','CCL','CLI','CO2T','COL1','COLP','COPO','COSP','CS','JAP1','JAP2','JAP3','JAPC','JEMP','MEX1','MEX2','MEXA','MEXB','MLS1','MLSP','MNP3','MXSC','RECO','SA1','SA2L','SAKC','SCBR','TDCS','URL3','URP1','URSC','URU1','URU2','USC3','USL','USLC','USMX')"
     tm_comp_rows = _query_tuples(
         f"""
         SELECT competition_id, name, country, competition_type, gender, team_type, age_category, canonical_competition_id

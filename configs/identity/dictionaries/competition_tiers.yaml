@@ -194,3 +194,58 @@ competition_tier_overrides:
   "UEFA-Europa League Qualification": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
   "UEFA-Nations League": {tier: 1, gender: male, age_group: senior, competition_type: national_team}
   "UEFA-Super Cup": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "AFC-Champions League Elite": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "AFC-Champions League Two": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "ARG-Copa Argentina": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "ARG-Liga Profesional": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "ARG-Primera B Metropolitana": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "ARG-Primera Nacional": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "ARG-Supercopa Argentina": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "ARG-Supercopa Internacional": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "ARG-Trofeo de Campeones": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "BRA-Campeonato Carioca": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "BRA-Campeonato Gaucho": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "BRA-Campeonato Mineiro": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "BRA-Campeonato Paulista": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "BRA-Copa do Brasil": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "BRA-Copa do Nordeste": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "BRA-Serie A": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "BRA-Serie B": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "BRA-Serie C": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "BRA-Supercopa do Brasil": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "COL-Copa Colombia": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "COL-Primera A": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "COL-Primera A Clausura": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "COL-Primera B": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "COL-Superliga": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "CONCACAF-Campeones Cup": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "CONCACAF-Champions Cup": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "CONCACAF-Leagues Cup": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "CONMEBOL-Copa Libertadores": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "CONMEBOL-Copa Sudamericana": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "CONMEBOL-Recopa Sudamericana": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "FIFA-Club World Cup": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "FIFA-Intercontinental Cup": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "JPN-Emperors Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "JPN-J.League Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "JPN-J1 League": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "JPN-J2 League": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "JPN-J3 League": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "KSA-First Division": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "KSA-Kings Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "KSA-Saudi Pro League": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "MEX-Campeon de Campeones": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "MEX-Liga MX": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "MEX-Liga MX Clausura": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "MEX-Liga de Expansion MX": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "MEX-Liga de Expansion MX Clausura": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "URU-Copa Uruguay": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "URU-Primera Division": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "URU-Segunda Division": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "URU-Supercopa Uruguaya": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}
+  "USA-MLS": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "USA-MLS Next Pro": {tier: 1, gender: male, age_group: reserve, competition_type: league}
+  "USA-US Open Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "USA-USL Championship": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "USA-USL Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "USA-USL League One": {tier: 3, gender: male, age_group: senior, competition_type: league}
