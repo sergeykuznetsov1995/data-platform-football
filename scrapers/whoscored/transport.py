@@ -659,6 +659,35 @@ def reset_unsolved_challenge_members() -> None:
     _UNSOLVED_CHALLENGE_MEMBERS.clear()
 
 
+def _browser_client_hint_headers(user_agent: str) -> dict[str, str]:
+    """Align Chromium Client Hints headers with a replayed browser User-Agent."""
+    ua = str(user_agent or "")
+    match = re.search(r"\b(?:HeadlessChrome|Chromium|Chrome)/(\d+)\.", ua)
+    if match is None:
+        return {}
+    major = match.group(1)
+    mobile = "?1" if ("Mobile" in ua or "Android" in ua) else "?0"
+    if "Android" in ua:
+        platform: Optional[str] = '"Android"'
+    elif "Windows" in ua:
+        platform = '"Windows"'
+    elif "Macintosh" in ua or "Mac OS X" in ua:
+        platform = '"macOS"'
+    elif "CrOS" in ua:
+        platform = '"Chrome OS"'
+    elif "Linux" in ua or "X11" in ua:
+        platform = '"Linux"'
+    else:
+        platform = None
+    hints = {
+        "sec-ch-ua": f'"Chromium";v="{major}", "Google Chrome";v="{major}", "Not_A Brand";v="99"',
+        "sec-ch-ua-mobile": mobile,
+    }
+    if platform is not None:
+        hints["sec-ch-ua-platform"] = platform
+    return hints
+
+
 def _browser_failure_blames_member(exc: WhoScoredTransportError) -> bool:
     """Whether a retryable browser failure describes the pool member.
 
@@ -1930,6 +1959,7 @@ class WhoScoredTransport:
         headers = getattr(self._direct_http, "headers", None)
         if user_agent and headers is not None:
             headers["User-Agent"] = user_agent
+            headers.update(_browser_client_hint_headers(user_agent))
 
     def _restore_cached_proxy_cookies(self) -> None:
         if not self._history_state_path or not self._pool_proxy_url:
@@ -2091,8 +2121,33 @@ class WhoScoredTransport:
         self.stats.pool_rotations_cloudflare += 1
         return True
 
+    def _has_active_browser_session(
+        self,
+        route: TransportRoute,
+        *,
+        proxy_url: Optional[str],
+        required_requests: int = 1,
+    ) -> bool:
+        """True when a reusable browser session matches the current member and limits."""
+        existing = self._browser_sessions.get(route)
+        if existing is None or existing.proxy_url != proxy_url:
+            return False
+        if time.monotonic() - existing.created_at >= self.browser_session_ttl_seconds:
+            return False
+        if (
+            existing.requests > 0
+            and existing.requests + max(1, required_requests)
+            > self.browser_session_max_requests
+        ):
+            return False
+        return True
+
     def _leave_unsolved_member(self) -> None:
         """Start a page on another member when the current one is remembered."""
+        if self._has_active_browser_session(
+            TransportRoute.DIRECT_FLARESOLVERR, proxy_url=self._pool_proxy_url
+        ):
+            return
         seen = _UNSOLVED_CHALLENGE_MEMBERS.get(self._pool_proxy_url)
         if seen is None:
             return
@@ -2520,6 +2575,8 @@ class WhoScoredTransport:
             if _matched_cf_markers(network.content):
                 self.stats.cf_marker_pages_accepted += 1
             stored = self._store_and_return(key, network)
+            if self._pool_proxy_url:
+                _UNSOLVED_CHALLENGE_MEMBERS.pop(self._pool_proxy_url, None)
             self._record_proxy_health_success()
             self._source_succeeded(url)
             return stored
@@ -2661,11 +2718,22 @@ class WhoScoredTransport:
             raise AssertionError("direct HTTP retry loop returned no result")
 
         # Parser-invalid cache entries retain their existing direct-origin
-        # retry contract.  Only an actual raw miss may use prior gate evidence.
+        # retry contract.  Only an actual raw miss may use prior gate evidence
+        # or reuse a warm browser session after repeated post-replay 403s.
+        warm_browser_ready = self._has_active_browser_session(
+            TransportRoute.DIRECT_FLARESOLVERR, proxy_url=self._pool_proxy_url
+        )
         skip_direct = bool(
-            direct_gate_key
-            and not cache_entry_was_invalid
-            and direct_gate_key in self._direct_gate_circuits
+            not cache_entry_was_invalid
+            and (
+                (direct_gate_key and direct_gate_key in self._direct_gate_circuits)
+                or (
+                    warm_browser_ready
+                    and self._direct_403_after_replay >= 1
+                    and rotation_candidate
+                    and not _is_schedule_month_url(url)
+                )
+            )
         )
         # A member left before this page started is handled like any rotation:
         # its unvalidated direct route is used for the schedule document only.
@@ -2687,6 +2755,8 @@ class WhoScoredTransport:
                     self.direct_cf_rotations > 0
                     and rotation_candidate
                     and self._cf_rotation_allowed()
+                    and not warm_browser_ready
+                    and not self._replayed_browser_identity
                 ):
                     rotated_direct = _try_direct_cf_rotations()
                     if rotated_direct is not None:
@@ -2696,7 +2766,10 @@ class WhoScoredTransport:
                     and rotation_candidate
                     and self._cf_rotation_allowed()
                 ):
-                    self._remember_unsolved_member(error="direct_http_403_after_replay")
+                    if self._pool_proxy_url:
+                        _UNSOLVED_CHALLENGE_MEMBERS[self._pool_proxy_url] = (
+                            time.monotonic()
+                        )
                     self._rotate_after_unsolved_challenge(
                         reason="repeated direct 403 after browser replay"
                     )
