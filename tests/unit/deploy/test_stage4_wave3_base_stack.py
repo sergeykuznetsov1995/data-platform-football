@@ -253,13 +253,26 @@ if [ "${{1:-}}" = "ps" ]; then
   echo "${{MOCK_DOCKER_IDS:-c1}}"
   exit 0
 fi
+if [ "${{1:-}}" = "image" ] && [ "${{2:-}}" = "inspect" ]; then
+  if [ "${{MOCK_MISSING_REGISTRY_IMAGE:-0}}" = "1" ]; then
+    exit 1
+  fi
+  exit 0
+fi
 if [ "${{1:-}}" = "inspect" ]; then
   if [ -n "${{MOCK_INSPECT_REFS:-}}" ] && [[ "$*" == *"wd="* ]]; then
     echo "$MOCK_INSPECT_REFS"
     exit 0
   fi
-  if [[ "$*" == *"com.docker.compose.project"* ]] && [[ "$*" != *"wd="* ]] && [[ "$*" != *"working_dir"* ]]; then
+  if [[ "$*" == *"com.docker.compose.project"* ]] && [[ "$*" == *"Mounts"* ]]; then
     echo "${{MOCK_DRIVER_INSPECT:-fotmob-airflow|/opt/fotmob/b6-runtime/dags }}"
+    exit 0
+  fi
+  if [[ "$*" == *"com.docker.compose.project"* ]] && [[ "$*" != *"wd="* ]] && [[ "$*" != *"working_dir"* ]]; then
+    if [ "${{MOCK_REGISTRY_ABSENT:-0}}" = "1" ]; then
+      exit 1
+    fi
+    echo "${{MOCK_REGISTRY_PROJECT:-}}"
     exit 0
   fi
   if [[ "$*" == *"PidsLimit"* ]]; then
@@ -462,9 +475,11 @@ def test_wave3_cutover_end_to_end_and_fail_closed_gates(tmp_path: Path) -> None:
     assert f"TREE={p['opt_dir']}/base-tree /usr/local/libexec/understat/auto_deliver.sh" in cron_text
     assert f"TREE={p['opt_dir']}/base-tree /usr/local/libexec/clubelo/auto_deliver.sh" in cron_text
     docker_ops = p["docker_log"].read_text(encoding="utf-8")
+    assert "docker stop -t 15 whoscored-release-registry" in docker_ops
+    assert "docker rm -f whoscored-release-registry" in docker_ops
     assert "docker stop -t 15 proxy_filter" in docker_ops
     assert "docker stop -t 15 fbref_proxy_filter" in docker_ops
-    assert "up -d --no-deps --force-recreate airflow-scheduler" in docker_ops
+    assert "up -d --no-deps --force-recreate --no-build airflow-scheduler" in docker_ops
 
     bk_dir = next(line.split("=", 1)[1] for line in res.stdout.splitlines() if line.startswith("BACKUP_DIR="))
 
@@ -688,3 +703,72 @@ def test_wave3_driver_check_exempts_isolated_and_blocks_shared_or_host(tmp_path:
     assert res.returncode == 0, res.stderr
     assert "OK exempted 1 isolated container scraper PID(s)" in res.stdout
     assert "APPLY_APP_LAYER_RESULT=OK" in res.stdout
+
+
+def test_wave3_registry_adoption_and_bg_reset_failed(tmp_path: Path) -> None:
+    env, p = _make_wave3_sandbox(tmp_path)
+    (p["legacy_base"] / "base.cfg").write_text("PUBLIC_IP=127.0.0.1\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+
+    # 1. Missing local registry image fails closed BEFORE stopping or removing container
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--apply-app-layer"],
+        env={**env, "MOCK_MISSING_REGISTRY_IMAGE": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "local image registry:2.8.3 is missing" in res.stderr
+    docker_ops = p["docker_log"].read_text(encoding="utf-8")
+    assert "docker stop -t 15 whoscored-release-registry" not in docker_ops
+    assert "docker rm -f whoscored-release-registry" not in docker_ops
+
+    # 2. Already Compose-managed registry skips docker stop/rm
+    p["docker_log"].write_text("", encoding="utf-8")
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--apply-app-layer"],
+        env={**env, "MOCK_REGISTRY_PROJECT": "whoscored-registry"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "APPLY_APP_LAYER_RESULT=OK" in res.stdout
+    docker_ops = p["docker_log"].read_text(encoding="utf-8")
+    assert "docker stop -t 15 whoscored-release-registry" not in docker_ops
+    assert "docker rm -f whoscored-release-registry" not in docker_ops
+
+    # 3. --apply-app-layer-bg resets a failed transient unit before systemd-run
+    sys_log = tmp_path / "systemd.log"
+    sys_log.write_text("", encoding="utf-8")
+    _write_exe(
+        bin_dir / "systemctl",
+        f"""#!/usr/bin/env bash
+echo "systemctl $*" >> "{sys_log}"
+if [ "${{1:-}}" = "is-active" ]; then
+  echo "${{MOCK_SYSTEMD_STATE:-inactive}}"
+fi
+exit 0
+""",
+    )
+    _write_exe(
+        bin_dir / "systemd-run",
+        f"""#!/usr/bin/env bash
+echo "systemd-run $*" >> "{sys_log}"
+exit 0
+""",
+    )
+    res = subprocess.run(
+        [str(WAVE3_SCRIPT), "--apply-app-layer-bg"],
+        env={**env, "MOCK_SYSTEMD_STATE": "failed"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "BG_UNIT=dpf-wave3-app" in res.stdout
+    ops = sys_log.read_text(encoding="utf-8").splitlines()
+    reset_idx = next(i for i, line in enumerate(ops) if line == "systemctl reset-failed dpf-wave3-app.service")
+    run_idx = next(i for i, line in enumerate(ops) if line.startswith("systemd-run "))
+    assert reset_idx < run_idx

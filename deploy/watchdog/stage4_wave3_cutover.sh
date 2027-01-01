@@ -1065,6 +1065,30 @@ if exempt:
 PY
 }
 
+recreate_registry_container() {
+  local data_dir="$1" existing_proj=""
+  WHOSCORED_REGISTRY_DATA_DIR="$data_dir" \
+    docker compose -p whoscored-registry -f "$REGISTRY_COMPOSE_FILE" config --quiet
+  if ! docker image inspect registry:2.8.3 >/dev/null 2>&1; then
+    echo "ERROR: refusing registry cutover — local image registry:2.8.3 is missing" >&2
+    exit 1
+  fi
+  if existing_proj=$(docker inspect "$REGISTRY_NAME" --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>/dev/null); then
+    if [ "$existing_proj" != "whoscored-registry" ]; then
+      echo "[$(date -u +%FT%TZ)] adopting non-Compose container $REGISTRY_NAME (prev_project=${existing_proj:-none})"
+      docker stop -t 15 "$REGISTRY_NAME" >/dev/null 2>&1 || true
+      if [ -d "$LEGACY_WS954_RUNTIME/registry-data" ] && [ "$data_dir" = "$NEW_REGISTRY_DATA" ]; then
+        sync_tree_live "$LEGACY_WS954_RUNTIME/registry-data" "$NEW_REGISTRY_DATA" "update_changed"
+      fi
+      docker rm -f "$REGISTRY_NAME" >/dev/null
+    fi
+  fi
+  WHOSCORED_REGISTRY_DATA_DIR="$data_dir" \
+    docker compose -p whoscored-registry -f "$REGISTRY_COMPOSE_FILE" \
+    up -d --no-deps --force-recreate --no-build "$REGISTRY_NAME"
+  wait_container_healthy "$REGISTRY_NAME" 4096
+}
+
 apply_app_layer_mode() {
   local shared_busy ts bk svc ie_before ie_after
   check_repo_clean
@@ -1106,10 +1130,7 @@ apply_app_layer_mode() {
   stage_files
 
   # Standalone registry (127.0.0.1:5000)
-  WHOSCORED_REGISTRY_DATA_DIR="$NEW_REGISTRY_DATA" \
-    docker compose -p whoscored-registry -f "$REGISTRY_COMPOSE_FILE" \
-    up -d --no-deps --force-recreate "$REGISTRY_NAME"
-  wait_container_healthy "$REGISTRY_NAME" 4096
+  recreate_registry_container "$NEW_REGISTRY_DATA"
 
   for svc in "${APP_SERVICES[@]}"; do
     case "$svc" in
@@ -1119,7 +1140,7 @@ apply_app_layer_mode() {
           sync_tree_live "$LEGACY_BASE_TREE/logs/proxy_filter" "$NEW_GATEWAY_LOGS/proxy_filter" "update_changed"
           chown -R 50000:0 "$NEW_GATEWAY_LOGS/proxy_filter" 2>/dev/null || true
         fi
-        dp_compose up -d --no-deps --force-recreate "$svc"
+        dp_compose up -d --no-deps --force-recreate --no-build "$svc"
         ;;
       fbref_proxy_filter)
         docker stop -t 15 fbref_proxy_filter >/dev/null 2>&1 || true
@@ -1127,10 +1148,10 @@ apply_app_layer_mode() {
           sync_tree_live "$LEGACY_BASE_TREE/logs/fbref/proxy_filter" "$NEW_GATEWAY_LOGS/fbref/proxy_filter" "update_changed"
           chown -R 50000:0 "$NEW_GATEWAY_LOGS/fbref/proxy_filter" 2>/dev/null || true
         fi
-        dp_compose up -d --no-deps --force-recreate "$svc"
+        dp_compose up -d --no-deps --force-recreate --no-build "$svc"
         ;;
       *)
-        dp_compose up -d --no-deps --force-recreate "$svc"
+        dp_compose up -d --no-deps --force-recreate --no-build "$svc"
         ;;
     esac
     wait_container_healthy "$svc" "$(expected_pids_for "$svc")"
@@ -1198,7 +1219,7 @@ apply_core_storage_mode() {
   fi
 
   for svc in "${CORE_SERVICES[@]}"; do
-    dp_compose up -d --no-deps --force-recreate "$svc"
+    dp_compose up -d --no-deps --force-recreate --no-build "$svc"
     wait_container_healthy "$svc" "$(expected_pids_for "$svc")"
   done
 
@@ -1292,6 +1313,9 @@ cleanup_base_tree_legacy_mode() {
 run_bg_mode() {
   local unit="$1" log_file="$2" target_flag="$3"
   mkdir -p "$(dirname "$log_file")"
+  if [ "$(systemctl is-active "${unit}.service" 2>/dev/null || true)" = "failed" ]; then
+    systemctl reset-failed "${unit}.service" 2>/dev/null || true
+  fi
   systemd-run --unit="$unit" --property=StandardOutput="append:$log_file" --property=StandardError="append:$log_file" \
     /bin/bash "$0" "$target_flag"
   echo "BG_UNIT=$unit"
@@ -1343,10 +1367,7 @@ rollback_mode() {
   if [ -d "$LEGACY_BASE_TREE" ]; then
     rm -f "$DP_CURRENT_LINK" "$DP_ACTIVE_MARKER"
     if [ -d "$LEGACY_WS954_RUNTIME/registry-data" ]; then
-      WHOSCORED_REGISTRY_DATA_DIR="$LEGACY_WS954_RUNTIME/registry-data" \
-        docker compose -p whoscored-registry -f "$REGISTRY_COMPOSE_FILE" \
-        up -d --no-deps --force-recreate "$REGISTRY_NAME"
-      wait_container_healthy "$REGISTRY_NAME" 4096
+      recreate_registry_container "$LEGACY_WS954_RUNTIME/registry-data"
     fi
     for svc in "${APP_SERVICES[@]}"; do
       case "$svc" in
@@ -1370,7 +1391,7 @@ rollback_mode() {
         "${env_flags[@]}" \
         -f "$LEGACY_BASE_TREE/compose.yaml" \
         -f "$OVERRIDE_FILE" \
-        up -d --no-deps --force-recreate "$svc"
+        up -d --no-deps --force-recreate --no-build "$svc"
       wait_container_healthy "$svc" "$(expected_pids_for "$svc")"
     done
     if [ -x "$WATCHDOG_DIR/pin_cpus.sh" ]; then
