@@ -20,7 +20,7 @@ from identity.backbone_models import parse_iso_date
 from identity.contracts import normalize_season
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TMEditionWindow:
     """Season date window derived from transfermarkt_competition_editions."""
 
@@ -43,7 +43,7 @@ class TMEditionWindow:
             return str(self.season_slug)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TMSquadMembershipInput:
     """Normalized row from iceberg.silver.transfermarkt_squad_memberships."""
 
@@ -64,7 +64,7 @@ class TMSquadMembershipInput:
     nationality_secondary: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TMTransferEventInput:
     """Normalized row from iceberg.silver.transfermarkt_transfer_events."""
 
@@ -83,7 +83,7 @@ class TMTransferEventInput:
     to_is_special: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TMMembershipInterval:
     """One temporal club stint for a Transfermarkt player."""
 

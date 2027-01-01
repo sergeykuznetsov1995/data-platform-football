@@ -16,7 +16,9 @@ Implements:
 
 from __future__ import annotations
 
+import gc
 import json
+import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -41,6 +43,7 @@ from identity.player_models import (
     compare_positions,
     is_global_player_ref,
     normalize_position_group,
+    parse_person_name,
     same_namespace,
     score_person_names,
 )
@@ -57,6 +60,7 @@ ALGORITHM_VERSION = "identity-p2-players-0.1.0"
 
 _INVALID_COST = 1e6
 _TIE_EPS_SCALE = 1e-9
+_EMPTY_FEATURES: dict[str, Any] = {}
 
 # Thresholds aligned with configs/identity/policy.yaml
 DEFAULT_REJECT_THRESHOLD = 0.60
@@ -76,14 +80,19 @@ def _team_bucket_key(slot: LineupSlotInput) -> str:
     return f"raw:{slot.source_system}:{slot.source_team_id}"
 
 
-def _is_opposing_team_buckets(buckets_a: set[str], buckets_b: set[str]) -> bool:
+def _is_opposing_team_buckets(
+    buckets_a: Iterable[str] | str,
+    buckets_b: Iterable[str] | str,
+) -> bool:
     """Return True only when both sides have resolved teams/sides that do not overlap.
 
     Unresolved ``raw:...`` fallback buckets (e.g. FBref rows missing both
     ``canonical_team_id`` and ``team_side``) are never treated as opposing teams.
     """
-    res_a = {b for b in buckets_a if b and not b.startswith("raw:")}
-    res_b = {b for b in buckets_b if b and not b.startswith("raw:")}
+    iter_a = (buckets_a,) if isinstance(buckets_a, str) else buckets_a
+    iter_b = (buckets_b,) if isinstance(buckets_b, str) else buckets_b
+    res_a = {b for b in iter_a if b and not b.startswith("raw:")}
+    res_b = {b for b in iter_b if b and not b.startswith("raw:")}
     if not res_a or not res_b:
         return False
     teams_a = {b for b in res_a if b.startswith("team:")}
@@ -188,7 +197,7 @@ def _canonical_pair_with_names(
     return rk, rn, lk, ln
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PairScore:
     score: float
     name_sim: float
@@ -212,6 +221,7 @@ def score_slot_pair(
     *,
     reep: ReepPlayerBridgeIndex | None = None,
     use_reep_evidence: bool = False,
+    include_features: bool = True,
 ) -> PairScore:
     """Score two lineup slots from different sources inside the same (match, team)."""
     # 1. Hard veto: gender / age-group isolation
@@ -223,7 +233,7 @@ def score_slot_pair(
             dob_relation="missing", nationality_relation="missing", position_relation="unknown",
             first_name_conflict=False, is_mononym_match=False, reep_match=None,
             veto_code="gender_age_group_isolation", review_reason="gender_age_group_isolation",
-            features={"lg": lg, "rg": rg},
+            features=({"lg": lg, "rg": rg} if include_features else _EMPTY_FEATURES),
         )
     la = (left.age_group or "").strip().lower()
     ra = (right.age_group or "").strip().lower()
@@ -233,7 +243,7 @@ def score_slot_pair(
             dob_relation="missing", nationality_relation="missing", position_relation="unknown",
             first_name_conflict=False, is_mononym_match=False, reep_match=None,
             veto_code="gender_age_group_isolation", review_reason="gender_age_group_isolation",
-            features={"la": la, "ra": ra},
+            features=({"la": la, "ra": ra} if include_features else _EMPTY_FEATURES),
         )
 
     # 2. Name similarity (NFKD, transliteration, nicknames, mononyms, brother/namesake guard)
@@ -254,7 +264,7 @@ def score_slot_pair(
             dob_relation=dob_rel, nationality_relation="missing", position_relation="unknown",
             first_name_conflict=first_name_conflict, is_mononym_match=is_mononym, reep_match=None,
             veto_code="confirmed_dob_conflict", review_reason="confirmed_dob_conflict",
-            features={"left_dob": left.dob, "right_dob": right.dob},
+            features=({"left_dob": left.dob, "right_dob": right.dob} if include_features else _EMPTY_FEATURES),
         )
 
     # 4. Shirt number
@@ -377,24 +387,28 @@ def score_slot_pair(
     elif nat_rel == "mismatch" and dob_rel != "exact_match" and reep_match is not True:
         review_reason = "nationality_conflict"
 
-    features = {
-        "name_sim": round(name_sim, 4),
-        "shirt_left": ls,
-        "shirt_right": rs,
-        "shirt_exact": shirt_exact,
-        "starter_left": left.is_starter,
-        "starter_right": right.is_starter,
-        "sub_exact": sub_exact,
-        "pos_left": l_pos,
-        "pos_right": r_pos,
-        "pos_rel": pos_rel,
-        "event_exact": event_exact,
-        "dob_rel": dob_rel,
-        "nat_rel": nat_rel,
-        "is_mononym": is_mononym,
-        "first_name_conflict": first_name_conflict,
-        "reep_match": reep_match,
-    }
+    features = (
+        {
+            "name_sim": round(name_sim, 4),
+            "shirt_left": ls,
+            "shirt_right": rs,
+            "shirt_exact": shirt_exact,
+            "starter_left": left.is_starter,
+            "starter_right": right.is_starter,
+            "sub_exact": sub_exact,
+            "pos_left": l_pos,
+            "pos_right": r_pos,
+            "pos_rel": pos_rel,
+            "event_exact": event_exact,
+            "dob_rel": dob_rel,
+            "nat_rel": nat_rel,
+            "is_mononym": is_mononym,
+            "first_name_conflict": first_name_conflict,
+            "reep_match": reep_match,
+        }
+        if include_features
+        else _EMPTY_FEATURES
+    )
     return PairScore(
         score=score,
         name_sim=name_sim,
@@ -450,6 +464,7 @@ def match_team_lineups_hungarian(
                 o_slot,
                 reep=reep,
                 use_reep_evidence=use_reep_evidence,
+                include_features=False,
             )
             row_meta.append(ps)
             scores_mat[i, j] = ps.score
@@ -488,7 +503,7 @@ def match_team_lineups_hungarian(
                             veto_code=ps.veto_code,
                             review_reason=ps.veto_code,
                             is_secondary_match=is_secondary_match,
-                            features=ps.features,
+                            features=_EMPTY_FEATURES,
                         )
                     )
                 continue
@@ -543,7 +558,7 @@ def match_team_lineups_hungarian(
                 veto_code=None,
                 review_reason=ps.review_reason,
                 is_secondary_match=is_secondary_match,
-                features=ps.features,
+                features=_EMPTY_FEATURES,
             )
         )
 
@@ -866,7 +881,7 @@ def _check_cluster_merge_contradiction(
     cluster_b: set[SourceRefKey],
     *,
     profiles: dict[SourceRefKey, PlayerProfileSummary],
-    match_appearances: dict[SourceRefKey, dict[str, set[str]]],
+    match_appearances: Mapping[SourceRefKey, Mapping[str, Iterable[str] | str]],
     cannot_link_pairs: set[tuple[SourceRefKey, SourceRefKey]],
     manual_force_links: set[tuple[SourceRefKey, SourceRefKey]],
     manual_force_splits: set[tuple[SourceRefKey, SourceRefKey]],
@@ -1034,7 +1049,7 @@ def cluster_players_commit_late(
     accepted_edges: Sequence[AggregatedPlayerEdge],
     *,
     profiles: dict[SourceRefKey, PlayerProfileSummary],
-    match_appearances: dict[SourceRefKey, dict[str, set[str]]],
+    match_appearances: Mapping[SourceRefKey, Mapping[str, Iterable[str] | str]],
     cannot_link_pairs: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
     manual_force_links: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
     manual_force_splits: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
@@ -1228,7 +1243,7 @@ def verify_player_invariants(
     store: IdentityStore,
     *,
     profiles: dict[SourceRefKey, PlayerProfileSummary],
-    match_appearances: dict[SourceRefKey, dict[str, set[str]]],
+    match_appearances: Mapping[SourceRefKey, Mapping[str, Iterable[str] | str]],
     manual_force_links: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
     preexisting_eid_by_ref: Mapping[SourceRefKey, str] | None = None,
     drift_pairs_out: list[tuple[SourceRefKey, SourceRefKey]] | None = None,
@@ -1394,6 +1409,24 @@ def verify_player_invariants(
     }
 
 
+def _should_cap_duckdb_for_python_stage(store: IdentityStore) -> bool:
+    if store.db_path == ":memory:":
+        return False
+    ml = str(store.memory_limit or "").strip().upper()
+    try:
+        if ml.endswith("GB"):
+            return float(ml[:-2].strip()) > 1.5
+        if ml.endswith("G"):
+            return float(ml[:-1].strip()) > 1.5
+        if ml.endswith("MB"):
+            return float(ml[:-2].strip()) > 1536.0
+        if ml.endswith("MIB"):
+            return float(ml[:-3].strip()) > 1536.0
+    except ValueError:
+        return False
+    return False
+
+
 def run_player_resolution(
     store: IdentityStore,
     lineup_slots: Sequence[LineupSlotInput] | None = None,
@@ -1416,14 +1449,67 @@ def run_player_resolution(
     Pass either `lineup_slots` (in-memory) or `season_batches` (streaming one season at a
     time from Parquet to keep peak RSS strictly bounded).
     """
+    capped_db = _should_cap_duckdb_for_python_stage(store)
+    if capped_db:
+        store.con.execute("SET memory_limit = '1536MB'")
+    try:
+        return _run_player_resolution_impl(
+            store,
+            lineup_slots,
+            season_batches=season_batches,
+            profiles=profiles,
+            reep=reep,
+            use_reep_evidence=use_reep_evidence,
+            batch_by_season=batch_by_season,
+            reject_threshold=reject_threshold,
+            min_margin=min_margin,
+            single_match_accept=single_match_accept,
+            multi_match_accept=multi_match_accept,
+            run_id=run_id,
+            verify_invariants=verify_invariants,
+            cannot_link_pairs=cannot_link_pairs,
+        )
+    finally:
+        if capped_db:
+            store.con.execute(f"SET memory_limit = '{store.memory_limit}'")
+
+
+def _run_player_resolution_impl(
+    store: IdentityStore,
+    lineup_slots: Sequence[LineupSlotInput] | None = None,
+    *,
+    season_batches: Iterable[tuple[str, Sequence[LineupSlotInput]]] | None = None,
+    profiles: dict[SourceRefKey, PlayerProfileSummary] | None = None,
+    reep: ReepPlayerBridgeIndex | None = None,
+    use_reep_evidence: bool = False,
+    batch_by_season: bool = True,
+    reject_threshold: float = DEFAULT_REJECT_THRESHOLD,
+    min_margin: float = DEFAULT_MIN_MARGIN,
+    single_match_accept: float = DEFAULT_SINGLE_MATCH_ACCEPT,
+    multi_match_accept: float = DEFAULT_MULTI_MATCH_ACCEPT,
+    run_id: str = "p2_players_run",
+    verify_invariants: bool = True,
+    cannot_link_pairs: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
+) -> PlayerResolutionResult:
     t0 = time.monotonic()
     if (lineup_slots is None) == (season_batches is None):
         raise ValueError("Specify exactly one of lineup_slots or season_batches")
 
-    # Compact cross-season accumulators
-    pair_obs: dict[tuple[SourceRefKey, SourceRefKey], list[SlotAssignment]] = defaultdict(list)
+    # Compact cross-season accumulators with interned strings & pooled SourceRefKey instances
+    rk_pool: dict[SourceRefKey, SourceRefKey] = {}
+
+    def _pool_rk(k: SourceRefKey) -> SourceRefKey:
+        ik = SourceRefKey(
+            sys.intern(k.source_system),
+            sys.intern(k.source_id_type),
+            sys.intern(k.source_scope),
+            sys.intern(k.source_id),
+        )
+        return rk_pool.setdefault(ik, ik)
+
+    pair_obs_by_match: dict[tuple[SourceRefKey, SourceRefKey], dict[str, SlotAssignment]] = defaultdict(dict)
     pair_vetoed: dict[tuple[SourceRefKey, SourceRefKey], list[SlotAssignment]] = defaultdict(list)
-    match_appearances: dict[SourceRefKey, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    match_appearances: dict[SourceRefKey, dict[str, str | tuple[str, ...]]] = defaultdict(dict)
     all_global_refs: set[SourceRefKey] = set()
     slot_assignments_count = 0
     secondary_count = 0
@@ -1456,12 +1542,21 @@ def run_player_resolution(
         )
         for s in batch:
             seasons_seen.add(s.season_key)
-            tb = _team_bucket_key(s)
-            by_match[s.canonical_match_id][tb][s.source_system.lower()].append(s)
+            mid_i = sys.intern(s.canonical_match_id)
+            tb_i = sys.intern(_team_bucket_key(s))
+            by_match[mid_i][tb_i][sys.intern(s.source_system.lower())].append(s)
             if s.is_global_player_id:
-                rk = s.ref_key()
+                rk = _pool_rk(s.ref_key())
                 all_global_refs.add(rk)
-                match_appearances[rk][s.canonical_match_id].add(tb)
+                app_m = match_appearances[rk]
+                prev_tb = app_m.get(mid_i)
+                if prev_tb is None:
+                    app_m[mid_i] = tb_i
+                elif isinstance(prev_tb, str):
+                    if prev_tb != tb_i:
+                        app_m[mid_i] = (prev_tb, tb_i)
+                elif tb_i not in prev_tb:
+                    app_m[mid_i] = (*prev_tb, tb_i)
 
         for match_id in sorted(by_match):
             matches_seen.add(match_id)
@@ -1497,15 +1592,29 @@ def run_player_resolution(
                     if a.is_secondary_match:
                         secondary_count += 1
                     if a.left_global and a.right_global:
-                        pair_obs[(a.left_key, a.right_key)].append(a)
+                        pk = (_pool_rk(a.left_key), _pool_rk(a.right_key))
+                        mid_k = sys.intern(a.canonical_match_id)
+                        prev_a = pair_obs_by_match[pk].get(mid_k)
+                        if prev_a is None or a.score > prev_a.score:
+                            pair_obs_by_match[pk][mid_k] = a
                 for v in vet:
                     if v.left_global and v.right_global:
-                        pair_vetoed[(v.left_key, v.right_key)].append(v)
+                        pk = (_pool_rk(v.left_key), _pool_rk(v.right_key))
+                        prev_v = pair_vetoed.get(pk)
+                        if not prev_v or (-v.name_sim, v.canonical_match_id) < (
+                            -prev_v[0].name_sim,
+                            prev_v[0].canonical_match_id,
+                        ):
+                            pair_vetoed[pk] = [v]
 
         del batch
         del by_match
 
     # Cross-match edge aggregation
+    pair_obs: dict[tuple[SourceRefKey, SourceRefKey], list[SlotAssignment]] = {
+        pk: list(md.values()) for pk, md in pair_obs_by_match.items()
+    }
+    del pair_obs_by_match
     accepted_edges, review_edges, rejected_edges = _aggregate_edges(
         pair_obs,
         pair_vetoed,
@@ -1513,6 +1622,8 @@ def run_player_resolution(
         single_match_accept=single_match_accept,
         multi_match_accept=multi_match_accept,
     )
+    del pair_obs, pair_vetoed
+    store.trim_memory()
 
     # Load explicit manual overrides from IdentityStore
     manual_force_links, manual_force_splits = _load_manual_player_overrides(store)
@@ -1547,6 +1658,7 @@ def run_player_resolution(
     committed_by_pair: dict[tuple[SourceRefKey, SourceRefKey], AggregatedPlayerEdge] = {
         (e.left_key, e.right_key): e for e in committed_edges
     }
+    del all_global_refs, accepted_edges
 
     total_stats: dict[str, int] = defaultdict(int)
     reviews_created = 0
@@ -1780,6 +1892,9 @@ def run_player_resolution(
     finally:
         store._buffer = None
 
+    del buf, assertions_map, redirect_map, committed_by_pair
+    store.trim_memory()
+
     preexisting_dob_drift_pairs: list[tuple[SourceRefKey, SourceRefKey]] = []
     preexisting_cannot_link_drift_pairs: list[tuple[SourceRefKey, SourceRefKey, str]] = []
     invariants = (
@@ -1859,6 +1974,11 @@ def run_player_resolution(
     )
     multi_src_clusters = sum(1 for c in clusters if len({r.source_system for r in c}) >= 2)
     wall = round(time.monotonic() - t0, 3)
+    num_global_clusters = len(clusters)
+    del match_appearances, merged_profiles, clusters, rk_pool
+    parse_person_name.cache_clear()
+    score_person_names.cache_clear()
+    store.trim_memory()
 
     return PlayerResolutionResult(
         run_id=run_id,
@@ -1870,7 +1990,7 @@ def run_player_resolution(
         total_lineup_slots_multi_src=total_slots_multi_src,
         resolved_lineup_slots_multi_src=resolved_slots_multi_src,
         slot_resolution_rate=slot_rate,
-        global_player_clusters=len(clusters),
+        global_player_clusters=num_global_clusters,
         multi_source_player_clusters=multi_src_clusters,
         accepted_edges=len(committed_edges),
         review_edges=len(review_edges),

@@ -76,7 +76,7 @@ def validate_entity_id(
     return actual
 
 
-@dataclass(frozen=True, order=True)
+@dataclass(frozen=True, order=True, slots=True)
 class SourceRefKey:
     """Composite external key (source_system, source_id_type, source_scope, source_id).
 
