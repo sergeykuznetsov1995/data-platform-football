@@ -1199,7 +1199,8 @@ def test_unreplaceable_pass_keeps_the_ban_series(tmp_path):
         stats.turnstile_refreshes,
         stats.turnstile_refresh_failures,
     ) == (3, 0, 3)
-    assert stats.turnstile_last_error == "timeout"
+    # The reason, and when the browser may run again (#3012).
+    assert stats.turnstile_last_error.startswith("timeout; next attempt after ")
 
 
 def test_other_403_is_a_ban_signal_even_with_a_pass(tmp_path):

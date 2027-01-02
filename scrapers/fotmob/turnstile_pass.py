@@ -17,6 +17,13 @@ by every process of the contour.  A refresh holds a file lock, so one browser
 runs at a time, and a failed solve is not repeated before its backoff has
 passed.
 
+Every failed challenge is a mark against the contour's address (#3012), so the
+harm is bounded: the wait after a failure grows with each one in a row, no
+more than :data:`MAX_ATTEMPTS_PER_DAY` are tried in 24 hours, and the browser
+stops at the first sign that the source refused the click instead of clicking
+again.  With ``FOTMOB_TURNSTILE_EVIDENCE_DIR`` set, each attempt leaves the
+decisive screen frames and a manifest for the day the pass has to be debugged.
+
 The browser imports stay inside the solve functions, so importing this module
 costs nothing for DAG parsing and offline replay.
 """
@@ -27,14 +34,17 @@ import fcntl
 import json
 import math
 import os
+import shutil
+import struct
 import tempfile
 import threading
 import time
+import zlib
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, Optional, Sequence
 
 from scrapers.base.atomic_state import atomic_write_json
 from scrapers.fotmob.request_signature import MAS_HOMEPAGE_URL
@@ -50,12 +60,21 @@ WIDGET_VALIDITY_SECONDS = {"g": 24 * 3600, "s": 7 * 24 * 3600}
 STATE_VERSION = 1
 STATE_PATH_ENV = "FOTMOB_TURNSTILE_STATE_PATH"
 DEFAULT_STATE_PATH = Path(tempfile.gettempdir()) / "fotmob-turnstile-pass" / "pass.json"
+# Where a solve leaves its frames and manifest; unset means no evidence.
+EVIDENCE_DIR_ENV = "FOTMOB_TURNSTILE_EVIDENCE_DIR"
+EVIDENCE_KEEP_ATTEMPTS = 3
 
 # A pass is replaced before the source can see it expire.
 EXPIRY_MARGIN_SECONDS = 6 * 3600.0
-# Equals the transport's ban pause: a failed solve stops the wave the way a ban
-# does, and the next wave is the one that tries the browser again.
-FAILURE_BACKOFF_SECONDS = 15 * 60.0
+# The wait after the n-th failure in a row.  The first step equals the
+# transport's ban pause: a failed solve stops the wave the way a ban does, and
+# the next wave is the one that tries the browser again.  On 2027-01-02 seven
+# refusals in nine hours, one every 50 minutes, came from the first step alone.
+FAILURE_BACKOFF_SCHEDULE = (15 * 60.0, 60 * 60.0, 6 * 60 * 60.0, 24 * 60 * 60.0)
+FAILURE_BACKOFF_SECONDS = FAILURE_BACKOFF_SCHEDULE[0]
+# Failed challenges per rolling window, whatever the waits above allow.
+MAX_ATTEMPTS_PER_DAY = 4
+ATTEMPTS_WINDOW_SECONDS = 24 * 3600.0
 # The source refusing a pass the browser has just earned is not cured by
 # another browser session, so that counts as a failed solve too.
 FRESH_PASS_SECONDS = 5 * 60.0
@@ -90,6 +109,7 @@ class TurnstileSolveError(RuntimeError):
     def __init__(self, reason: str, detail: Optional[str] = None) -> None:
         super().__init__(reason if detail is None else f"{reason}: {detail}")
         self.reason = reason
+        self.detail = detail
 
 
 def is_turnstile_rejection(body: bytes) -> bool:
@@ -195,6 +215,11 @@ class _State:
     pass_: Optional[TurnstilePass] = None
     last_failure_at: Optional[datetime] = None
     last_error: Optional[str] = None
+    # Failures in a row (a success resets the count) and when the failed
+    # challenges ran.  Both are additive to the version-1 file: code from
+    # before #3012 ignores them, and a file from before it reads as none.
+    failure_streak: int = 0
+    attempts: tuple = field(default_factory=tuple)
 
 
 def _kill_browser_children() -> int:
@@ -369,7 +394,9 @@ _PLAIN_CHROMIUM_ARGS = (
 _CHROMIUM_WINDOW = (1280, 800)
 _CHROMIUM_SCREEN = (1920, 1080)
 _CHROMIUM_SOLVE_TIMEOUT_SECONDS = 80.0
-_CHROMIUM_COOKIE_WAIT_SECONDS = 25.0
+# Chromium flushes its cookie file up to 30 s after the site set the cookie
+# (FBref's warm-up waits the same); 25 s cut that short.
+_CHROMIUM_COOKIE_WAIT_SECONDS = 40.0
 _CHROMIUM_SETTLE_SECONDS = 3.0
 _CHROMIUM_CLICK_ATTEMPTS = 2
 _CHROMIUM_POLL_SECONDS = 1.5
@@ -420,6 +447,150 @@ def _stop_plain_browser(browser) -> None:
             pass
 
 
+def _write_png(path: str, width: int, height: int, bgrx: bytes) -> bool:
+    """One BGRX screen frame as a PNG file; ``False`` for anything but a frame.
+
+    Pure standard library: the image needs no Pillow, and the file is written
+    through a temporary name so a reader never sees a half-written picture.
+    """
+
+    data = bytes(bgrx)
+    if width <= 0 or height <= 0 or len(data) < width * height * 4:
+        return False
+    raw = bytearray()
+    for y in range(height):
+        row = data[y * width * 4:(y + 1) * width * 4]
+        raw.append(0)
+        rgb = bytearray(width * 3)
+        rgb[0::3] = row[2::4]
+        rgb[1::3] = row[1::4]
+        rgb[2::3] = row[0::4]
+        raw += rgb
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload)) + tag + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    temporary = path + ".tmp"
+    with open(temporary, "wb") as handle:
+        handle.write(
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b"")
+        )
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+    return True
+
+
+def _prune_evidence(root: str) -> None:
+    """Keep only the newest ``EVIDENCE_KEEP_ATTEMPTS`` attempt folders."""
+
+    try:
+        attempts = sorted(
+            entry.path
+            for entry in os.scandir(root)
+            if entry.is_dir() and entry.name.startswith("attempt-")
+        )
+    except OSError:
+        return
+    for path in attempts[: max(0, len(attempts) - EVIDENCE_KEEP_ATTEMPTS)]:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def evidence_dir_from_env(environ: Optional[dict] = None) -> Optional[str]:
+    """The folder the contour wants solve evidence in, or ``None`` when off."""
+
+    source = os.environ if environ is None else environ
+    configured = source.get(EVIDENCE_DIR_ENV, "")
+    return configured.strip() if isinstance(configured, str) and configured.strip() else None
+
+
+class _Evidence:
+    """What one solve saw, for the day the source refuses the pass (#3012).
+
+    One folder per attempt under ``FOTMOB_TURNSTILE_EVIDENCE_DIR``: the screen
+    at the decisive moments, Chromium's stderr and net-log, and a manifest of
+    events with the detector's coordinates.  Nothing in it holds a cookie
+    value.  Without a root, or when the folder cannot be made, every method is
+    a no-op: evidence never decides the solve.
+    """
+
+    def __init__(self, root: Optional[str]) -> None:
+        self.root = root
+        self.started = time.monotonic()
+        self.events: list = []
+        self.frames = 0
+        self.path: Optional[str] = None
+        self.stderr_path: Optional[str] = None
+        self.netlog_path: Optional[str] = None
+        if root is None:
+            return
+        try:
+            os.makedirs(root, mode=0o700, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            self.path = tempfile.mkdtemp(prefix="attempt-%s-" % stamp, dir=root)
+            self.stderr_path = os.path.join(self.path, "chromium.stderr.log")
+            self.netlog_path = os.path.join(self.path, "netlog.json")
+        except OSError:
+            self.path = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.path is not None
+
+    def event(self, name: str, **facts: object) -> None:
+        if self.enabled:
+            self.events.append(
+                {"t": round(time.monotonic() - self.started, 1), "event": name, **facts}
+            )
+
+    def frame(self, screen, label: str) -> None:
+        """The screen as the solver's own scan sees it right now."""
+
+        if not self.enabled or self.path is None:
+            return
+        try:
+            frame = screen.grab()
+            width, height, data = frame.width, frame.height, frame.data
+        except Exception:  # noqa: BLE001 — a fake screen or a closing display
+            return
+        name = "frame_%02d_%s.png" % (self.frames + 1, label)
+        if _write_png(os.path.join(self.path, name), width, height, data):
+            self.frames += 1
+            self.event("frame", file=name, label=label)
+
+    def finish(self, outcome: dict) -> None:
+        if not self.enabled or self.path is None:
+            return
+        try:
+            self.events.append(
+                {"t": round(time.monotonic() - self.started, 1), "event": "outcome", **outcome}
+            )
+            target = os.path.join(self.path, "manifest.json")
+            temporary = target + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(self.events, handle, indent=1)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, target)
+            _prune_evidence(self.root)
+        except Exception:  # noqa: BLE001 — evidence is best-effort
+            pass
+
+
+def _solve_failure(clicks: int, looped: bool, box_seen: bool) -> TurnstileSolveError:
+    """The verdict for a solve that ended without a cookie."""
+
+    if not clicks:
+        return TurnstileSolveError("timeout", f"clicks=0 box={'seen' if box_seen else 'unseen'}")
+    return TurnstileSolveError(
+        "challenge_failed", f"clicks={clicks}" + (" looped" if looped else "")
+    )
+
+
 def solve_with_chromium(
     *,
     cancel_check: Optional[Callable[[], bool]] = None,
@@ -437,6 +608,7 @@ def solve_with_chromium(
     checkbox_finder: Optional[Callable[[object], Optional[tuple]]] = None,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
+    evidence_dir: Optional[str] = None,
 ) -> TurnstilePass:
     """Earn one pass by opening the homepage in plain Chromium.
 
@@ -444,6 +616,14 @@ def solve_with_chromium(
     clicked through the X server, and the cookie is read from Chromium's own
     file after the process has been asked to exit.  Callers that only need a
     different browser pass the pieces in; the contour uses the defaults.
+
+    The click follows FBref's loop: one click per appearance of the checkbox.
+    A box that stays put without any reaction is clicked once more; a box that
+    went away after the click and came back means the source refused this
+    browser, and the solve stops there instead of adding another refused
+    sample.  With ``FOTMOB_TURNSTILE_EVIDENCE_DIR`` set (or ``evidence_dir``
+    passed) the attempt leaves a folder with the decisive frames, Chromium's
+    stderr and net-log, and ``manifest.json``.
     """
 
     if cancel_check is not None and cancel_check():
@@ -452,7 +632,6 @@ def solve_with_chromium(
     if memory is not None and memory < MIN_AVAILABLE_MEMORY_BYTES:
         raise TurnstileSolveError("low_memory", f"MemAvailable={int(memory)}")
 
-    import shutil
     import subprocess
 
     if (
@@ -482,13 +661,18 @@ def solve_with_chromium(
         raise TurnstileSolveError("browser_unavailable", chromium)
     popen = popen or subprocess.Popen
 
+    evidence = _Evidence(evidence_dir if evidence_dir is not None else evidence_dir_from_env())
     display = None
     screen = None
     browser = None
     home = None
+    stderr = subprocess.DEVNULL
     profile: Optional[str] = None
     clicks = 0
+    looped = False
+    box_seen = False
     value: Optional[str] = None
+    failure: Optional[TurnstileSolveError] = None
     try:
         assert display_factory is not None and screen_factory is not None
         assert cookie_present_fn is not None and cookie_reader is not None
@@ -509,40 +693,71 @@ def solve_with_chromium(
             DISPLAY=display_name,
             TZ="UTC",
         )
+        command = [
+            chromium,
+            *_PLAIN_CHROMIUM_ARGS,
+            "--user-data-dir=" + profile,
+            "--window-size=%d,%d" % _CHROMIUM_WINDOW,
+            "--window-position=0,0",
+            "--lang=en-US",
+            MAS_HOMEPAGE_URL,
+        ]
+        if evidence.enabled:
+            # Chromium's own words about the widget never reach a log otherwise.
+            if evidence.stderr_path is not None:
+                stderr = open(evidence.stderr_path, "wb")  # noqa: SIM115 — closed in finally
+            if evidence.netlog_path is not None:
+                command.insert(1, "--log-net-log=" + evidence.netlog_path)
+            evidence.event("launch", netlog=evidence.netlog_path is not None)
         browser = popen(
-            [
-                chromium,
-                *_PLAIN_CHROMIUM_ARGS,
-                "--user-data-dir=" + profile,
-                "--window-size=%d,%d" % _CHROMIUM_WINDOW,
-                "--window-position=0,0",
-                "--lang=en-US",
-                MAS_HOMEPAGE_URL,
-            ],
+            command,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=stderr,
             env=env,
             cwd=home.name,
         )
         started = monotonic()
+        evidence.event("started")
         center = None
         seen_at: Optional[float] = None
+        was_gone = False
+        present = False
+        capture_next = False
         while monotonic() - started < timeout_seconds:
             if cancel_check is not None and cancel_check():
                 raise TurnstileSolveError("cancelled")
             sleep(poll_seconds)
             if browser.poll() is not None:
                 raise TurnstileSolveError("browser_failed", "exited")
+            if capture_next:
+                # The first look after a click tells a taken click (spinner) from
+                # a missed one (the same box).
+                capture_next = False
+                evidence.frame(screen, "after_click_%d" % clicks)
             if _cookie_file_with(profile, cookie_present_fn) is not None:
                 break
             found = checkbox_finder(screen.grab())
             if found is None:
-                center = None
-                seen_at = None
+                if present:
+                    present = False
+                    evidence.event("box_gone", clicks=clicks)
+                center, seen_at = None, None
+                was_gone = True
                 continue
+            if not present:
+                present = True
+                box_seen = True
+                evidence.event("box" if not clicks else "box_again", clicks=clicks, at=list(found))
+                evidence.frame(screen, "box" if not clicks else "box_again")
+            if was_gone and clicks:
+                # The widget took the click, ran its check and asked again: the
+                # source refused this browser.  Another click would only be
+                # another refused sample from the same address.
+                looped = True
+                evidence.event("loop", clicks=clicks)
+                break
             if found != center:
-                center = found
-                seen_at = monotonic()
+                center, seen_at = found, monotonic()
                 continue
             if (
                 clicks >= click_attempts
@@ -550,10 +765,13 @@ def solve_with_chromium(
                 or monotonic() - seen_at < settle_seconds
             ):
                 continue
-            screen.click(found[0], found[1])
+            screen.click(center[0], center[1])
             clicks += 1
+            capture_next = True
             # Do not hammer the same settled box on the next poll.
-            seen_at = monotonic()
+            seen_at = None
+            center = None
+            evidence.event("click", clicks=clicks, at=list(found))
         else:
             # The checkbox wait ended.  Chromium may still be flushing the cookie.
             deadline = monotonic() + cookie_wait_seconds
@@ -563,11 +781,14 @@ def solve_with_chromium(
                 if _cookie_file_with(profile, cookie_present_fn) is not None:
                     break
                 sleep(poll_seconds)
-    except TurnstileSolveError:
+    except TurnstileSolveError as exc:
+        failure = exc
         raise
     except Exception as exc:
-        raise TurnstileSolveError("browser_failed", type(exc).__name__) from exc
+        failure = TurnstileSolveError("browser_failed", type(exc).__name__)
+        raise failure from exc
     finally:
+        evidence.frame(screen, "final")
         _stop_plain_browser(browser)
         if profile is not None and cookie_reader is not None and cookie_present_fn is not None:
             path = _cookie_file_with(profile, cookie_present_fn)
@@ -580,6 +801,17 @@ def solve_with_chromium(
                     raw = found_cookies.get(TURNSTILE_COOKIE_NAME)
                     if isinstance(raw, str):
                         value = raw
+        exit_code = None
+        if browser is not None:
+            try:
+                exit_code = browser.poll()
+            except Exception:
+                exit_code = None
+        if stderr is not subprocess.DEVNULL:
+            try:
+                stderr.close()
+            except Exception:
+                pass
         if screen is not None:
             closer = getattr(screen, "close", None)
             if callable(closer):
@@ -599,11 +831,25 @@ def solve_with_chromium(
                     stopper()
                 except Exception:
                     pass
+        # ``_stop_plain_browser`` above is what flushes the cookie file.
+        if failure is None and not isinstance(value, str):
+            failure = _solve_failure(clicks, looped, box_seen)
+        evidence.finish(
+            {
+                "reason": failure.reason if failure is not None else "issued",
+                "detail": failure.detail if failure is not None else None,
+                "clicks": clicks,
+                "looped": looped,
+                "box_seen": box_seen,
+                "cookie": isinstance(value, str),
+                "browser_exit": exit_code,
+            }
+        )
 
-    # ``finally`` stops the browser first, which is what flushes the cookie file.
+    if failure is not None:
+        raise failure
     if not isinstance(value, str):
-        reason = "challenge_failed" if clicks else "timeout"
-        raise TurnstileSolveError(reason, f"clicks={clicks}")
+        raise _solve_failure(clicks, looped, box_seen)
     issued = pass_from_cookie(value)
     if issued is None:
         raise TurnstileSolveError("unexpected_cookie")
@@ -623,13 +869,24 @@ class TurnstilePassProvider:
         failure_backoff_seconds: float = FAILURE_BACKOFF_SECONDS,
         reload_seconds: float = RELOAD_SECONDS,
         lock_timeout_seconds: float = LOCK_TIMEOUT_SECONDS,
+        backoff_schedule: Optional[Sequence[float]] = None,
+        max_attempts_per_day: int = MAX_ATTEMPTS_PER_DAY,
+        attempts_window_seconds: float = ATTEMPTS_WINDOW_SECONDS,
     ) -> None:
         self._state_path = Path(state_path if state_path is not None else DEFAULT_STATE_PATH)
         self._lock_path = self._state_path.with_name(self._state_path.name + ".lock")
         self._solve = solve
         self._clock = clock
         self._expiry_margin = timedelta(seconds=max(0.0, float(expiry_margin_seconds)))
-        self._failure_backoff = timedelta(seconds=max(0.0, float(failure_backoff_seconds)))
+        # The wait after the n-th failure in a row.  ``backoff_schedule``
+        # replaces the whole staircase; ``failure_backoff_seconds`` alone keeps
+        # naming the first step for callers that set only that.
+        schedule = tuple(backoff_schedule) if backoff_schedule else FAILURE_BACKOFF_SCHEDULE
+        if failure_backoff_seconds != FAILURE_BACKOFF_SECONDS:
+            schedule = (failure_backoff_seconds,) + tuple(schedule[1:])
+        self._backoff_schedule = tuple(timedelta(seconds=max(0.0, float(step))) for step in schedule)
+        self._max_attempts = max(1, int(max_attempts_per_day))
+        self._attempts_window = timedelta(seconds=max(0.0, float(attempts_window_seconds)))
         self._reload_seconds = max(0.0, float(reload_seconds))
         self._lock_timeout_seconds = max(0.0, float(lock_timeout_seconds))
         self._lock = threading.Lock()
@@ -665,7 +922,10 @@ class TurnstilePassProvider:
 
         Workers that reach a refresh while another one is already solving get
         that solve's result: in this process through the lock, in another one
-        through the stored pass.
+        through the stored pass.  A browser is not run at all while the source
+        is still refusing this address: the wait grows with every failure in a
+        row and no more than ``max_attempts_per_day`` failed challenges are
+        tried in any 24 hours.
         """
         with self._lock:
             with self._file_lock() as locked:
@@ -675,18 +935,19 @@ class TurnstilePassProvider:
                 stored = self._state.pass_
                 if stored is not None and stored != stale and self._accepted(stored, now):
                     return RefreshOutcome(stored)
-                if not locked or self._in_backoff(now):
+                if not locked:
                     self.last_error = self._state.last_error
+                    return RefreshOutcome(None)
+                refused = self._refusal(now)
+                if refused is not None:
+                    self.last_error = refused
                     return RefreshOutcome(None)
                 if (
                     stored is not None
                     and stored == stale
                     and now - stored.issued_at < timedelta(seconds=FRESH_PASS_SECONDS)
                 ):
-                    self.last_error = "fresh pass rejected"
-                    self._state.last_failure_at = now
-                    self._state.last_error = self.last_error
-                    self._write_state()
+                    self._record_failure(now, "fresh pass rejected")
                     return RefreshOutcome(None)
                 try:
                     issued = self._solve(cancel_check=cancel_check)
@@ -695,13 +956,12 @@ class TurnstilePassProvider:
                         return RefreshOutcome(None, attempted=True, cancelled=True)
                     self.solve_failures += 1
                     self.last_error = str(exc)
-                    self._state.last_failure_at = now
-                    self._state.last_error = str(exc)
-                    self._write_state()
+                    self._record_failure(now, str(exc))
                     return RefreshOutcome(None, attempted=True)
                 self._state.pass_ = issued
                 self._state.last_failure_at = None
                 self._state.last_error = None
+                self._state.failure_streak = 0
                 self.last_error = None
                 self._write_state()
                 return RefreshOutcome(issued, attempted=True)
@@ -735,9 +995,37 @@ class TurnstilePassProvider:
     def _accepted(self, issued: TurnstilePass, now: datetime) -> bool:
         return now + self._expiry_margin < issued.expires_at
 
-    def _in_backoff(self, now: datetime) -> bool:
-        failed_at = self._state.last_failure_at
-        return failed_at is not None and now - failed_at < self._failure_backoff
+    def _refusal(self, now: datetime) -> Optional[str]:
+        """Why no browser runs now, or ``None`` when one may run.
+
+        Only the lock holder decides: a worker that did not get the lock reads
+        the stored error as before.
+        """
+
+        state = self._state
+        recent = [moment for moment in state.attempts if now - moment < self._attempts_window]
+        if len(recent) >= self._max_attempts:
+            until = min(recent) + self._attempts_window
+            return f"{state.last_error or 'solve refused'}; daily limit of {self._max_attempts} attempts reached, next after {_iso(until)}"
+        failed_at = state.last_failure_at
+        if failed_at is not None:
+            # The n-th failure in a row waits the n-th step; a failure recorded by
+            # the code before #3012 (no streak) waits the first one.
+            step = max(0, min(state.failure_streak, len(self._backoff_schedule)) - 1)
+            until = failed_at + self._backoff_schedule[step]
+            if now < until:
+                return f"{state.last_error or 'solve refused'}; next attempt after {_iso(until)}"
+        return None
+
+    def _record_failure(self, now: datetime, error: str) -> None:
+        self._state.last_failure_at = now
+        self._state.last_error = error
+        self._state.failure_streak += 1
+        window_start = now - self._attempts_window
+        self._state.attempts = tuple(
+            moment for moment in self._state.attempts if moment > window_start
+        ) + (now,)
+        self._write_state()
 
     def _read_state(self) -> _State:
         try:
@@ -746,9 +1034,20 @@ class TurnstilePassProvider:
             return _State()
         if not isinstance(payload, dict) or payload.get("version") != STATE_VERSION:
             return _State()
+        streak = payload.get("failure_streak")
+        attempts = payload.get("attempts")
         state = _State(
             last_failure_at=_parse_iso(payload.get("last_failure_at")),
             last_error=payload.get("last_error") if isinstance(payload.get("last_error"), str) else None,
+            # Additive fields of #3012: a file written before them reads as no streak.
+            failure_streak=streak if isinstance(streak, int) and not isinstance(streak, bool) and streak > 0 else 0,
+            attempts=tuple(
+                moment
+                for moment in (
+                    _parse_iso(item) for item in (attempts if isinstance(attempts, list) else [])
+                )
+                if moment is not None
+            ),
         )
         issued_at = _parse_iso(payload.get("issued_at"))
         expires_at = _parse_iso(payload.get("expires_at"))
@@ -768,6 +1067,8 @@ class TurnstilePassProvider:
                 "expires_at": _iso(issued.expires_at) if issued is not None else None,
                 "last_failure_at": _iso(self._state.last_failure_at),
                 "last_error": self._state.last_error,
+                "failure_streak": self._state.failure_streak,
+                "attempts": [_iso(moment) for moment in self._state.attempts],
             },
         )
         # The value opens the source to whoever holds it.
