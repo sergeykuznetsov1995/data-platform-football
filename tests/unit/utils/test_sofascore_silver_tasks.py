@@ -600,6 +600,155 @@ class TestReconciliationAndParity:
         with pytest.raises(Exception, match="sofascore_rounds: silver_rows=12 != expected_bronze_rows=10"):
             mod.reconcile_sofascore_silver_with_bronze(params={"bronze_seasons": ["2526"]})
 
+    def test_reconcile_brand_new_concurrent_bronze_season_uses_current_run_watermark(self, monkeypatch):
+        """A brand-new Bronze season (0 Silver rows yet) ingested after transform start reconciles via current-run watermark."""
+        def _make_hook(
+            *,
+            new_season_as_of_rows: int = 0,
+            build_state_wm: str | None = "2027-01-02 06:17:54.825000",
+            existing_season_silver_rows: int = 10,
+            existing_season_min_created: str | None = "2026-12-25 08:46:42.913000+00:00",
+            nonempty_null_wm_season: str | None = None,
+        ):
+            def _fn(sql: str, executed: list[str]):
+                if sql.startswith("SELECT DISTINCT season FROM iceberg.bronze.sofascore_lineups"):
+                    return [("1213",), ("2526",)]
+                if sql.startswith("SELECT DISTINCT bronze_season FROM iceberg.silver.sofascore_match_lineups"):
+                    return [("2526",)]
+                if sql.startswith("SELECT DISTINCT season FROM"):
+                    return [("2526",)]
+                if sql.startswith("SELECT DISTINCT bronze_season FROM"):
+                    return [("2526",)]
+                if sql.startswith("SELECT COUNT_IF(bronze_season IS NULL OR bronze_season = '')"):
+                    return [(0,)]
+                if "FROM iceberg.ops.sofascore_silver_build_state" in sql:
+                    return [(build_state_wm,)] if build_state_wm is not None else [(None,)]
+                if "FROM iceberg.silver.sofascore_match_lineups" in sql and "AT_TIMEZONE(MIN(_silver_created_at)" in sql:
+                    if "bronze_season = '1213'" in sql:
+                        return [(None,)]
+                    if nonempty_null_wm_season and f"bronze_season = '{nonempty_null_wm_season}'" in sql:
+                        return [(None,)]
+                    return [(existing_season_min_created,)]
+                if "FROM iceberg.silver.sofascore_match_lineups" in sql and "AS silver_rows" in sql:
+                    if "WHERE bronze_season IN ('1213', '2526')" in sql:
+                        return [(existing_season_silver_rows, existing_season_silver_rows, 0, 0)]
+                    if "WHERE bronze_season IN ('1213')" in sql:
+                        return [(0, 0, 0, 0)]
+                    if "WHERE bronze_season IN ('2526')" in sql:
+                        return [(existing_season_silver_rows, existing_season_silver_rows, 0, 0)]
+                if "FROM iceberg.bronze.sofascore_lineups" in sql and "AS expected_rows" in sql:
+                    if "resolved_team_side" in sql:
+                        return [(10,)]
+                    if "season IN ('1213', '2526')" in sql:
+                        return [(82,)]
+                    if "season IN ('1213')" in sql:
+                        if "FOR TIMESTAMP AS OF" in sql:
+                            return [(new_season_as_of_rows,)]
+                        return [(72,)]
+                    if "season IN ('2526')" in sql:
+                        return [(10,)]
+                if "AS silver_rows" in sql:
+                    return [(10, 10, 0, 0)]
+                if "AS expected_rows" in sql:
+                    return [(10,)]
+                if "AS orphan_rows" in sql:
+                    return [(0, 0)]
+                if "AS player_ratings_rows" in sql:
+                    return [(10, 0, 0)]
+                if "AS implausible_rows" in sql:
+                    return [(0,)]
+                if "AS ok_rows" in sql:
+                    return [(0, 0, 0, 0)]
+                return []
+
+            return _fn
+
+        # 1) Airflow dag_run.get_task_instance path (works even when rebuilt_units == 0)
+        ti_start = datetime(2027, 1, 2, 6, 17, 42, 556821, tzinfo=timezone.utc)
+        dag_run = SimpleNamespace(
+            run_id="scheduled__2027-01-01T06:15:00+00:00",
+            get_task_instance=lambda tid: (
+                SimpleNamespace(start_date=ti_start)
+                if tid == "silver_transforms.match_lineups"
+                else None
+            ),
+        )
+        cur_ti = _FakeCursor(hook=_make_hook(new_season_as_of_rows=0, build_state_wm=None))
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(cur_ti))
+        res_ti = mod.reconcile_sofascore_silver_with_bronze(params={}, dag_run=dag_run)
+        assert res_ti["tables"]["sofascore_match_lineups"]["concurrent_bronze_delta"] == 72
+        assert any(
+            "FOR TIMESTAMP AS OF TIMESTAMP '2027-01-02 06:17:42.556821 UTC'" in q
+            and "season IN ('1213')" in q
+            for q in cur_ti.executed
+        )
+        assert not any("sofascore_silver_build_state" in q for q in cur_ti.executed)
+
+        # 2) BUILD_STATE_TABLE current-run_id fallback path (standalone run_id without get_task_instance)
+        cur_bs = _FakeCursor(hook=_make_hook(new_season_as_of_rows=0))
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(cur_bs))
+        res_bs = mod.reconcile_sofascore_silver_with_bronze(
+            params={},
+            run_id="scheduled__2027-01-01T06:15:00+00:00",
+        )
+        assert res_bs["tables"]["sofascore_match_lineups"]["concurrent_bronze_delta"] == 72
+        assert any(
+            "sofascore_silver_build_state" in q
+            and "table_name = 'sofascore_match_lineups'" in q
+            and "run_id = 'scheduled__2027-01-01T06:15:00+00:00'" in q
+            for q in cur_bs.executed
+        )
+        assert any(
+            "FOR TIMESTAMP AS OF TIMESTAMP '2027-01-02 06:17:54.825000 UTC'" in q
+            and "season IN ('1213')" in q
+            for q in cur_bs.executed
+        )
+
+        # 3a) Fail-closed: pre-existing missing season (rows existed at watermark) MUST fail
+        cur_existing = _FakeCursor(hook=_make_hook(new_season_as_of_rows=72))
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(cur_existing))
+        with pytest.raises(Exception, match="sofascore_match_lineups: silver_rows=10 != expected_bronze_rows=82"):
+            mod.reconcile_sofascore_silver_with_bronze(
+                params={},
+                run_id="scheduled__2027-01-01T06:15:00+00:00",
+            )
+
+        # 3b) Fail-closed: missing current-run watermark (build_state returns NULL or no run_id) MUST fail
+        cur_no_wm = _FakeCursor(hook=_make_hook(new_season_as_of_rows=0, build_state_wm=None))
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(cur_no_wm))
+        with pytest.raises(Exception, match="sofascore_match_lineups: silver_rows=10 != expected_bronze_rows=82"):
+            mod.reconcile_sofascore_silver_with_bronze(
+                params={},
+                run_id="scheduled__2027-01-01T06:15:00+00:00",
+            )
+
+        cur_no_run_id = _FakeCursor(hook=_make_hook(new_season_as_of_rows=0))
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(cur_no_run_id))
+        with pytest.raises(Exception, match="sofascore_match_lineups: silver_rows=10 != expected_bronze_rows=82"):
+            mod.reconcile_sofascore_silver_with_bronze(params={})
+        assert not any("sofascore_silver_build_state" in q for q in cur_no_run_id.executed)
+
+        # 3c) Fail-closed: non-empty partition with NULL MIN(_silver_created_at) MUST NOT use new-season watermark
+        def _nonempty_null_hook(sql: str, executed: list[str]):
+            if "FROM iceberg.silver.sofascore_match_lineups" in sql and "WHERE bronze_season IN ('2526')" in sql and "AS silver_rows" in sql:
+                return [(5, 5, 0, 0)]
+            if "FROM iceberg.silver.sofascore_match_lineups" in sql and "WHERE bronze_season IN ('1213', '2526')" in sql and "AS silver_rows" in sql:
+                return [(5, 5, 0, 0)]
+            return _make_hook(
+                new_season_as_of_rows=0,
+                existing_season_silver_rows=5,
+                nonempty_null_wm_season="2526",
+            )(sql, executed)
+
+        cur_null_wm = _FakeCursor(hook=_nonempty_null_hook)
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(cur_null_wm))
+        with pytest.raises(Exception, match="sofascore_match_lineups: silver_rows=5 != expected_bronze_rows=82"):
+            mod.reconcile_sofascore_silver_with_bronze(params={}, dag_run=dag_run)
+        assert not any(
+            "FOR TIMESTAMP AS OF" in q and "season IN ('2526')" in q
+            for q in cur_null_wm.executed
+        )
+
 
 class TestRevisionLog:
     def test_revision_log_idempotency_and_scoped_canary(self, monkeypatch):
