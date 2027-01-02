@@ -1,18 +1,24 @@
 import fcntl
 import json
 import stat
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from scrapers.fotmob.turnstile_pass import (
     DEFAULT_STATE_PATH,
+    EVIDENCE_DIR_ENV,
+    EVIDENCE_KEEP_ATTEMPTS,
     EXPIRY_MARGIN_SECONDS,
+    FAILURE_BACKOFF_SCHEDULE,
     FAILURE_BACKOFF_SECONDS,
+    MAX_ATTEMPTS_PER_DAY,
     STATE_PATH_ENV,
     _PLAIN_CHROMIUM_ARGS,
     TurnstilePassProvider,
     TurnstileSolveError,
+    evidence_dir_from_env,
     is_turnstile_rejection,
     parse_meminfo_available,
     pass_from_cookie,
@@ -182,13 +188,20 @@ def test_failed_solve_is_not_repeated_before_its_backoff(tmp_path):
     held = provider.refresh(None)
     assert held.issued is None and not held.attempted
     assert solver.calls == 1
-    assert provider.diagnostics() == (1, "timeout")
+    # The wave learns why no browser ran and when one may.
+    waiting = json.loads(state.read_text())
+    assert (waiting["failure_streak"], len(waiting["attempts"])) == (1, 1)
+    next_attempt = datetime.fromisoformat(waiting["last_failure_at"]) + timedelta(
+        seconds=FAILURE_BACKOFF_SECONDS
+    )
+    assert provider.diagnostics() == (1, f"timeout; next attempt after {next_attempt.isoformat()}")
 
     clock.advance(2)
     recovered = provider.refresh(None)
     assert recovered.issued is not None and solver.calls == 2
     assert provider.diagnostics() == (1, None)
-    assert json.loads(state.read_text())["last_failure_at"] is None
+    stored = json.loads(state.read_text())
+    assert (stored["last_failure_at"], stored["failure_streak"]) == (None, 0)
 
 
 def test_failed_replacement_leaves_the_refused_pass_in_place(tmp_path):
@@ -210,7 +223,10 @@ def test_refused_fresh_pass_counts_as_a_failure_without_another_browser(tmp_path
     refused = provider.refresh(fresh)
     assert refused.issued is None and not refused.attempted
     assert solver.calls == 1
-    assert json.loads((tmp_path / "pass.json").read_text())["last_error"] == "fresh pass rejected"
+    stored = json.loads((tmp_path / "pass.json").read_text())
+    assert stored["last_error"] == "fresh pass rejected"
+    # It counts like any other refusal of the source (#3012).
+    assert (stored["failure_streak"], len(stored["attempts"])) == (1, 1)
 
 
 def test_cancelled_solve_leaves_no_failure_behind(tmp_path):
@@ -310,12 +326,14 @@ class _Browser:
         return 0
 
 
-def _chromium_fakes(tmp_path, *, finder, present, reader, chromium_file=True):
+def _chromium_fakes(
+    tmp_path, *, finder, present, reader, chromium_file=True, screen=None, timeout=8
+):
     executable = tmp_path / "chromium"
     if chromium_file:
         executable.write_text("")
     display = _Display()
-    screen = _Screen()
+    screen = screen if screen is not None else _Screen()
     browser = _Browser()
     argv = {}
     monotonic, sleep = _clock()
@@ -336,7 +354,7 @@ def _chromium_fakes(tmp_path, *, finder, present, reader, chromium_file=True):
             checkbox_finder=finder,
             sleep=sleep,
             monotonic=monotonic,
-            timeout_seconds=8,
+            timeout_seconds=timeout,
             cookie_wait_seconds=0,
             settle_seconds=3,
             poll_seconds=1,
@@ -413,12 +431,13 @@ def test_plain_chromium_without_a_checkbox_times_out(tmp_path):
     )
     with pytest.raises(TurnstileSolveError) as caught:
         solve()
-    assert caught.value.reason == "timeout"
+    # The widget never showed up: that is a page problem, not a refused click.
+    assert (caught.value.reason, caught.value.detail) == ("timeout", "clicks=0 box=unseen")
     assert argv["command"][0].endswith("chromium")
 
 
 def test_plain_chromium_click_without_a_cookie_is_a_failed_check(tmp_path):
-    solve, *_rest = _chromium_fakes(
+    solve, _argv, screen, _display, _browser = _chromium_fakes(
         tmp_path,
         finder=lambda _frame: (10, 10),
         present=lambda _path, _name: False,
@@ -426,7 +445,54 @@ def test_plain_chromium_click_without_a_cookie_is_a_failed_check(tmp_path):
     )
     with pytest.raises(TurnstileSolveError) as caught:
         solve()
-    assert caught.value.reason == "challenge_failed"
+    assert (caught.value.reason, caught.value.detail) == ("challenge_failed", "clicks=2")
+    assert screen.clicks == [(10, 10), (10, 10)]
+
+
+def test_plain_chromium_box_that_stays_put_is_clicked_once_more(tmp_path):
+    # FBref's loop: a box that gave no reaction to the click may be a missed
+    # click, so it is tried again after the same settle time — and never a
+    # third time, however long the box stays.
+    solve, _argv, screen, _display, _browser = _chromium_fakes(
+        tmp_path,
+        finder=lambda _frame: (10, 10),
+        present=lambda _path, _name: False,
+        reader=lambda _path: {},
+        timeout=20,
+    )
+    with pytest.raises(TurnstileSolveError) as caught:
+        solve()
+    assert (caught.value.reason, caught.value.detail) == ("challenge_failed", "clicks=2")
+    assert screen.clicks == [(10, 10), (10, 10)]
+
+
+def test_plain_chromium_box_that_comes_back_after_the_click_ends_the_solve(tmp_path):
+    # 2027-01-02: the widget took the click, ran its check and asked again.  That
+    # is the source refusing this browser; a second click is another refused
+    # sample from the same address, so the solve stops at the first one.
+    box = {"polls_after_click": None}
+
+    def finder(_frame):
+        if not screen.clicks:
+            return (504, 521)
+        if box["polls_after_click"] is None:
+            box["polls_after_click"] = 0
+        if box["polls_after_click"] < 2:
+            box["polls_after_click"] += 1
+            return None
+        return (504, 521)
+
+    solve, _argv, screen, _display, browser = _chromium_fakes(
+        tmp_path,
+        finder=finder,
+        present=lambda _path, _name: False,
+        reader=lambda _path: {},
+    )
+    with pytest.raises(TurnstileSolveError) as caught:
+        solve()
+    assert (caught.value.reason, caught.value.detail) == ("challenge_failed", "clicks=1 looped")
+    assert screen.clicks == [(504, 521)]
+    assert browser.terminated
 
 
 def test_plain_chromium_does_not_start_when_memory_is_low(tmp_path, monkeypatch):
@@ -456,3 +522,283 @@ def test_plain_chromium_stops_when_the_wave_cancels(tmp_path):
         solve(cancel_check=lambda: True)
     assert caught.value.reason == "cancelled"
     assert "command" not in argv
+
+
+# -- Harm limits (#3012) ----------------------------------------------------- #
+
+
+def _refused_solver():
+    """A solve that the source refuses after one click, every time."""
+    return Solver(TurnstileSolveError("challenge_failed", "clicks=1 looped"))
+
+
+def test_each_failure_in_a_row_waits_longer(tmp_path):
+    state = tmp_path / "pass.json"
+    clock = Clock()
+    solver = _refused_solver()
+    provider = TurnstilePassProvider(state, solve=solver, clock=clock)
+
+    assert provider.refresh(None).attempted
+    for step, wait in enumerate(FAILURE_BACKOFF_SCHEDULE, start=2):
+        clock.advance(wait - 1)
+        held = provider.refresh(None)
+        assert held.issued is None and not held.attempted
+        next_attempt = clock.now + timedelta(seconds=1)
+        assert provider.last_error.endswith(f"next attempt after {next_attempt.isoformat()}")
+        clock.advance(2)
+        assert provider.refresh(None).attempted
+        stored = json.loads(state.read_text())
+        assert stored["failure_streak"] == step
+        # Only the attempts inside the last 24 hours are kept.
+        assert len(stored["attempts"]) == (step if step <= 4 else 1)
+    assert solver.calls == len(FAILURE_BACKOFF_SCHEDULE) + 1
+
+
+def test_a_success_resets_the_count_of_failures_in_a_row(tmp_path):
+    state = tmp_path / "pass.json"
+    clock = Clock()
+    solver = Solver(
+        TurnstileSolveError("timeout"),
+        TurnstileSolveError("timeout"),
+        issued_pass("a", issued=clock.now),
+        TurnstileSolveError("timeout"),
+    )
+    provider = TurnstilePassProvider(state, solve=solver, clock=clock)
+    assert provider.refresh(None).attempted
+    clock.advance(FAILURE_BACKOFF_SECONDS + 1)
+    assert provider.refresh(None).attempted
+    assert json.loads(state.read_text())["failure_streak"] == 2
+
+    clock.advance(FAILURE_BACKOFF_SCHEDULE[1] + 1)
+    assert provider.refresh(None).issued is not None
+    stored = json.loads(state.read_text())
+    assert (stored["failure_streak"], stored["last_failure_at"]) == (0, None)
+
+    # A week later the pass is due; the next failure is a first failure again,
+    # with the shortest wait.
+    clock.advance(7 * DAY)
+    assert provider.refresh(None).attempted
+    clock.advance(FAILURE_BACKOFF_SECONDS - 1)
+    assert not provider.refresh(None).attempted
+    clock.advance(2)
+    assert provider.refresh(None).attempted
+    assert json.loads(state.read_text())["failure_streak"] == 2
+    assert solver.calls == 5
+
+
+def test_daily_limit_holds_the_browser_even_when_the_wait_has_passed(tmp_path):
+    state = tmp_path / "pass.json"
+    clock = Clock()
+    solver = _refused_solver()
+    provider = TurnstilePassProvider(
+        state, solve=solver, clock=clock, backoff_schedule=(60.0, 60.0), max_attempts_per_day=2
+    )
+
+    assert provider.refresh(None).attempted
+    clock.advance(61)
+    assert provider.refresh(None).attempted
+    clock.advance(61)
+    capped = provider.refresh(None)
+    assert capped.issued is None and not capped.attempted
+    assert provider.last_error == (
+        "challenge_failed: clicks=1 looped; daily limit of 2 attempts reached, "
+        f"next after {(clock.now + timedelta(seconds=24 * 3600 - 122)).isoformat()}"
+    )
+    assert solver.calls == 2
+
+    # The oldest attempt leaves the window: one more may run, the count of
+    # failures in a row is what it was.
+    clock.advance(24 * 3600 - 122 + 1)
+    assert provider.refresh(None).attempted
+    assert json.loads(state.read_text())["failure_streak"] == 3
+    assert solver.calls == 3
+
+
+def test_default_limits_are_the_documented_ones():
+    assert FAILURE_BACKOFF_SCHEDULE == (15 * 60, 60 * 60, 6 * 60 * 60, 24 * 60 * 60)
+    assert FAILURE_BACKOFF_SECONDS == FAILURE_BACKOFF_SCHEDULE[0]
+    assert MAX_ATTEMPTS_PER_DAY == 4
+
+
+def test_state_from_before_the_count_reads_as_a_first_failure(tmp_path):
+    state = tmp_path / "pass.json"
+    clock = Clock()
+    # What the code before #3012 wrote after one failure: no streak, no attempts.
+    state.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "value": None,
+                "issued_at": None,
+                "expires_at": None,
+                "last_failure_at": clock.now.isoformat(),
+                "last_error": "challenge_failed: clicks=2",
+            }
+        )
+    )
+    solver = Solver(issued_pass("a"))
+    provider = TurnstilePassProvider(state, solve=solver, clock=clock)
+
+    held = provider.refresh(None)
+    assert held.issued is None and not held.attempted
+    assert provider.last_error.startswith("challenge_failed: clicks=2; next attempt after ")
+    clock.advance(FAILURE_BACKOFF_SECONDS + 1)
+    assert provider.refresh(None).issued is not None
+    stored = json.loads(state.read_text())
+    assert (stored["failure_streak"], stored["attempts"]) == (0, [])
+
+
+# -- Evidence (#3012) -------------------------------------------------------- #
+
+
+def _frame_screen():
+    """A screen whose scan frames are real (tiny) BGRX frames."""
+
+    from scrapers.fbref.chromium_warmup import Frame
+
+    class Screen(_Screen):
+        def grab(self):
+            return Frame(4, 4, 0, 0, bytes(range(64)))
+
+    return Screen()
+
+
+def _looping_finder(screen):
+    def finder(_frame):
+        if not screen.clicks:
+            return (504, 521)
+        if getattr(screen, "gone", 0) < 2:
+            screen.gone = getattr(screen, "gone", 0) + 1
+            return None
+        return (504, 521)
+
+    return finder
+
+
+def test_evidence_is_off_unless_the_contour_asks_for_it(tmp_path, monkeypatch):
+    monkeypatch.delenv(EVIDENCE_DIR_ENV, raising=False)
+    assert evidence_dir_from_env({}) is None
+    assert evidence_dir_from_env({EVIDENCE_DIR_ENV: "  "}) is None
+    solve, argv, screen, *_rest = _chromium_fakes(
+        tmp_path,
+        finder=lambda _frame: (10, 10),
+        present=lambda _path, _name: False,
+        reader=lambda _path: {},
+    )
+    with pytest.raises(TurnstileSolveError):
+        solve()
+    assert [p.name for p in tmp_path.iterdir()] == ["chromium"]
+    assert not any(str(arg).startswith("--log-net-log") for arg in argv["command"])
+    assert screen.closed
+
+
+def test_evidence_folder_keeps_the_decisive_frames_and_the_manifest(tmp_path, monkeypatch):
+    root = tmp_path / "evidence"
+    monkeypatch.setenv(EVIDENCE_DIR_ENV, str(root))
+    screen = _frame_screen()
+    solve, argv, _screen, _display, browser = _chromium_fakes(
+        tmp_path,
+        finder=_looping_finder(screen),
+        present=lambda _path, _name: False,
+        reader=lambda _path: {},
+        screen=screen,
+    )
+    with pytest.raises(TurnstileSolveError) as caught:
+        solve()
+
+    (folder,) = [p for p in root.iterdir() if p.is_dir()]
+    assert folder.name.startswith("attempt-")
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    files = sorted(p.name for p in folder.iterdir())
+    assert "manifest.json" in files and "chromium.stderr.log" in files
+    frames = [name for name in files if name.startswith("frame_")]
+    assert [name.split("_", 2)[2] for name in frames] == [
+        "box.png",
+        "after_click_1.png",
+        "box_again.png",
+        "final.png",
+    ]
+    for name in frames:
+        content = (folder / name).read_bytes()
+        assert content.startswith(b"\x89PNG\r\n\x1a\n")
+        assert stat.S_IMODE((folder / name).stat().st_mode) == 0o600
+    events = json.loads((folder / "manifest.json").read_text())
+    assert [e["event"] for e in events if e["event"] != "frame"] == [
+        "launch",
+        "started",
+        "box",
+        "click",
+        "box_gone",
+        "box_again",
+        "loop",
+        "outcome",
+    ]
+    assert events[2]["at"] == [504, 521]
+    assert events[-1] == {
+        "t": events[-1]["t"],
+        "event": "outcome",
+        "reason": "challenge_failed",
+        "detail": "clicks=1 looped",
+        "clicks": 1,
+        "looped": True,
+        "box_seen": True,
+        "cookie": False,
+        "browser_exit": 0,
+    }
+    assert (caught.value.reason, caught.value.detail) == ("challenge_failed", "clicks=1 looped")
+    # Chromium's own log and its net-log go to the folder; the command is the same otherwise.
+    netlog = [arg for arg in argv["command"] if str(arg).startswith("--log-net-log=")]
+    assert netlog == ["--log-net-log=" + str(folder / "netlog.json")]
+    assert browser.terminated
+
+
+def test_evidence_of_a_pass_never_holds_its_value(tmp_path, monkeypatch):
+    root = tmp_path / "evidence"
+    monkeypatch.setenv(EVIDENCE_DIR_ENV, str(root))
+    cookie = _site_cookie()
+    seen = {"ready": False}
+
+    def present(_path, name):
+        return seen["ready"] and name == "turnstile_verified"
+
+    def reader(_path):
+        return {"turnstile_verified": cookie}
+
+    screen = _frame_screen()
+    solve, _argv, _screen, _display, browser = _chromium_fakes(
+        tmp_path, finder=lambda _frame: (504, 521), present=present, reader=reader, screen=screen
+    )
+
+    def click(x, y):
+        screen.clicks.append((x, y))
+        seen["ready"] = True
+
+    screen.click = click
+    issued = solve()
+    assert issued.widget == "s"
+    (folder,) = [p for p in root.iterdir() if p.is_dir()]
+    manifest = (folder / "manifest.json").read_text()
+    assert json.loads(manifest)[-1]["reason"] == "issued"
+    assert cookie not in manifest
+    assert cookie.split(".", 3)[3] not in manifest
+
+
+def test_only_the_newest_attempts_are_kept(tmp_path, monkeypatch):
+    root = tmp_path / "evidence"
+    monkeypatch.setenv(EVIDENCE_DIR_ENV, str(root))
+    assert EVIDENCE_KEEP_ATTEMPTS == 3
+    for index in range(4):
+        solve, *_rest = _chromium_fakes(
+            tmp_path,
+            finder=lambda _frame: None,
+            present=lambda _path, _name: False,
+            reader=lambda _path: {},
+        )
+        with pytest.raises(TurnstileSolveError):
+            solve()
+        if index < 3:
+            time.sleep(1.1)  # folder names carry the second of the attempt
+
+    names = sorted(p.name for p in root.iterdir())
+    assert len(names) == 3
+    assert all((root / name / "manifest.json").exists() for name in names)
