@@ -300,3 +300,139 @@ def test_hourly_state_fbref_queue_preserves_trend_and_fails(tmp_path: Path, monk
     assert "10 -> 7 -> 3" in out
     assert "consec_fails=2" in out
     assert "всего отметок 3" in out
+
+
+def test_wave2a_apply_whoscored_auto_drains_restores_and_aliases(tmp_path: Path) -> None:
+    text = CUTOVER_SH.read_text(encoding="utf-8")
+    assert ("." + "env") not in text
+    subprocess.run(["bash", "-n", str(CUTOVER_SH)], check=True)
+
+    repo = tmp_path / "repo"
+    (repo / "dags").mkdir(parents=True)
+    (repo / "deploy" / "whoscored").mkdir(parents=True)
+    (repo / "deploy" / "watchdog").mkdir(parents=True)
+    for df in ("dag_ingest_whoscored.py", "dag_backfill_whoscored.py"):
+        (repo / "dags" / df).write_text("# dag\n", encoding="utf-8")
+    (repo / "deploy" / "whoscored" / ".airflowignore").write_text("", encoding="utf-8")
+    (repo / "deploy" / "whoscored" / "auto_deliver.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    (repo / "deploy" / "whoscored" / "safe_auto_deliver_guard.py").write_text("# guard\n", encoding="utf-8")
+    (repo / "deploy" / "whoscored" / "airflow.compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "init")
+    sha = _git(repo, "rev-parse", "HEAD")
+
+    watchdog_dir = tmp_path / "watchdog"
+    state_dir = watchdog_dir / "state"
+    state_dir.mkdir(parents=True)
+    (state_dir / "whoscored-accepted").write_text(sha + "\n", encoding="utf-8")
+    varlib = tmp_path / "varlib"
+    ws_code = tmp_path / "opt-whoscored"
+    ws_state = varlib / "whoscored"
+    legacy_ws_rt = tmp_path / "legacy-ws-runtime"
+    for sub in ("logs", "spool", "circuit"):
+        (legacy_ws_rt / sub).mkdir(parents=True)
+    legacy_ws_del = tmp_path / "legacy-ws-deliveries"
+    legacy_ws_del.mkdir()
+
+    sql_log = tmp_path / "sql.log"
+    sql_log.write_text("", encoding="utf-8")
+    drain_cnt = tmp_path / "drain.cnt"
+    drain_cnt.write_text("0\n", encoding="utf-8")
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    _make_stub(stubs / "crontab", "exit 0\n")
+    _make_stub(stubs / "pgrep", "exit 1\n")
+    _make_stub(
+        stubs / "docker",
+        f'''if [ "$1" = "inspect" ]; then
+  if [[ "$*" == *"PidsLimit"* ]]; then echo "4096"; exit 0; fi
+  if [[ "$*" == *"Health.Status"* ]]; then echo "healthy"; exit 0; fi
+  if [[ "$*" == *"/opt/whoscored-src"* ]]; then echo "{ws_code}/src"; exit 0; fi
+  if [[ "$*" == *"/opt/airflow/logs"* ]]; then echo "{ws_state}/logs"; exit 0; fi
+  exit 0
+fi
+if [ "$1" = "ps" ]; then echo ""; exit 0; fi
+if [ "$1" = "exec" ]; then
+  if [[ "$*" == *"psql"* ]]; then
+    sql="$*"
+    echo "$sql" >> "{sql_log}"
+    if [[ "$sql" == *"SELECT count(*) FROM import_error"* ]]; then
+      echo "${{MOCK_WS_IMPORT_ERROR:-0}}"
+      exit 0
+    fi
+    if [[ "$sql" == *"SELECT is_paused FROM dag"* ]]; then
+      echo "f"
+      exit 0
+    fi
+    if [[ "$sql" == *"wait_before_next_continuous_run"* ]]; then
+      c=$(cat "{drain_cnt}")
+      echo $((c + 1)) > "{drain_cnt}"
+      if [ "$c" -eq 0 ]; then
+        echo "0|1"
+      else
+        echo "0|0"
+      fi
+      exit 0
+    fi
+    if [[ "$sql" == *"UPDATE dag SET is_paused"* ]]; then
+      exit 0
+    fi
+    echo "0"
+    exit 0
+  fi
+  exit 0
+fi
+exit 0
+''',
+    )
+
+    env = {
+        **os.environ,
+        "PATH": f"{stubs}:{os.environ['PATH']}",
+        "REPO": str(repo),
+        "WATCHDOG_DIR": str(watchdog_dir),
+        "STATE_DIR": str(state_dir),
+        "LIBEXEC_DIR": str(tmp_path / "libexec"),
+        "VARLIB_DPF": str(varlib),
+        "WHOSCORED_CODE_DIR": str(ws_code),
+        "WHOSCORED_STATE_DIR": str(ws_state),
+        "BACKUP_ROOT": str(varlib / "watchdog" / "backups"),
+        "LOGROTATE_FILE": str(tmp_path / "dpf-watchdog-varlib"),
+        "LEGACY_WS_RUNTIME": str(legacy_ws_rt),
+        "LEGACY_WS_DELIVERIES": str(legacy_ws_del),
+        "LEGACY_WS_SCRIPT": str(tmp_path / "whoscored-auto-deliver.sh"),
+        "WS_DRAIN_SLEEP": "0",
+        "WS_HEALTH_SLEEP": "0",
+        "WS_DRAIN_WAIT": "10",
+    }
+
+    # 1. Happy path: pauses dag_backfill_whoscored, waits for drain, recreates, restores is_paused=false
+    res = subprocess.run(["bash", str(CUTOVER_SH), "--apply-whoscored-auto"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "APPLY_WHOSCORED_RESULT=OK" in res.stdout
+    sql_lines = sql_log.read_text(encoding="utf-8")
+    assert "wait_before_next_continuous_run" in sql_lines
+    assert "UPDATE dag SET is_paused=true WHERE dag_id='dag_backfill_whoscored';" in sql_lines
+    assert "UPDATE dag SET is_paused=false WHERE dag_id='dag_backfill_whoscored';" in sql_lines
+
+    # 2. Failure after pause restores is_paused=false via EXIT trap
+    sql_log.write_text("", encoding="utf-8")
+    drain_cnt.write_text("1\n", encoding="utf-8")
+    res_fail = subprocess.run(
+        ["bash", str(CUTOVER_SH), "--apply-whoscored-auto"],
+        env={**env, "MOCK_WS_IMPORT_ERROR": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert res_fail.returncode != 0
+    assert "import_error count after WhoScored cutover = 1" in res_fail.stderr
+    sql_fail_lines = sql_log.read_text(encoding="utf-8")
+    assert "UPDATE dag SET is_paused=true WHERE dag_id='dag_backfill_whoscored';" in sql_fail_lines
+    assert "UPDATE dag SET is_paused=false WHERE dag_id='dag_backfill_whoscored';" in sql_fail_lines
+
+    # 3. Short alias --cleanup-ws-legacy works cleanly
+    res_cl = subprocess.run(["bash", str(CUTOVER_SH), "--cleanup-ws-legacy"], env=env, capture_output=True, text=True)
+    assert res_cl.returncode == 0, res_cl.stdout + res_cl.stderr
+    assert "CLEANUP_WHOSCORED_LEGACY_RESULT=OK" in res_cl.stdout
+    assert not legacy_ws_rt.exists()

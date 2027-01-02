@@ -113,6 +113,8 @@ ONESHOT_UNITS=(
 )
 
 SHARED_MIN_MARGIN="${SHARED_MIN_MARGIN:-900}"
+CORE_DRAIN_WAIT="${CORE_DRAIN_WAIT:-1800}"
+CORE_DRAIN_SLEEP="${CORE_DRAIN_SLEEP:-15}"
 HEALTH_WAIT_SECONDS="${HEALTH_WAIT_SECONDS:-300}"
 METADB_TIMEOUT="${METADB_TIMEOUT:-30}"
 WAVE3_APP_BG_UNIT="${WAVE3_APP_BG_UNIT:-dpf-wave3-app}"
@@ -1220,7 +1222,7 @@ apply_core_storage_mode() {
 
   for svc in "${CORE_SERVICES[@]}"; do
     dp_compose up -d --no-deps --force-recreate --no-build "$svc"
-    wait_container_healthy "$svc" "$(expected_pids_for "$svc")"
+    wait_container_healthy "$svc" "$(expected_pids_for "$svc")" || exit 1
   done
 
   if [ -x "$WATCHDOG_DIR/pin_cpus.sh" ]; then
@@ -1229,6 +1231,240 @@ apply_core_storage_mode() {
   if [ "${VERIFY_PARITY_SKIP:-0}" != "1" ]; then
     python3 "$PARITY_SCRIPT" --base-dir "$NEW_BASE_TREE" --override "$OVERRIDE_FILE" --layout target
   fi
+  echo "APPLY_CORE_STORAGE_RESULT=OK"
+}
+
+apply_core_auto_mode() {
+  local db busy unit svc ts bk rc next_ts now_ts left
+  local ss_db="sofascore-airflow-metadb" ws_db="whoscored-airflow-metadb"
+  local ss_busy ws_busy ws_bf_was_paused="t"
+  local ss_pools_sql="" ss_dags_sql=""
+  local -a non_cont_dbs=(
+    postgres
+    fotmob-airflow-metadb
+    transfermarkt-airflow-metadb
+    espn-live-airflow-metadb-1
+  )
+  check_repo_clean
+  if [ ! -e "$DP_CURRENT_LINK" ] || [ ! -f "$DP_ACTIVE_MARKER" ]; then
+    echo "ERROR: refusing core-storage cutover — app-layer cutover is not active yet" >&2
+    exit 1
+  fi
+  mkdir -p "$STATE_DIR"
+  exec 9>"$STATE_DIR/stage4-wave3.lock"
+  flock -n 9 || { echo "ERROR: stage4-wave3.lock is already held" >&2; exit 1; }
+  if [ -e "$(dirname "$PLATFORM_BACKUP_LOCK")" ]; then
+    exec 8>"$PLATFORM_BACKUP_LOCK"
+    flock -n 8 || { echo "ERROR: platform backup lock is held" >&2; exit 1; }
+  fi
+
+  for db in "${non_cont_dbs[@]}"; do
+    busy=$(query_metadb_busy "$db" || true)
+    if [ "$busy" != "0" ]; then
+      echo "ERROR: refusing core-storage cutover — metadb $db active=$busy" >&2
+      exit 1
+    fi
+  done
+  for unit in "${ONESHOT_UNITS[@]}"; do
+    if [ "$(systemctl is-active "$unit" 2>/dev/null || echo inactive)" = "active" ]; then
+      echo "ERROR: refusing core-storage cutover — oneshot unit $unit is active" >&2
+      exit 1
+    fi
+  done
+  query_shared_next_run_margin || exit 1
+
+  # Check daily scheduled runs are idle and safely away for both continuous metadbs.
+  for pair in "$ws_db:dag_ingest_whoscored" "$ss_db:dag_ingest_sofascore"; do
+    local cdb cdag
+    IFS=':' read -r cdb cdag <<< "$pair"
+    set +e
+    busy=$(timeout -k 5 "$METADB_TIMEOUT" docker exec "$cdb" psql -U airflow -d airflow -At -c "SELECT count(*) FROM dag_run WHERE dag_id = '$cdag' AND state IN ('running','queued');" 2>/dev/null)
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] || [[ ! "$busy" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: refusing core-storage cutover — $cdb $cdag query failed (rc=$rc, out=${busy:-empty})" >&2
+      exit 1
+    fi
+    if [ "$busy" != "0" ]; then
+      echo "ERROR: refusing core-storage cutover — $cdb $cdag active=$busy" >&2
+      exit 1
+    fi
+    set +e
+    next_ts=$(timeout -k 5 "$METADB_TIMEOUT" docker exec "$cdb" psql -U airflow -d airflow -At -c "SELECT coalesce(min(extract(epoch from next_dagrun_create_after))::bigint, 0) FROM dag WHERE dag_id = '$cdag' AND NOT is_paused;" 2>/dev/null)
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] || [[ ! "$next_ts" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: refusing core-storage cutover — $cdb $cdag next_dagrun query failed (rc=$rc)" >&2
+      exit 1
+    fi
+    if [ "$next_ts" != "0" ]; then
+      now_ts=$(date -u +%s)
+      left=$(( next_ts - now_ts ))
+      if [ "$left" -lt "$SHARED_MIN_MARGIN" ]; then
+        echo "ERROR: refusing core-storage cutover — next $cdag run in ${left}s (< ${SHARED_MIN_MARGIN}s)" >&2
+        exit 1
+      fi
+    fi
+  done
+
+  ts=$(date -u +%Y%m%dT%H%M%SZ)
+  bk="$BACKUP_ROOT/stage4-wave3-core-$ts"
+  mkdir -p "$bk"
+  echo "BACKUP_DIR=$bk"
+
+  # Snapshot SofaScore pool slots & unpaused DAGs, plus WhoScored backfill pause state.
+  set +e
+  timeout -k 5 "$METADB_TIMEOUT" docker exec "$ss_db" psql -U airflow -d airflow -At -F $'\t' -c \
+    "SELECT pool, slots FROM slot_pool WHERE pool IN ('sofascore_history_pool','sofascore_players_pool') ORDER BY pool;" \
+    > "$bk/ss_pools.before" 2>/dev/null
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: refusing core-storage cutover — failed snapshotting SofaScore pools" >&2
+    exit 1
+  fi
+  set +e
+  timeout -k 5 "$METADB_TIMEOUT" docker exec "$ss_db" psql -U airflow -d airflow -At -c \
+    "SELECT dag_id FROM dag WHERE NOT is_paused ORDER BY dag_id;" \
+    > "$bk/ss_unpaused_dags.before" 2>/dev/null
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: refusing core-storage cutover — failed snapshotting SofaScore unpaused DAGs" >&2
+    exit 1
+  fi
+  set +e
+  ws_bf_was_paused=$(timeout -k 5 "$METADB_TIMEOUT" docker exec "$ws_db" psql -U airflow -d airflow -At -c \
+    "SELECT is_paused FROM dag WHERE dag_id = 'dag_backfill_whoscored';" 2>/dev/null)
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ] || { [ "$ws_bf_was_paused" != "t" ] && [ "$ws_bf_was_paused" != "f" ]; }; then
+    echo "ERROR: refusing core-storage cutover — failed reading WhoScored backfill is_paused" >&2
+    exit 1
+  fi
+  printf '%s\n' "$ws_bf_was_paused" > "$bk/ws_bf_was_paused.before"
+
+  CORE_AUTO_SS_DB="$ss_db"
+  CORE_AUTO_WS_DB="$ws_db"
+  CORE_AUTO_BK="$bk"
+  CORE_AUTO_WS_PAUSED="$ws_bf_was_paused"
+  CORE_AUTO_RESTORE_ARMED=1
+  restore_core_auto_sources() {
+    local pool slots dag_id p_sql="" d_sql=""
+    while IFS=$'\t' read -r pool slots; do
+      [ -n "$pool" ] || continue
+      if [[ "$pool" =~ ^[a-z0-9_]+$ ]] && [[ "$slots" =~ ^[0-9]+$ ]]; then
+        p_sql+="UPDATE slot_pool SET slots=${slots} WHERE pool='${pool}';"
+      fi
+    done < "$CORE_AUTO_BK/ss_pools.before"
+    while IFS= read -r dag_id; do
+      [ -n "$dag_id" ] || continue
+      if [[ "$dag_id" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        d_sql+="UPDATE dag SET is_paused=false WHERE dag_id='${dag_id}';"
+      fi
+    done < "$CORE_AUTO_BK/ss_unpaused_dags.before"
+    if [ -n "$p_sql$d_sql" ]; then
+      timeout -k 5 "$METADB_TIMEOUT" docker exec "$CORE_AUTO_SS_DB" psql -U airflow -d airflow -At -c "${p_sql}${d_sql}" >/dev/null 2>&1 || true
+    fi
+    if [ "$CORE_AUTO_WS_PAUSED" = "f" ]; then
+      timeout -k 5 "$METADB_TIMEOUT" docker exec "$CORE_AUTO_WS_DB" psql -U airflow -d airflow -At -c \
+        "UPDATE dag SET is_paused=false WHERE dag_id='dag_backfill_whoscored';" >/dev/null 2>&1 || true
+    fi
+  }
+  core_auto_on_exit() {
+    local exit_rc=$?
+    if [ "${CORE_AUTO_RESTORE_ARMED:-0}" = "1" ]; then
+      set +e
+      restore_core_auto_sources
+    fi
+    exit "$exit_rc"
+  }
+  trap core_auto_on_exit EXIT
+
+  # Pause continuous feeds & drain SofaScore pools.
+  if [ -s "$bk/ss_pools.before" ]; then
+    ss_pools_sql="UPDATE slot_pool SET slots=0 WHERE pool IN ('sofascore_history_pool','sofascore_players_pool');"
+  fi
+  if [ -s "$bk/ss_unpaused_dags.before" ]; then
+    while IFS= read -r dag_id; do
+      [ -n "$dag_id" ] || continue
+      if [[ "$dag_id" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        ss_dags_sql+="UPDATE dag SET is_paused=true WHERE dag_id='${dag_id}';"
+      fi
+    done < "$bk/ss_unpaused_dags.before"
+  fi
+  if [ -n "$ss_pools_sql$ss_dags_sql" ]; then
+    timeout -k 5 "$METADB_TIMEOUT" docker exec "$ss_db" psql -U airflow -d airflow -At -c "${ss_pools_sql}${ss_dags_sql}" >/dev/null
+  fi
+  if [ "$ws_bf_was_paused" = "f" ]; then
+    timeout -k 5 "$METADB_TIMEOUT" docker exec "$ws_db" psql -U airflow -d airflow -At -c \
+      "UPDATE dag SET is_paused=true WHERE dag_id='dag_backfill_whoscored';" >/dev/null
+  fi
+
+  echo "[$(date -u +%FT%TZ)] draining SofaScore/WhoScored active tasks for core-storage cutover (timeout=${CORE_DRAIN_WAIT}s)"
+  local deadline=$(( $(date -u +%s) + CORE_DRAIN_WAIT ))
+  while :; do
+    set +e
+    ss_busy=$(timeout -k 5 "$METADB_TIMEOUT" docker exec "$ss_db" psql -U airflow -d airflow -At -c \
+      "SELECT count(*) FROM task_instance WHERE state IN ('running','queued','restarting');" 2>/dev/null)
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] || [[ ! "$ss_busy" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: core-storage drain query failed on $ss_db (rc=$rc, out=${ss_busy:-empty})" >&2
+      exit 1
+    fi
+    set +e
+    ws_busy=$(timeout -k 5 "$METADB_TIMEOUT" docker exec "$ws_db" psql -U airflow -d airflow -At -c \
+      "SELECT count(*) FROM task_instance WHERE state IN ('running','queued','restarting');" 2>/dev/null)
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] || [[ ! "$ws_busy" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: core-storage drain query failed on $ws_db (rc=$rc, out=${ws_busy:-empty})" >&2
+      exit 1
+    fi
+    for db in "${non_cont_dbs[@]}"; do
+      busy=$(query_metadb_busy "$db" || true)
+      if [ "$busy" != "0" ]; then
+        echo "ERROR: refusing core-storage cutover — metadb $db became active=$busy during drain" >&2
+        exit 1
+      fi
+    done
+    if [ "$ss_busy" = "0" ] && [ "$ws_busy" = "0" ] && check_no_shared_drivers; then
+      break
+    fi
+    if [ "$(date -u +%s)" -ge "$deadline" ]; then
+      echo "ERROR: core-storage drain timed out after ${CORE_DRAIN_WAIT}s (ss=$ss_busy ws=$ws_busy)" >&2
+      exit 1
+    fi
+    sleep "$CORE_DRAIN_SLEEP"
+  done
+
+  query_shared_next_run_margin || exit 1
+
+  if [ -d "$LEGACY_BASE_TREE" ]; then
+    sync_tree_live "$LEGACY_BASE_TREE/configs/trino" "$NEW_BASE_TREE/configs/trino" "update_changed"
+    sync_tree_live "$LEGACY_BASE_TREE/configs/seaweedfs" "$NEW_BASE_TREE/configs/seaweedfs" "update_changed"
+    [ -f "$LEGACY_BASE_TREE/scripts/seaweedfs_legacy_entrypoint.sh" ] \
+      && atomic_install "$LEGACY_BASE_TREE/scripts/seaweedfs_legacy_entrypoint.sh" "$NEW_BASE_TREE/scripts/seaweedfs_legacy_entrypoint.sh" 0755
+    [ -f "$LEGACY_BASE_TREE/docker/images/postgres/init-databases.sh" ] \
+      && atomic_install "$LEGACY_BASE_TREE/docker/images/postgres/init-databases.sh" "$NEW_BASE_TREE/docker/images/postgres/init-databases.sh" 0755
+  fi
+
+  for svc in "${CORE_SERVICES[@]}"; do
+    dp_compose up -d --no-deps --force-recreate --no-build "$svc"
+    wait_container_healthy "$svc" "$(expected_pids_for "$svc")" || exit 1
+  done
+
+  if [ -x "$WATCHDOG_DIR/pin_cpus.sh" ]; then
+    bash "$WATCHDOG_DIR/pin_cpus.sh"
+  fi
+  if [ "${VERIFY_PARITY_SKIP:-0}" != "1" ]; then
+    python3 "$PARITY_SCRIPT" --base-dir "$NEW_BASE_TREE" --override "$OVERRIDE_FILE" --layout target
+  fi
+
+  restore_core_auto_sources
+  CORE_AUTO_RESTORE_ARMED=0
+  trap - EXIT
   echo "APPLY_CORE_STORAGE_RESULT=OK"
 }
 
@@ -1244,9 +1480,21 @@ cleanup_app_legacy_mode() {
       exit 1
     fi
   done
-  check_all_containers_no_legacy_refs \
-    "$LEGACY_SS_RUNTIME" "$LEGACY_WS954_RUNTIME" "$LEGACY_FBREF_RUNTIME" \
-    "$LEGACY_FBREF_SECRETS" "$LEGACY_ENGINE29" "$LEGACY_STACK_RECOVERY"
+  local -a existing_legacy_dirs=()
+  for dir in \
+    "$LEGACY_SS_RUNTIME" \
+    "$LEGACY_WS954_RUNTIME" \
+    "$LEGACY_FBREF_RUNTIME" \
+    "$LEGACY_FBREF_SECRETS" \
+    "$LEGACY_ENGINE29" \
+    "$LEGACY_STACK_RECOVERY"; do
+    if [ -d "$dir" ]; then
+      existing_legacy_dirs+=("$dir")
+    fi
+  done
+  if [ "${#existing_legacy_dirs[@]}" -gt 0 ]; then
+    check_all_containers_no_legacy_refs "${existing_legacy_dirs[@]}"
+  fi
 
   ts=$(date -u +%Y%m%dT%H%M%SZ)
   bk="$BACKUP_ROOT/stage4-wave3-app-cleanup-$ts"
@@ -1409,7 +1657,9 @@ case "$MODE" in
   --cleanup-app-legacy) cleanup_app_legacy_mode ;;
   --apply-core-storage) apply_core_storage_mode ;;
   --apply-core-storage-bg) run_bg_mode "$WAVE3_CORE_BG_UNIT" "$WAVE3_CORE_BG_LOG" --apply-core-storage ;;
-  --cleanup-base-tree-legacy) cleanup_base_tree_legacy_mode ;;
+  --apply-core-auto) apply_core_auto_mode ;;
+  --apply-core-auto-bg) run_bg_mode "$WAVE3_CORE_BG_UNIT" "$WAVE3_CORE_BG_LOG" --apply-core-auto ;;
+  --cleanup-base-tree-legacy|--cleanup-base-tree) cleanup_base_tree_legacy_mode ;;
   --rollback) rollback_mode "$ROLLBACK_DIR" ;;
   *)
     echo "ERROR: unknown mode: $MODE" >&2

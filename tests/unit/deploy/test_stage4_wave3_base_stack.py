@@ -772,3 +772,127 @@ exit 0
     reset_idx = next(i for i, line in enumerate(ops) if line == "systemctl reset-failed dpf-wave3-app.service")
     run_idx = next(i for i, line in enumerate(ops) if line.startswith("systemd-run "))
     assert reset_idx < run_idx
+
+
+def test_wave3_cleanup_skips_removed_dirs_and_core_auto_restores(tmp_path: Path) -> None:
+    env, p = _make_wave3_sandbox(tmp_path)
+    (p["legacy_base"] / "base.cfg").write_text("PUBLIC_IP=127.0.0.1\n", encoding="utf-8")
+    res = subprocess.run([str(WAVE3_SCRIPT), "--apply-app-layer"], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+    # Simulate /root/sofascore-runtime already deleted while sofascore-airflow-metadb retains historical wd label
+    p["legacy_ss"].rmdir()
+    res_blk = subprocess.run(
+        [str(WAVE3_SCRIPT), "--cleanup-app-legacy"],
+        env={
+            **env,
+            "MOCK_INSPECT_REFS": f"/sofascore-airflow-metadb wd={p['legacy_ss']} cf= envf= mounts=\n/trino wd= cf= envf={p['legacy_engine29']} mounts=",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_blk.returncode != 0
+    assert "still reference legacy paths" in res_blk.stderr
+    assert p["legacy_engine29"].exists()
+
+    # With ONLY the already-removed dir appearing in historical container labels, cleanup succeeds
+    res_cl = subprocess.run(
+        [str(WAVE3_SCRIPT), "--cleanup-app-legacy"],
+        env={**env, "MOCK_INSPECT_REFS": f"/sofascore-airflow-metadb wd={p['legacy_ss']} cf= envf= mounts="},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_cl.returncode == 0, res_cl.stderr
+    assert "CLEANUP_APP_LEGACY_RESULT=OK" in res_cl.stdout
+    assert not p["legacy_engine29"].exists()
+
+    # Test --apply-core-auto draining continuous SofaScore/WhoScored tasks & restoring on both success and failure
+    sql_log = tmp_path / "core_sql.log"
+    sql_log.write_text("", encoding="utf-8")
+    drain_cnt = tmp_path / "core_drain.cnt"
+    drain_cnt.write_text("0\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    _write_exe(
+        bin_dir / "docker",
+        f"""#!/usr/bin/env bash
+echo "docker $*" >> "{p['docker_log']}"
+if [ "${{1:-}}" = "ps" ]; then echo ""; exit 0; fi
+if [ "${{1:-}}" = "inspect" ]; then
+  if [[ "$*" == *"PidsLimit"* ]]; then
+    if [[ "$*" == *"trino"* ]] || [[ "$*" == *"flaresolverr"* ]]; then echo "8192"; else echo "4096"; fi
+    exit 0
+  fi
+  if [[ "$*" == *"Health.Status"* ]]; then
+    if [ "${{MOCK_TRINO_BAD:-0}}" = "1" ] && [[ "$*" == *"trino"* ]]; then echo "unhealthy"; else echo "healthy"; fi
+    exit 0
+  fi
+  echo "{p['opt_dir'] / 'base-tree'}"
+  exit 0
+fi
+if [ "${{1:-}}" = "exec" ]; then
+  db="$2"
+  sql="${{*}}"
+  echo "$db | $sql" >> "{sql_log}"
+  if [[ "$sql" == *"FROM slot_pool"* ]]; then
+    printf 'sofascore_history_pool\\t3\\nsofascore_players_pool\\t4\\n'
+    exit 0
+  fi
+  if [[ "$sql" == *"SELECT dag_id FROM dag WHERE NOT is_paused"* ]]; then
+    printf 'dag_backfill_sofascore_all_mens\\ndag_players_sofascore_all_mens\\n'
+    exit 0
+  fi
+  if [[ "$sql" == *"SELECT is_paused FROM dag WHERE dag_id = 'dag_backfill_whoscored'"* ]]; then
+    echo "f"
+    exit 0
+  fi
+  if [[ "$sql" == *"SELECT count(*) FROM task_instance WHERE state IN ('running','queued','restarting')"* ]] && [[ "$sql" != *"dag_run"* ]]; then
+    c=$(cat "{drain_cnt}")
+    echo $((c + 1)) > "{drain_cnt}"
+    if [ "$c" -lt 2 ]; then echo "1"; else echo "0"; fi
+    exit 0
+  fi
+  if [[ "$sql" == *"next_dagrun_create_after"* ]] || [[ "$sql" == *"FROM dag_run"* ]] || [[ "$sql" == *"UPDATE "* ]]; then
+    echo "0"
+    exit 0
+  fi
+  echo "0"
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    core_env = {**env, "CORE_DRAIN_SLEEP": "0", "CORE_DRAIN_WAIT": "10"}
+    res_core = subprocess.run([str(WAVE3_SCRIPT), "--apply-core-auto"], env=core_env, capture_output=True, text=True, check=False)
+    assert res_core.returncode == 0, res_core.stderr
+    assert "APPLY_CORE_STORAGE_RESULT=OK" in res_core.stdout
+    logs = sql_log.read_text(encoding="utf-8")
+    assert "UPDATE slot_pool SET slots=0" in logs
+    assert "UPDATE slot_pool SET slots=3 WHERE pool='sofascore_history_pool';" in logs
+    assert "UPDATE slot_pool SET slots=4 WHERE pool='sofascore_players_pool';" in logs
+    assert "UPDATE dag SET is_paused=false WHERE dag_id='dag_backfill_sofascore_all_mens';" in logs
+    assert "UPDATE dag SET is_paused=false WHERE dag_id='dag_backfill_whoscored';" in logs
+
+    # Failure during recreate restores pools & pause flags via EXIT trap
+    sql_log.write_text("", encoding="utf-8")
+    drain_cnt.write_text("2\n", encoding="utf-8")
+    res_fail = subprocess.run(
+        [str(WAVE3_SCRIPT), "--apply-core-auto"],
+        env={**core_env, "MOCK_TRINO_BAD": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fail.returncode != 0
+    assert "trino entered bad state: unhealthy" in res_fail.stderr
+    logs_fail = sql_log.read_text(encoding="utf-8")
+    assert "UPDATE slot_pool SET slots=3 WHERE pool='sofascore_history_pool';" in logs_fail
+    assert "UPDATE dag SET is_paused=false WHERE dag_id='dag_backfill_whoscored';" in logs_fail
+
+    # Short alias --cleanup-base-tree works
+    res_cb = subprocess.run([str(WAVE3_SCRIPT), "--cleanup-base-tree"], env=core_env, capture_output=True, text=True, check=False)
+    assert res_cb.returncode == 0, res_cb.stderr
+    assert "CLEANUP_BASE_TREE_LEGACY_RESULT=OK" in res_cb.stdout
+    assert not p["legacy_base"].exists()
