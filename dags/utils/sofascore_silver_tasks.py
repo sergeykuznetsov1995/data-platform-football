@@ -472,12 +472,19 @@ def _ensure_schemas(cur: Any) -> None:
     _run(cur, f"CREATE SCHEMA IF NOT EXISTS {SILVER_CATALOG}.{OPS_SCHEMA}")
 
 
-def _dag_run_id_from_context(context: Mapping[str, Any]) -> str:
+def _explicit_dag_run_id(context: Mapping[str, Any]) -> Optional[str]:
     dag_run = context.get("dag_run")
     if dag_run is not None and getattr(dag_run, "run_id", None):
         return str(dag_run.run_id)
     if context.get("run_id"):
         return str(context["run_id"])
+    return None
+
+
+def _dag_run_id_from_context(context: Mapping[str, Any]) -> str:
+    run_id = _explicit_dag_run_id(context)
+    if run_id:
+        return run_id
     return f"manual__{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
 
 
@@ -1254,6 +1261,24 @@ def _collect_audit_counters(
     }
 
 
+def _normalize_utc_watermark(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        dt = raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+        return dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+    val = str(raw).strip()
+    if not val:
+        return None
+    val = val.removesuffix("Z").split("+")[0].strip()
+    if "." in val:
+        head, frac = val.split(".", 1)
+        val = f"{head}.{frac[:6]}"
+    if not _UTC_TS_RE.fullmatch(val):
+        return None
+    return val
+
+
 def _query_silver_min_created_at_utc(
     cur: Any,
     table_name: str,
@@ -1268,16 +1293,48 @@ def _query_silver_min_created_at_utc(
         f"FROM {SILVER_SCHEMA_FQN}.{table_name}{where_sql}",
     )
     raw = rows[0][0] if rows and rows[0] else None
-    if raw is None:
+    return _normalize_utc_watermark(raw)
+
+
+def _resolve_new_season_watermark_utc(
+    cur: Any,
+    table_meta: SofaScoreSilverTable,
+    *,
+    context: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
+    """Resolve current-run transform watermark for a brand-new concurrent Bronze season."""
+    ctx = context or {}
+    dag_run = ctx.get("dag_run")
+    get_ti = getattr(dag_run, "get_task_instance", None) if dag_run is not None else None
+    if callable(get_ti):
+        for tid in (f"silver_transforms.{table_meta.task_id}", table_meta.task_id):
+            try:
+                ti = get_ti(tid)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "Unable to read task_instance start_date for %s (%s): %s",
+                    table_meta.table_name,
+                    tid,
+                    exc,
+                )
+                continue
+            wm = _normalize_utc_watermark(getattr(ti, "start_date", None))
+            if wm:
+                return wm
+
+    run_id = _explicit_dag_run_id(ctx)
+    if not run_id:
         return None
-    val = str(raw).strip()
-    if not val:
-        return None
-    val = val.removesuffix("Z").split("+")[0].strip()
-    if "." in val:
-        head, frac = val.split(".", 1)
-        val = f"{head}.{frac[:6]}"
-    return val
+    _validate_identifier(table_meta.table_name, "table")
+    rows = _run(
+        cur,
+        "SELECT CAST(MIN(built_at) AS VARCHAR) "
+        f"FROM {BUILD_STATE_TABLE} "
+        f"WHERE table_name = {_sql_str(table_meta.table_name)} "
+        f"AND run_id = {_sql_str(run_id)}",
+    )
+    raw = rows[0][0] if rows and rows[0] else None
+    return _normalize_utc_watermark(raw)
 
 
 def _is_iceberg_time_travel_unavailable(exc: Exception) -> bool:
@@ -1344,6 +1401,7 @@ def _verify_concurrent_bronze_delta(
     seasons: Sequence[str],
     silver_count: int,
     expected_bronze: int,
+    context: Optional[Mapping[str, Any]] = None,
 ) -> Optional[int]:
     """Verify ``silver_count < expected_bronze`` came only from appends/rewrites after CTAS started."""
     if not table_meta.partition_columns:
@@ -1355,6 +1413,9 @@ def _verify_concurrent_bronze_delta(
         ):
             return expected_bronze - silver_count
         return None
+
+    new_season_wm_resolved = False
+    new_season_wm: Optional[str] = None
 
     for season in seasons:
         b_rows = _run(
@@ -1373,7 +1434,16 @@ def _verify_concurrent_bronze_delta(
             return None
         wm = _query_silver_min_created_at_utc(cur, table_meta.table_name, season=season)
         if not wm:
-            return None
+            if s_s != 0:
+                return None
+            if not new_season_wm_resolved:
+                new_season_wm = _resolve_new_season_watermark_utc(
+                    cur, table_meta, context=context
+                )
+                new_season_wm_resolved = True
+            wm = new_season_wm
+            if not wm:
+                return None
         if s_s != _query_bronze_expected_at_watermark(
             cur,
             table_meta.table_name,
@@ -1462,6 +1532,7 @@ def reconcile_sofascore_silver_with_bronze(**context: Any) -> Dict[str, Any]:
                         seasons=seasons,
                         silver_count=silver_count,
                         expected_bronze=expected_bronze,
+                        context=context,
                     )
                 if delta is not None:
                     report[table_name]["concurrent_bronze_delta"] = delta
